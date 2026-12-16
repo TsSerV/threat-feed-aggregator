@@ -1,0 +1,54 @@
+name: Scorecard
+
+# The OpenSSF Scorecard of this repository: how it handles pinning, permissions, reviews,
+# branch rules, security policy and the like. The results go to code scanning and to the
+# OpenSSF API, which serves the badge in README.md.
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly, so the score also follows changes outside the code, such as the rulesets.
+    - cron: "41 5 * * 1"
+
+# To accept published results, the Scorecard API requires a workflow without write permissions
+# at this level and without top-level env or defaults; the job has further rules, below.
+permissions:
+  contents: read
+
+# One run at a time per branch. A run that has started always finishes, so each push to main
+# publishes its own score.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  scorecard:
+    name: scorecard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The Scorecard API also rejects results from this job if it has env, defaults, a container
+    # or services, or a step other than checkout, upload-artifact, upload-sarif, harden-runner
+    # and the Scorecard action itself. So no run: steps here.
+    permissions:
+      contents: read
+      security-events: write # to upload the results to the code scanning alerts
+      id-token: write # to prove to the Scorecard API that the results come from this workflow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          # Rulesets are readable with the default token, so no personal access token is needed.
+          publish_results: true
+          # A rejected publish fails the job instead of leaving a warning nobody reads.
+          fail_on_publish_error: true
+
+      # The results file is written before publishing, so it is uploaded even if that failed.
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        if: always()
+        with:
+          sarif_file: results.sarif
