@@ -34,3 +34,30 @@ jobs:
       # Installs the Python version in .python-version, then the locked dependencies.
       - run: uv sync
       - run: make check
+
+  image:
+    # The required status check on main refers to this name. Keep it stable.
+    name: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Build only. Nothing is pushed.
+      - run: docker build --tag threat-feed-aggregator:ci .
+
+      # An image can build and still fail to start. Run every role the way Compose will:
+      # read-only root filesystem, no capabilities, no privilege escalation. No network yet,
+      # because no role needs one so far.
+      - name: Smoke test
+        run: |
+          set -eu
+          run() {
+            docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --network none threat-feed-aggregator:ci "$@"
+          }
+          run tfa --version
+          for role in migrate worker web; do run tfa "$role"; done
+          test "$(run id -u)" = 999
