@@ -50,6 +50,8 @@ The Security workflow runs on every pull request, on `main`, and once a week:
 
 The scanners run from images pinned by digest in `.github/scanners/Dockerfile`, which Dependabot keeps up to date. `make scan` runs all of them locally with the same versions, and `make actionlint`, `make zizmor`, `make hadolint`, `make trivy-config` and `make gitleaks` run one each. They need Docker only. Run them after changing a workflow or the Dockerfile.
 
+The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every push to `main` and once a week. It rates how the repository handles pinning, token permissions, reviews, branch rules and the like. The results appear as code scanning alerts and in the Scorecard badge of the README; they do not block a pull request.
+
 ## Layout
 
 ```

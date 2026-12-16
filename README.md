@@ -1,4 +1,5 @@
 [![CI](https://github.com/TsSerV/threat-feed-aggregator/actions/workflows/ci.yml/badge.svg)](https://github.com/TsSerV/threat-feed-aggregator/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/TsSerV/threat-feed-aggregator/badge)](https://scorecard.dev/viewer/?uri=github.com/TsSerV/threat-feed-aggregator)
 
 # Threat Feed Aggregator
 
