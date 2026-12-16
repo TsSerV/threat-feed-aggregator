@@ -1,0 +1,7 @@
+# Findings of `trivy config` that are accepted, each with the reason. `make trivy-config` and CI
+# read this file.
+
+# DS-0026, no HEALTHCHECK in the Dockerfile. One image runs three roles: migrate exits when it is
+# done, and worker and web answer on different endpoints. Each role's health check belongs to its
+# service in compose.yaml, not to the image.
+DS-0026

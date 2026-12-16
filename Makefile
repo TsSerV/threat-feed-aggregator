@@ -1,4 +1,5 @@
-.PHONY: check private-files lint types test format audit
+.PHONY: check private-files lint types test format audit \
+	scan actionlint zizmor hadolint trivy-config gitleaks
 
 # Everything the CI check job runs. Passes before every pull request.
 check: private-files lint types test
@@ -31,3 +32,48 @@ audit:
 	uv export --frozen --all-groups --no-emit-project --quiet --output-file "$$requirements" && \
 	uv run --isolated --only-group audit \
 		pip-audit --disable-pip --strict --requirement "$$requirements"
+
+# Scanners. Each runs from the image pinned in .github/scanners/Dockerfile, so a local run and
+# CI use the same version. They need Docker and nothing else.
+SCANNERS := .github/scanners/Dockerfile
+
+# Builds one stage of the scanners Dockerfile, which only pulls that stage's pinned image.
+build_scanner = docker build --quiet --target $(1) --tag tfa-scanner-$(1) - < $(SCANNERS) > /dev/null
+
+# The checkout is mounted read-only into a container with a read-only root filesystem, no
+# capabilities and no privilege escalation. Scanners that need no network get --network none.
+run_scanner = docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+	--security-opt no-new-privileges --volume "$(CURDIR):/repo:ro" --workdir /repo
+
+scan: actionlint zizmor hadolint trivy-config gitleaks
+
+# Workflow syntax, expressions and the shell in run: steps.
+actionlint:
+	@$(call build_scanner,actionlint)
+	$(run_scanner) --network none tfa-scanner-actionlint
+
+# Workflow security. Online audits, such as checking that every pinned commit belongs to the
+# action it claims to be, run when GH_TOKEN is set; without it zizmor audits offline.
+zizmor:
+	@$(call build_scanner,zizmor)
+	$(run_scanner) --env GH_TOKEN tfa-scanner-zizmor \
+		--persona auditor --cache-dir /tmp/zizmor .github/workflows
+
+hadolint:
+	@$(call build_scanner,hadolint)
+	$(run_scanner) --network none tfa-scanner-hadolint \
+		/bin/hadolint Dockerfile .github/scanners/Dockerfile
+
+# Misconfigurations, with the checks built into the pinned release, so the result does not
+# change between runs. .trivyignore lists the accepted findings. The scanners Dockerfile is
+# skipped: it only names third-party images, and nothing is built from it into the product.
+trivy-config:
+	@$(call build_scanner,trivy)
+	$(run_scanner) --network none tfa-scanner-trivy config \
+		--skip-check-update --skip-version-check --disable-telemetry --cache-dir /tmp/trivy \
+		--skip-dirs .github/scanners --exit-code 1 .
+
+# Secrets anywhere in the git history. --redact keeps any finding out of the output.
+gitleaks:
+	@$(call build_scanner,gitleaks)
+	$(run_scanner) --network none tfa-scanner-gitleaks git --no-banner --redact --verbose /repo
