@@ -1,3 +1,5 @@
+[![CI](https://github.com/TsSerV/threat-feed-aggregator/actions/workflows/ci.yml/badge.svg)](https://github.com/TsSerV/threat-feed-aggregator/actions/workflows/ci.yml)
+
 # Threat Feed Aggregator
 
 Threat Feed Aggregator will collect security news, analysis, post-mortems and vulnerability
