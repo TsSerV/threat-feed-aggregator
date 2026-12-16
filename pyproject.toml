@@ -17,6 +17,9 @@ requires = ["uv_build>=0.13.16,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+audit = [
+    "pip-audit>=2.10.1",
+]
 dev = [
     "mypy>=2.4.1",
     "pytest>=9.2.0",
@@ -26,6 +29,8 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+# First-party code, for import sorting: the package and the repository tooling.
+src = ["src", "scripts"]
 
 [tool.ruff.lint]
 # pycodestyle, pyflakes, isort, bugbear, pyupgrade, bandit, simplify, pytest style, ruff's own.
@@ -37,10 +42,13 @@ select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "PT", "RUF"]
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
+# Repository tooling lives in scripts/ and is imported by its tests as top-level modules.
+mypy_path = ["scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
 # A warning is a failure, so deprecations surface before they break.
