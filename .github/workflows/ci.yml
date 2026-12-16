@@ -67,7 +67,7 @@ jobs:
       - name: Compose
         run: |
           set -eu
-          cp -r config.example config
+          cp -R config.example config
           cp .env.example .env
           docker compose config --quiet
           docker compose up --build --abort-on-container-failure

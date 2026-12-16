@@ -43,9 +43,12 @@ The Security workflow runs on every pull request, on `main`, and once a week:
 - CodeQL scans the Python code and the workflows.
 - Dependency review fails a pull request that adds a dependency with a known vulnerability or a licence outside the allowed list.
 - pip-audit checks every locked dependency, the same way as `make audit`.
-- gitleaks scans the whole git history for secrets.
+- [gitleaks](https://github.com/gitleaks/gitleaks) scans the whole git history for secrets.
+- [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh/) check the workflows.
+- [hadolint](https://github.com/hadolint/hadolint) checks the Dockerfile.
+- [Trivy](https://trivy.dev/) scans the configuration for misconfigurations. `.trivyignore` lists the accepted findings, each with its reason.
 
-After changing a workflow, run [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh/); after changing the Dockerfile, run [hadolint](https://github.com/hadolint/hadolint).
+The scanners run from images pinned by digest in `.github/scanners/Dockerfile`, which Dependabot keeps up to date. `make scan` runs all of them locally with the same versions, and `make actionlint`, `make zizmor`, `make hadolint`, `make trivy-config` and `make gitleaks` run one each. They need Docker only. Run them after changing a workflow or the Dockerfile.
 
 ## Layout
 

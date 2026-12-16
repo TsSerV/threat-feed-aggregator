@@ -32,6 +32,20 @@ updates:
       - dependency-name: "python"
         update-types: ["version-update:semver-minor"]
 
+  # The scanner images CI runs. Separate from the product image, so a scanner update is a CI
+  # change of its own.
+  - package-ecosystem: "docker"
+    directory: "/.github/scanners"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+    groups:
+      scanners:
+        patterns: ["*"]
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

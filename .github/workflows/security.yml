@@ -102,11 +102,58 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The official image, pinned by digest. It reads the repository from a read-only mount
-      # with no network and no capabilities, and --redact keeps any finding out of the log.
-      - name: Scan the git history for secrets
-        run: |
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --volume "$PWD:/repo:ro" \
-            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
-            git --no-banner --redact --verbose /repo
+      # The scanner jobs run the image pinned in .github/scanners/Dockerfile, read-only, with no
+      # network and no capabilities; the Makefile has the exact command for each.
+      - run: make gitleaks
+
+  actionlint:
+    # The required status check on main refers to this name. Keep it stable.
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: make actionlint
+
+  zizmor:
+    # The required status check on main refers to this name. Keep it stable.
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Read-only, from the top-level permissions. It turns on zizmor's online audits, such as
+      # checking that each pinned commit belongs to the action and version its comment names.
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: make zizmor
+
+  hadolint:
+    # The required status check on main refers to this name. Keep it stable.
+    name: hadolint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: make hadolint
+
+  trivy-config:
+    # The required status check on main refers to this name. Keep it stable.
+    name: trivy-config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: make trivy-config
