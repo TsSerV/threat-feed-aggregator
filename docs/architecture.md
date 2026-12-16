@@ -1,0 +1,368 @@
+# Threat Feed Aggregator — Architecture
+
+How Threat Feed Aggregator works, what it stores, how it is secured, and why each choice was made. The design is accepted; details are settled during implementation.
+
+A personal, self-hosted aggregator of security news, analysis, post-mortems and vulnerability advisories. It collects from a configurable set of trusted sources, removes duplicates, ranks items against a private description of your stack, and presents them in a private web dashboard. It ships as one container image and runs with `docker compose up`. The pipeline is fully deterministic: no LLM is involved.
+
+---
+
+## 1. Scope
+
+### Goals
+
+- Collect items from the sources you choose: news, analysis blogs, post-mortems, government CERTs, vendor bulletins, and structured vulnerability data.
+- Normalise everything into one item model; deduplicate; group items about the same CVE.
+- Score each item against your stack profile using explainable rules.
+- Show the result in a lightweight web dashboard that is private by default.
+- Run anywhere Docker runs: one image, one Compose file, no cloud account.
+
+### Non-goals
+
+- LLM summarisation, classification or scoring (ADR-001).
+- Email delivery of items.
+- Account-breach monitoring (for example Have I Been Pwned).
+- Multi-tenant SaaS, public unauthenticated pages.
+- IoC/TTP extraction, STIX/TAXII, dark-web sources.
+- Supporting every platform. Compose is the supported path; everything else is "it is a container, here is an example".
+
+### Constraints
+
+- Your stack profile, credentials and keys stay in local configuration. Nothing private is committed, logged or sent anywhere.
+- Built for one person and low volume (hundreds of items per day at most).
+- No dependency on a specific cloud or vendor.
+- Not exposed to any network by default; exposure is the operator's explicit decision.
+
+---
+
+## 2. Architecture overview
+
+```mermaid
+flowchart LR
+  subgraph host [Docker host]
+    CFG[/config: sources.yaml, profile.yaml, read-only/]
+    MIG[migrate, runs once]
+    WRK[worker: schedule, fetch, normalise, score]
+    WEB[web: dashboard + login]
+    DB[(SQLite on a named volume)]
+    CFG -.-> WRK
+    MIG --> DB
+    WRK --> DB
+    WEB --> DB
+  end
+  WRK -->|HTTPS, registry hosts only| SRC((External sources))
+  USR([Browser]) -->|127.0.0.1 by default| WEB
+  USR -. optional: VPN, tunnel or reverse proxy .-> WEB
+```
+
+One image, three commands:
+
+| Role | Command | Responsibility | Network |
+|---|---|---|---|
+| `migrate` | `tfa migrate` | Applies database migrations, then exits. The other roles start only if it succeeds. | none |
+| `worker` | `tfa worker` | In-process scheduler. For each due source: safe fetch → adapter → normalise → deduplicate → store → score. Re-scores items when a CVE's signals change. | outbound only; publishes no port |
+| `web` | `tfa web` | Serves the dashboard, login, read state and bookmarks. Never fetches anything from the internet. | inbound only |
+
+**Trust boundaries**
+
+1. *Inbound content.* Everything returned by an external source is untrusted: feed XML, titles, links, excerpts. Only `worker` touches the internet, and it has no listening port.
+2. *The web role.* The only component that accepts requests. It makes no outbound connections.
+3. *Rendering.* Templates and scripts treat every stored string as untrusted text.
+4. *Exposure.* Everything beyond the loopback interface is the operator's choice and is documented, not defaulted.
+
+---
+
+## 3. Sources
+
+Sources are data, not code. A registry entry selects an adapter and can be switched on or off by editing a mounted file; `worker` reloads it without a rebuild.
+
+```yaml
+# config.example/sources.yaml — copy to config/ (git-ignored) and edit
+- id: cisa-kev
+  adapter: kev_json
+  url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+  category: vuln-data
+  enabled: true
+  poll_minutes: 60
+- id: cert-ua
+  adapter: rss
+  url: https://cert.gov.ua/api/articles/rss
+  category: gov
+  tier: 1
+  enabled: true
+  poll_minutes: 30
+```
+
+### Adapters
+
+| Adapter | Covers | Availability |
+|---|---|---|
+| `rss` (RSS and Atom) | News, blogs, CERT feeds, AWS bulletins, MSRC feed, Chrome Releases | First release |
+| `kev_json` | CISA Known Exploited Vulnerabilities catalog | First release |
+| `nvd_api` | NVD CVE API 2.0, incremental by last-modified window | First release |
+| `epss_csv` | FIRST EPSS daily scores (enrichment only) | First release |
+| `msrc_cvrf` | Microsoft per-release detail | Later |
+| `html_list` | Pages without a feed, such as Apple security releases | Later |
+
+### Default catalog
+
+The catalog ships in `config.example/sources.yaml`. Every entry can be switched off, and any RSS or Atom feed can be added.
+
+| Category | Sources | Notes |
+|---|---|---|
+| `vuln-data` | CISA KEV, NVD, EPSS | NVD works without a key at 5 requests per 30 seconds; a free key raises the limit to 50. EPSS is read from the daily file. |
+| `gov` | CERT-UA, NCSC UK | |
+| `news` | BleepingComputer, The Record, SecurityWeek, KrebsOnSecurity | |
+| `analysis` | Vendor and research blogs, for example Google Project Zero, Cisco Talos, Unit 42, The DFIR Report | Opt-in |
+| `postmortem` | Incident write-ups | Detected by keyword rule across all sources (§5); dedicated sources are opt-in |
+| `vendor` | AWS Security Bulletins, MSRC Security Update Guide, Chrome Releases | Apple publishes no feed, so it waits for `html_list` |
+
+---
+
+## 4. Data model
+
+Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL mode is the default store (ADR-006).
+
+| Table | Key columns |
+|---|---|
+| `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` |
+| `cves` | `cve_id`, `cvss`, `epss`, `kev_added_at`, `cpe_products`, `first_seen_at` |
+| `item_cves` | `item_id`, `cve_id` — join for the per-CVE view and for re-scoring |
+| `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at` |
+| `users` | `id`, `username`, `password_hash` (single row) |
+| `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at` |
+| `item_state` | `user_id`, `item_id`, `read_at`, `bookmarked_at` |
+
+- Indexes on `items(published_at)`, `items(score)`, `items(cluster_id)`.
+- Retention: `worker` deletes items older than 180 days (bookmarked items are kept); CVE records are kept.
+- Only title, link and a short excerpt are stored. Full article text is never stored or redistributed. Raw feed payloads are not kept.
+
+---
+
+## 5. Processing rules
+
+### Normalisation
+
+1. Parse with a hardened XML/JSON parser; reject on size or structure limits.
+2. Strip all markup to plain text; collapse whitespace; truncate.
+3. Canonicalise the URL: lower-case host, drop fragment and tracking parameters (`utm_*`, `fbclid`, …), keep `https` only.
+4. Extract `CVE-\d{4}-\d{4,}` and `CWE-\d+` from title and excerpt.
+5. Tag by keyword rules, e.g. `postmortem` when the title matches `post-?mortem|incident report|root cause|what happened|lessons learned`.
+
+### Deduplication and grouping
+
+| Level | Rule | Availability |
+|---|---|---|
+| Exact | Same canonical URL hash → unique-key conflict, second copy dropped | First release |
+| Same CVE | Items sharing a CVE within 7 days join one cluster | First release |
+| Same story | Normalised-title token similarity above a threshold within 72 h | Later |
+
+### Relevance score
+
+A weighted sum of independent signals. Weights and thresholds live in your profile; the values below are examples.
+
+| Signal | Example weight |
+|---|---|
+| Stack alias in title (word-boundary match) | +40 |
+| Stack alias in excerpt | +20 |
+| Mentioned CVE affects a profile CPE `vendor:product` | +40 |
+| Mentioned CVE is in CISA KEV | +30 |
+| EPSS ≥ 0.5 / CVSS ≥ 9.0 | +15 / +10 |
+| Source tier 1 (official advisory, CERT) | +10 |
+| Tag `postmortem` or category `analysis` | +10 |
+| Muted keyword | −100 |
+
+`score ≥ priority_threshold` → pinned in the dashboard's Priority group; `≥ feed_threshold` → shown in the feed; otherwise stored only. Every item carries `reasons`, for example `["stack: terraform (title)", "CVE-2026-1234 in KEV", "EPSS 0.91"]`, and the dashboard shows them.
+
+A category floor keeps the news use case intact: items from `news`, `analysis` and `postmortem` sources appear in the feed even with no stack match, ranked below matched items.
+
+Changing the profile re-scores stored items on the next worker cycle.
+
+---
+
+## 6. Web dashboard
+
+### Principles
+
+- **One job:** answer "what should I read today?" in under a minute.
+- **Small and server-rendered.** HTML comes from templates with auto-escaping; a few kilobytes of first-party JavaScript add keyboard navigation and theme. No SPA framework, no Node toolchain, no third-party requests.
+- **Private.** `reasons` reveal your stack, so the dashboard is as sensitive as the profile itself.
+
+### Views
+
+| View | Content |
+|---|---|
+| **Today** (default) | Priority group first, then the feed for the day, clusters collapsed into one row with "+N sources". |
+| **Feed** | Any day or range. Filters: category, source, tag, "matches my stack", unread, bookmarked, text search over titles and excerpts. |
+| **Vulnerabilities** | CVE cards: CVSS, EPSS, KEV status and date, affected profile products, every article that mentions the CVE. |
+| **Sources** | Health: last successful poll, failure count, items in the last 7 days. |
+
+An item row shows title, source, age, category, reason chips, CVE chips. Activating it opens the original article in a new tab; the dashboard never embeds or proxies third-party content.
+
+### UI/UX rules
+
+- Content-first single column, generous line height, readable measure; no sidebar chrome, no cards-in-cards.
+- System font stack; light and dark themes from `prefers-color-scheme`; no web fonts, icons inline.
+- Responsive from 360 px; touch targets ≥ 44 px.
+- WCAG 2.2 AA: contrast, visible focus, semantic landmarks, full keyboard operation (`j`/`k` move, `o` open, `/` search), `prefers-reduced-motion` respected.
+- Works without JavaScript; scripts only enhance.
+- Filter state lives in the URL, so every view is linkable and the back button works.
+- Explicit states: empty ("nothing above threshold today") and a stale-data banner when no source has succeeded recently.
+- Budget: under 50 KB of compressed CSS and JavaScript.
+
+### Access
+
+| `TFA_AUTH_MODE` | Behaviour | Availability |
+|---|---|---|
+| `password` (default) | Built-in single-user login. Argon2id hash, rate-limited attempts, server-side sessions in `HttpOnly; SameSite=Strict` cookies (`Secure` when the base URL is `https`), CSRF tokens on every state-changing request. | First release |
+| `proxy` | Trusts an identity header only from configured proxy addresses. For oauth2-proxy, Authelia, Cloudflare Access, Tailscale Serve and similar. | First release |
+| `oidc` | Built-in OpenID Connect login. SAML is reached through an IdP that bridges it (for example Keycloak or Authentik), not implemented natively. | Later |
+| `none` | No login. Must be set explicitly; intended for loopback-only use. | First release |
+
+Until the built-in login is implemented, the only supported setup is `none` on the loopback interface.
+
+---
+
+## 7. Deployment
+
+### Supported: Docker Compose
+
+```yaml
+# compose.yaml (shape, not final)
+x-app: &app
+  image: ghcr.io/<owner>/threat-feed-aggregator:<version>@sha256:…
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  volumes:
+    - data:/data
+    - ./config:/config:ro
+
+services:
+  migrate: { <<: *app, command: ["tfa", "migrate"] }
+  worker:  { <<: *app, command: ["tfa", "worker"] }   # no ports
+  web:
+    <<: *app
+    command: ["tfa", "web"]
+    ports: ["127.0.0.1:8000:8000"]                     # loopback only
+```
+
+`worker` and `web` start after `migrate` exits successfully. Secrets (optional NVD key, admin password hash) come from `.env` or `*_FILE` variables and go only to the role that needs them.
+
+### Reaching it from other devices
+
+The project does not choose this for you. The deployment guide documents three patterns, safest first:
+
+1. **Private overlay network** (Tailscale, WireGuard): nothing is published to the internet.
+2. **Identity-aware tunnel or proxy** (Cloudflare Tunnel + Access, oauth2-proxy, Authelia) with `TFA_AUTH_MODE=proxy`.
+3. **Reverse proxy with TLS** (Caddy, nginx, Traefik) in front of the built-in login. Public exposure is at the operator's own risk and is labelled so.
+
+The app speaks plain HTTP; TLS always terminates in front of it.
+
+### Examples, not commitments
+
+| Target | Form | Availability |
+|---|---|---|
+| Kubernetes | Helm chart: one pod with `worker` and `web` containers sharing a volume, `replicas: 1`, restricted pod security, NetworkPolicies (web: no egress; worker: no ingress) | Later |
+| A small cloud VM | Terraform example: one instance running the Compose file, no inbound rules, access through the provider's session manager or an overlay network | Later |
+| Other clouds | Same Compose file on any VM | Documentation only |
+
+---
+
+## 8. Key decisions
+
+### ADR-001 — No LLM in the pipeline
+
+- **Context.** Scoring every item with an LLM has an open-ended cost and adds a prompt-injection surface fed by untrusted text.
+- **Decision.** Deterministic rules plus public signals (KEV, EPSS, CVSS, CPE).
+- **Consequences.** Predictable cost; fully testable and explainable; no semantic understanding, so quality depends on aliases and rules. Summaries are the feed's own excerpt.
+
+### ADR-002 — Two record kinds joined by CVE ID
+
+- **Decision.** `items` (anything with a URL) and `cves` (enrichment). Articles reference CVEs; structured feeds update CVE records.
+- **Consequences.** A KEV addition re-ranks every article that mentioned that CVE. Items without a CVE rely on alias matching only.
+
+### ADR-003 — Sources and profile are mounted configuration
+
+- **Decision.** The repository ships `config.example/`. The real `config/` directory is git-ignored and mounted read-only. Settings come from environment variables; secrets from `.env` or `*_FILE`.
+- **Consequences.** Enabling a source is a file edit. CI fails if anything under `config/` or a `.env` file is tracked.
+
+### ADR-004 — Portable and container-first
+
+- **Context.** Anyone should be able to run it, and the workload is tiny: a few dozen feeds polled every 15–60 minutes.
+- **Decision.** One OCI image, Docker Compose as the supported way to run it, no cloud dependency.
+- **Alternatives.** Serverless on a cloud provider (functions, a managed database, a CDN with edge authentication): near-zero running cost, but every user needs an account with that provider and its infrastructure tooling. Supporting both: two architectures for one maintainer.
+- **Consequences.** It runs in minutes on a laptop, a home server or any VM. Cloud and Kubernetes deployments are thin examples around the same image. The operator runs a long-lived process and pays for wherever it lives.
+
+### ADR-005 — One image, separate `worker` and `web` roles
+
+- **Context.** The component that parses hostile input should not be the component that accepts connections.
+- **Decision.** Same image, different commands. `worker` has outbound access and no port; `web` has a port and makes no outbound calls.
+- **Alternatives.** A single process (simpler, but one compromise covers both directions); separate images (more to build, sign and version).
+- **Consequences.** In Compose the separation is by process and published ports; in Kubernetes NetworkPolicies enforce it. One artifact to scan and sign.
+
+### ADR-006 — SQLite by default
+
+- **Decision.** SQLite in WAL mode on a named volume, through SQLAlchemy and Alembic. `worker` is the only writer of feed data; `web` writes only sessions and item state.
+- **Alternatives.** Postgres from day one (a second container and a password for a few megabytes of data); a document store (no benefit at this size).
+- **Consequences.** Zero-configuration start and trivial backup (one file). The volume must be a local named volume, not a network share. Postgres can be added later behind the same models if a multi-pod Kubernetes deployment needs it.
+
+### ADR-007 — Server-rendered dashboard with a small backend
+
+- **Context.** The dashboard is the only way to read items, and it must meet a high security bar.
+- **Decision.** FastAPI serves auto-escaped templates plus a few form endpoints for read state and bookmarks. No public JSON API.
+- **Alternatives.** A static site built from pre-computed JSON (no server code at all, but no read state across devices); a single-page application with an API (more code and a larger surface for the same views).
+- **Consequences.** Read state and bookmarks work across devices. There is server code to keep patched; §9 lists the controls.
+
+### ADR-008 — Private by default, authentication in layers
+
+- **Decision.** Compose binds to loopback. Built-in single-user login is the default mode; a trusted-proxy mode covers external identity; OIDC follows; `none` is explicit. Exposure patterns are documented, not automated.
+- **Alternatives.** No built-in auth, proxy only (unsafe for the operator who skips the proxy); a full identity stack in the app (large surface for a personal tool).
+- **Consequences.** Safe out of the box on a laptop; sensible on a home server; possible, with eyes open, on the internet.
+
+### ADR-009 — Python toolchain
+
+- **Decision.** Python 3.14, `uv` with a committed lock file, FastAPI and uvicorn, SQLAlchemy and Alembic, httpx, pydantic-settings, structlog, tenacity; ruff, mypy in strict mode, pytest. Multi-stage Dockerfile on digest-pinned slim images, non-root user.
+- **Consequences.** Mature libraries for feed parsing and HTTP; strict typing; a reproducible build from the lock file.
+
+### ADR-010 — Notifications are a separate concern
+
+- **Decision.** The first release has no push channel. A `Notifier` interface keeps the pipeline independent of delivery; Telegram is the first planned implementation and receives only `priority` items.
+- **Consequences.** Until a notifier exists, urgent items are seen only when the dashboard is opened.
+
+---
+
+## 9. Security
+
+### Ingestion (`worker`)
+
+| Threat | Control |
+|---|---|
+| SSRF, including into the operator's own network | Fetch only registry URLs; `https` only; resolve and reject private, loopback, link-local and metadata ranges unless a host is explicitly allow-listed; redirects re-validated, same registrable domain, max 3. Article links found inside feeds are never fetched. |
+| Oversized or slow responses | 5 MB streamed cap, connect 5 s / total 20 s, max 200 entries per poll, bounded concurrency. |
+| XML attacks (XXE, entity expansion) | Hardened parser with DTDs and external entities disabled. |
+| Poisoned content steering ranking | Source tiers; muted keywords; reasons shown for every item. |
+| A failing source blocking others | Per-source timeout, failure counter and exponential backoff. |
+
+### Dashboard (`web`)
+
+| Threat | Control |
+|---|---|
+| Unauthenticated access | Loopback bind by default; login required unless `none` is set explicitly; trusted-proxy header honoured only from configured addresses. |
+| Credential attacks | Argon2id; attempt rate limiting and lockout back-off; generic error messages; no default password — the first-run hash is supplied by the operator. |
+| Session theft and fixation | Random 256-bit session IDs stored hashed; `HttpOnly; SameSite=Strict`; rotation at login; idle and absolute expiry; sign-out deletes the session. |
+| CSRF | Per-session token on every state-changing request, checked server-side, plus `SameSite=Strict`. |
+| Stored XSS from feed content | No HTML is stored. Templates auto-escape; scripts use `textContent` only. CSP: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. No inline scripts or styles. |
+| Malicious or tracking links | Only `https` URLs become links; hostname shown next to the title; `rel="noopener noreferrer"`; `Referrer-Policy: no-referrer`. |
+| Clickjacking, MIME sniffing | `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, restrictive `Permissions-Policy`; HSTS when the base URL is `https`. |
+| Injection | Parameterised queries through SQLAlchemy only; request models with length and type limits. |
+| Third-party code in the browser | None: no CDN, no analytics, no external requests. |
+
+### Container and host
+
+| Threat | Control |
+|---|---|
+| Container breakout or privilege gain | Non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, no Docker socket, no host mounts except read-only `config/`. |
+| Secret leakage into the image | `.dockerignore` is an allow-list; secrets arrive at run time only. |
+| Tampered or vulnerable image | Digest-pinned base images; release images are scanned, signed and published with an SBOM and build provenance. |
+| Data loss | One SQLite file on a named volume; documented backup command. |
+| Leaks in logs | Structured logs; the profile, credentials and session IDs are never logged. |
