@@ -24,6 +24,14 @@ docker build --tag threat-feed-aggregator:dev .
 docker run --rm --read-only --cap-drop ALL threat-feed-aggregator:dev tfa --version
 ```
 
+Run the three roles the way the quick start will:
+
+```sh
+cp -r config.example config
+cp .env.example .env
+docker compose up --build
+```
+
 The image runs as an unprivileged user on a read-only root filesystem. CI builds it and starts every role the same way on each pull request.
 
 ## Layout

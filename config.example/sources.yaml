@@ -1,0 +1,16 @@
+# Sources the worker polls. Copy this folder to config/ (git-ignored) and edit the copy.
+# Draft format until the first release; docs/architecture.md, section 3, describes it.
+- id: cisa-kev
+  adapter: kev_json
+  url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+  category: vuln-data
+  enabled: true
+  poll_minutes: 60
+
+- id: cert-ua
+  adapter: rss
+  url: https://cert.gov.ua/api/articles/rss
+  category: gov
+  tier: 1
+  enabled: true
+  poll_minutes: 30
