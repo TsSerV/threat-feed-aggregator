@@ -1,0 +1,112 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so new advisories and new CodeQL queries are seen without a code change.
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. Runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  codeql:
+    # Code scanning rules and required checks refer to these names. Keep them stable.
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # to upload the results to the code scanning alerts
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Python code and the workflows themselves.
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          # Neither language is compiled, so CodeQL reads the source as it is.
+          build-mode: none
+          queries: security-extended
+
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
+
+  dependency-review:
+    # The required status check on main refers to this name. Keep it stable.
+    name: dependency-review
+    # Compares the dependencies of a pull request with its base, so it has nothing to do
+    # on a push or a scheduled run.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Reads the dependency graph through the API, so no checkout is needed.
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          # Any known vulnerability in a new or changed dependency, at any severity and in any
+          # scope, including development tools and the actions themselves.
+          fail-on-severity: low
+          fail-on-scopes: runtime, development, unknown
+          # Licences compatible with shipping the code in an MIT-licensed image.
+          allow-licenses: >-
+            MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, PSF-2.0,
+            Python-2.0, MPL-2.0, Unlicense, CC0-1.0
+          # Writing a comment would need a token that can write to pull requests.
+          comment-summary-in-pr: never
+
+  pip-audit:
+    # The required status check on main refers to this name. Keep it stable.
+    name: pip-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Fail instead of rewriting uv.lock when it no longer matches pyproject.toml.
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      # Every locked dependency of every group, read from uv.lock. Runs pip-audit from the
+      # lock file as well, so the auditor is pinned and hash-checked like everything else.
+      - run: make audit
+
+  gitleaks:
+    # The required status check on main refers to this name. Keep it stable.
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history: a secret removed in a later commit is still published.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The official image, pinned by digest. It reads the repository from a read-only mount
+      # with no network and no capabilities, and --redact keeps any finding out of the log.
+      - name: Scan the git history for secrets
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --volume "$PWD:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --no-banner --redact --verbose /repo

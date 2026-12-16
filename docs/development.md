@@ -9,7 +9,9 @@ uv sync
 make check
 ```
 
-`make check` runs everything CI runs: ruff (lint and format), mypy in strict mode, and pytest. `make format` rewrites files to match the style.
+`make check` runs what the CI `check` job runs: a check that no private file (local configuration, `.env`, a database, personal notes) is tracked, ruff (lint and format), mypy in strict mode, and pytest. `make format` rewrites files to match the style.
+
+`make audit` checks every locked dependency for known vulnerabilities with pip-audit. It needs the network.
 
 Run the command from the checkout:
 
@@ -34,11 +36,23 @@ docker compose up --build
 
 The image runs as an unprivileged user on a read-only root filesystem. CI builds it and starts every role the same way on each pull request.
 
+## Security checks
+
+The Security workflow runs on every pull request, on `main`, and once a week:
+
+- CodeQL scans the Python code and the workflows.
+- Dependency review fails a pull request that adds a dependency with a known vulnerability or a licence outside the allowed list.
+- pip-audit checks every locked dependency, the same way as `make audit`.
+- gitleaks scans the whole git history for secrets.
+
+After changing a workflow, run [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh/); after changing the Dockerfile, run [hadolint](https://github.com/hadolint/hadolint).
+
 ## Layout
 
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command
 tests/                        tests, one file per module
+scripts/                      repository tooling, such as the private-files check
 docs/                         design and guides
 ```
 
