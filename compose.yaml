@@ -1,0 +1,58 @@
+# One image, three roles. Private by default: only web publishes a port, on this machine only.
+# The roles exit straight away for now, so there are no restart policies yet.
+name: threat-feed-aggregator
+
+x-app: &app
+  build: .
+  image: threat-feed-aggregator:dev
+  # A small init as PID 1 forwards signals, so stopping is quick and clean.
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # Limits a runaway parse of a hostile feed.
+  mem_limit: 512m
+  pids_limit: 256
+  volumes:
+    - data:/data
+
+services:
+  # Runs once, then exits. worker and web start only if it exits 0.
+  migrate:
+    <<: *app
+    command: ["tfa", "migrate"]
+
+  worker:
+    <<: *app
+    command: ["tfa", "worker"]
+    # The only role that reads the sources and the profile, and the only one given secrets.
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - data:/data
+      - type: bind
+        source: ./config
+        target: /config
+        read_only: true
+        bind:
+          # Fail if config/ is missing instead of mounting an empty folder.
+          create_host_path: false
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    <<: *app
+    command: ["tfa", "web"]
+    ports:
+      # This machine only. Read docs/architecture.md, section 7, before changing it.
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  data:

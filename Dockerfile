@@ -17,8 +17,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Run stage: plain slim Python, no uv, no build tools.
 FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
+# /data is the only writable path. A new named volume copies its owner from the image,
+# so the unprivileged user can write the database there.
 RUN groupadd --system --gid 999 app \
-    && useradd --system --uid 999 --gid 999 --no-create-home --shell /usr/sbin/nologin app
+    && useradd --system --uid 999 --gid 999 --no-create-home --shell /usr/sbin/nologin app \
+    && mkdir /data \
+    && chown 999:999 /data
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv

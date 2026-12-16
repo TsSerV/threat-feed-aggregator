@@ -1,0 +1,16 @@
+# What you run, and how loud the dashboard should be. Copy this folder to config/ and edit the copy.
+# The products below are examples; replace them with your own. Your copy is git-ignored.
+# Draft format until the first release; docs/architecture.md, section 5, describes the scoring.
+products:
+  - name: Terraform
+    aliases: [terraform]
+    cpe: hashicorp:terraform
+  - name: Kubernetes
+    aliases: [kubernetes, k8s]
+    cpe: kubernetes:kubernetes
+
+muted_keywords: []
+
+thresholds:
+  priority: 70
+  feed: 20
