@@ -1,4 +1,4 @@
-# Threat Feed Aggregator — Architecture
+# Threat Feed Aggregator - Architecture
 
 How Threat Feed Aggregator works, what it stores, how it is secured, and why each choice was made. The design is accepted; details are settled during implementation.
 
@@ -76,7 +76,7 @@ One image, three commands:
 Sources are data, not code. A registry entry selects an adapter and can be switched on or off by editing a mounted file; `worker` reloads it without a rebuild.
 
 ```yaml
-# config.example/sources.yaml — copy to config/ (git-ignored) and edit
+# config.example/sources.yaml - copy to config/ (git-ignored) and edit
 - id: cisa-kev
   adapter: kev_json
   url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
@@ -126,7 +126,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 |---|---|
 | `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` |
 | `cves` | `cve_id`, `cvss`, `epss`, `kev_added_at`, `cpe_products`, `first_seen_at` |
-| `item_cves` | `item_id`, `cve_id` — join for the per-CVE view and for re-scoring |
+| `item_cves` | `item_id`, `cve_id` - join for the per-CVE view and for re-scoring |
 | `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at` |
 | `users` | `id`, `username`, `password_hash` (single row) |
 | `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at` |
@@ -270,61 +270,61 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 
 ## 8. Key decisions
 
-### ADR-001 — No LLM in the pipeline
+### ADR-001 - No LLM in the pipeline
 
 - **Context.** Scoring every item with an LLM has an open-ended cost and adds a prompt-injection surface fed by untrusted text.
 - **Decision.** Deterministic rules plus public signals (KEV, EPSS, CVSS, CPE).
 - **Consequences.** Predictable cost; fully testable and explainable; no semantic understanding, so quality depends on aliases and rules. Summaries are the feed's own excerpt.
 
-### ADR-002 — Two record kinds joined by CVE ID
+### ADR-002 - Two record kinds joined by CVE ID
 
 - **Decision.** `items` (anything with a URL) and `cves` (enrichment). Articles reference CVEs; structured feeds update CVE records.
 - **Consequences.** A KEV addition re-ranks every article that mentioned that CVE. Items without a CVE rely on alias matching only.
 
-### ADR-003 — Sources and profile are mounted configuration
+### ADR-003 - Sources and profile are mounted configuration
 
 - **Decision.** The repository ships `config.example/`. The real `config/` directory is git-ignored and mounted read-only. Settings come from environment variables; secrets from `.env` or `*_FILE`.
 - **Consequences.** Enabling a source is a file edit. CI fails if anything under `config/` or a `.env` file is tracked.
 
-### ADR-004 — Portable and container-first
+### ADR-004 - Portable and container-first
 
 - **Context.** Anyone should be able to run it, and the workload is tiny: a few dozen feeds polled every 15–60 minutes.
 - **Decision.** One OCI image, Docker Compose as the supported way to run it, no cloud dependency.
 - **Alternatives.** Serverless on a cloud provider (functions, a managed database, a CDN with edge authentication): near-zero running cost, but every user needs an account with that provider and its infrastructure tooling. Supporting both: two architectures for one maintainer.
 - **Consequences.** It runs in minutes on a laptop, a home server or any VM. Cloud and Kubernetes deployments are thin examples around the same image. The operator runs a long-lived process and pays for wherever it lives.
 
-### ADR-005 — One image, separate `worker` and `web` roles
+### ADR-005 - One image, separate `worker` and `web` roles
 
 - **Context.** The component that parses hostile input should not be the component that accepts connections.
 - **Decision.** Same image, different commands. `worker` has outbound access and no port; `web` has a port and makes no outbound calls.
 - **Alternatives.** A single process (simpler, but one compromise covers both directions); separate images (more to build, sign and version).
 - **Consequences.** In Compose the separation is by process and published ports; in Kubernetes NetworkPolicies enforce it. One artifact to scan and sign.
 
-### ADR-006 — SQLite by default
+### ADR-006 - SQLite by default
 
 - **Decision.** SQLite in WAL mode on a named volume, through SQLAlchemy and Alembic. `worker` is the only writer of feed data; `web` writes only sessions and item state.
 - **Alternatives.** Postgres from day one (a second container and a password for a few megabytes of data); a document store (no benefit at this size).
 - **Consequences.** Zero-configuration start and trivial backup (one file). The volume must be a local named volume, not a network share. Postgres can be added later behind the same models if a multi-pod Kubernetes deployment needs it.
 
-### ADR-007 — Server-rendered dashboard with a small backend
+### ADR-007 - Server-rendered dashboard with a small backend
 
 - **Context.** The dashboard is the only way to read items, and it must meet a high security bar.
 - **Decision.** FastAPI serves auto-escaped templates plus a few form endpoints for read state and bookmarks. No public JSON API.
 - **Alternatives.** A static site built from pre-computed JSON (no server code at all, but no read state across devices); a single-page application with an API (more code and a larger surface for the same views).
 - **Consequences.** Read state and bookmarks work across devices. There is server code to keep patched; §9 lists the controls.
 
-### ADR-008 — Private by default, authentication in layers
+### ADR-008 - Private by default, authentication in layers
 
 - **Decision.** Compose binds to loopback. Built-in single-user login is the default mode; a trusted-proxy mode covers external identity; OIDC follows; `none` is explicit. Exposure patterns are documented, not automated.
 - **Alternatives.** No built-in auth, proxy only (unsafe for the operator who skips the proxy); a full identity stack in the app (large surface for a personal tool).
 - **Consequences.** Safe out of the box on a laptop; sensible on a home server; possible, with eyes open, on the internet.
 
-### ADR-009 — Python toolchain
+### ADR-009 - Python toolchain
 
 - **Decision.** Python 3.14, `uv` with a committed lock file, FastAPI and uvicorn, SQLAlchemy and Alembic, httpx, pydantic-settings, structlog, tenacity; ruff, mypy in strict mode, pytest. Multi-stage Dockerfile on digest-pinned slim images, non-root user.
 - **Consequences.** Mature libraries for feed parsing and HTTP; strict typing; a reproducible build from the lock file.
 
-### ADR-010 — Notifications are a separate concern
+### ADR-010 - Notifications are a separate concern
 
 - **Decision.** The first release has no push channel. A `Notifier` interface keeps the pipeline independent of delivery; Telegram is the first planned implementation and receives only `priority` items.
 - **Consequences.** Until a notifier exists, urgent items are seen only when the dashboard is opened.
@@ -348,7 +348,7 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | Threat | Control |
 |---|---|
 | Unauthenticated access | Loopback bind by default; login required unless `none` is set explicitly; trusted-proxy header honoured only from configured addresses. |
-| Credential attacks | Argon2id; attempt rate limiting and lockout back-off; generic error messages; no default password — the first-run hash is supplied by the operator. |
+| Credential attacks | Argon2id; attempt rate limiting and lockout back-off; generic error messages; no default password - the first-run hash is supplied by the operator. |
 | Session theft and fixation | Random 256-bit session IDs stored hashed; `HttpOnly; SameSite=Strict`; rotation at login; idle and absolute expiry; sign-out deletes the session. |
 | CSRF | Per-session token on every state-changing request, checked server-side, plus `SameSite=Strict`. |
 | Stored XSS from feed content | No HTML is stored. Templates auto-escape; scripts use `textContent` only. CSP: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. No inline scripts or styles. |
