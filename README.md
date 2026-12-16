@@ -53,6 +53,7 @@ Both files are git-ignored. The worker picks up changes on its next cycle.
 - [Architecture and decisions](docs/architecture.md): how it works, what it stores, the
   threat model, and why each choice was made.
 - [Development](docs/development.md): setting up, running the checks, and how changes are made.
+- [Security policy](SECURITY.md): how to report a vulnerability.
 
 ## License
 
