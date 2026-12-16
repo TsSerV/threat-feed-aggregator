@@ -1,0 +1,10 @@
+# Allow-list. The build sees only these, so .env, config/, data and any new secret file stay out.
+*
+!src
+!pyproject.toml
+!uv.lock
+!.python-version
+# pyproject.toml names them, so the package build needs them.
+!README.md
+!LICENSE
+**/__pycache__

@@ -17,6 +17,15 @@ Run the command from the checkout:
 uv run tfa --help
 ```
 
+## Container image
+
+```sh
+docker build --tag threat-feed-aggregator:dev .
+docker run --rm --read-only --cap-drop ALL threat-feed-aggregator:dev tfa --version
+```
+
+The image runs as an unprivileged user on a read-only root filesystem. CI builds it and starts every role the same way on each pull request.
+
 ## Layout
 
 ```
