@@ -1,17 +1,22 @@
 import logging
 import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 import structlog
 
 
 @pytest.fixture(autouse=True)
-def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests see the defaults, whatever TFA_ variables the developer's shell exports."""
+def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Tests see the defaults, whatever TFA_ variables the developer's shell exports.
+
+    The data directory is the exception: the default exists only in the image.
+    """
     for name in list(os.environ):
         if name.upper().startswith("TFA_"):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("TFA_DATA_DIR", str(tmp_path))
 
 
 @pytest.fixture(autouse=True)

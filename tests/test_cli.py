@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,7 +18,29 @@ def test_help_lists_every_role(capsys: pytest.CaptureFixture[str]) -> None:
         assert role in out
 
 
-@pytest.mark.parametrize("role", sorted(ROLES))
+def log_lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+
+
+def test_migrate_creates_the_database(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["migrate"]) == 0
+    assert (tmp_path / "tfa.db").is_file()
+    assert log_lines(capsys)[-1]["event"] == "database is up to date"
+
+
+def test_a_role_that_fails_logs_one_line_and_exits_with_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "tfa.db").write_text("this is not a database, however long it goes on")
+
+    assert main(["migrate"]) == 1
+    line = log_lines(capsys)[-1]
+    assert line["event"] == "role failed"
+    assert line["level"] == "error"
+    assert "file is not a database" in line["exception"]
+
+
+@pytest.mark.parametrize("role", ["web", "worker"])
 def test_each_role_starts_and_exits_cleanly(role: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([role]) == 0
     line = json.loads(capsys.readouterr().err)

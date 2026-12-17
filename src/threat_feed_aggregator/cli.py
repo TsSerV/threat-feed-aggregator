@@ -2,20 +2,35 @@
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import structlog
 
 from threat_feed_aggregator import __version__
+from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.logs import configure_logging
-from threat_feed_aggregator.settings import SettingsError, load_settings
+from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
 
 log = structlog.stdlib.get_logger()
 
-ROLES: dict[str, str] = {
-    "migrate": "Apply database migrations, then exit.",
-    "worker": "Fetch, normalise and score items from the configured sources.",
-    "web": "Serve the dashboard.",
+
+class Role(NamedTuple):
+    help: str
+    run: Callable[[Settings], None]
+
+
+def not_implemented(_settings: Settings) -> None:
+    """Stands in for a role that arrives in a later change."""
+    log.warning("not implemented yet")
+
+
+ROLES: dict[str, Role] = {
+    "migrate": Role("Apply database migrations, then exit.", migrate),
+    "worker": Role(
+        "Fetch, normalise and score items from the configured sources.", not_implemented
+    ),
+    "web": Role("Serve the dashboard.", not_implemented),
 }
 
 
@@ -26,8 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    for name, help_text in ROLES.items():
-        commands.add_parser(name, help=help_text, description=help_text)
+    for name, role in ROLES.items():
+        commands.add_parser(name, help=role.help, description=role.help)
     return parser
 
 
@@ -40,6 +55,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"tfa: invalid settings\n{error}", file=sys.stderr)
         return 2
     configure_logging(settings, role=args.command)
-    # The roles arrive in later changes. Until then each one starts, reports and exits cleanly.
-    log.warning("not implemented yet")
+    try:
+        ROLES[args.command].run(settings)
+    except Exception:
+        # Python would print a bare traceback, outside the log format.
+        log.exception("role failed")
+        return 1
     return 0

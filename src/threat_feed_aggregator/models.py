@@ -1,0 +1,73 @@
+"""Database tables. docs/architecture.md, section 4, describes the whole data model.
+
+A column or table is added, with its migration, together with the code that uses it.
+"""
+
+from datetime import UTC, datetime
+from typing import Any, ClassVar
+
+from sqlalchemy import DateTime, Dialect, MetaData, String, TypeDecorator
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class UtcDateTime(TypeDecorator[datetime]):
+    """A point in time. SQLite has no time zones, so it is stored in UTC and read back as UTC."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("a time without a time zone is ambiguous")
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        return None if value is None else value.replace(tzinfo=UTC)
+
+
+class Base(DeclarativeBase):
+    # Migrations refer to constraints by name, and SQLite gives them none by itself.
+    metadata = MetaData(
+        naming_convention={
+            "ix": "ix_%(table_name)s_%(column_0_N_name)s",
+            "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+            "ck": "ck_%(table_name)s_%(constraint_name)s",
+            "fk": "fk_%(table_name)s_%(column_0_N_name)s",
+            "pk": "pk_%(table_name)s",
+        }
+    )
+    type_annotation_map: ClassVar[dict[Any, Any]] = {datetime: UtcDateTime}
+
+
+class Item(Base):
+    """Anything with a URL that a source published. All text is plain text, never HTML."""
+
+    __tablename__ = "items"
+
+    # SHA-256 of the canonical URL, in hex, so a second copy conflicts with the first.
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_id: Mapped[str]
+    category: Mapped[str]
+    title: Mapped[str]
+    url: Mapped[str]
+    excerpt: Mapped[str]
+    # When the source gives no usable date, the time the item was first seen.
+    published_at: Mapped[datetime] = mapped_column(index=True)
+    first_seen_at: Mapped[datetime]
+
+
+class SourceState(Base):
+    """What the worker remembers between polls. The source itself is configuration."""
+
+    __tablename__ = "source_state"
+
+    source_id: Mapped[str] = mapped_column(primary_key=True)
+    # Sent back to the source, so it can answer "not modified".
+    etag: Mapped[str | None]
+    last_modified: Mapped[str | None]
+    last_success_at: Mapped[datetime | None]
+    consecutive_failures: Mapped[int] = mapped_column(default=0)
+    # Empty means due now.
+    next_poll_at: Mapped[datetime | None]

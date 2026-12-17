@@ -120,7 +120,7 @@ The catalog ships in `config.example/sources.yaml`. Every entry can be switched 
 
 ## 4. Data model
 
-Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL mode is the default store (ADR-006).
+Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL mode is the default store (ADR-006). Columns and tables arrive with the feature that uses them.
 
 | Table | Key columns |
 |---|---|
@@ -133,6 +133,8 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | `item_state` | `user_id`, `item_id`, `read_at`, `bookmarked_at` |
 
 - Indexes on `items(published_at)`, `items(score)`, `items(cluster_id)`.
+- Times are stored in UTC. `published_at` falls back to `first_seen_at` when a source gives no usable date, so every item has a place in the order.
+- `tfa migrate` applies all pending migrations in one transaction, so a failed upgrade leaves the database as it was. There are no downgrades: to go back, restore the backup taken before the upgrade.
 - Retention: `worker` deletes items older than 180 days (bookmarked items are kept); CVE records are kept.
 - Only title, link and a short excerpt are stored. Full article text is never stored or redistributed. Raw feed payloads are not kept.
 
