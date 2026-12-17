@@ -4,7 +4,13 @@ import argparse
 import sys
 from collections.abc import Sequence
 
+import structlog
+
 from threat_feed_aggregator import __version__
+from threat_feed_aggregator.logs import configure_logging
+from threat_feed_aggregator.settings import SettingsError, load_settings
+
+log = structlog.stdlib.get_logger()
 
 ROLES: dict[str, str] = {
     "migrate": "Apply database migrations, then exit.",
@@ -27,6 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        settings = load_settings()
+    except SettingsError as error:
+        # Logging is not set up yet: how to set it up is one of the settings.
+        print(f"tfa: invalid settings\n{error}", file=sys.stderr)
+        return 2
+    configure_logging(settings, role=args.command)
     # The roles arrive in later changes. Until then each one starts, reports and exits cleanly.
-    print(f"tfa {args.command}: not implemented yet", file=sys.stderr)
+    log.warning("not implemented yet")
     return 0
