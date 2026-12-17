@@ -13,7 +13,9 @@ dependencies = []
 tfa = "threat_feed_aggregator.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.16,<0.14.0"]
+# The same range as required-version below: any uv 0.13 then builds the package with its own
+# copy of the backend, without downloading uv_build.
+requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
 
 [dependency-groups]
@@ -23,8 +25,19 @@ audit = [
 dev = [
     "mypy>=2.4.1",
     "pytest>=9.2.0",
-    "ruff>=0.17.7",
+    "ruff>=0.17.6",
 ]
+
+[tool.uv]
+# uv 0.13 writes and reads the current uv.lock format. An older uv would rewrite the lock in an
+# older one, so it refuses to run here. No upper bound: Dependabot runs its own uv, and a bound
+# would stop its updates whenever its uv moves on first.
+required-version = ">=0.13"
+# Resolve only to releases at least seven days old, the cooldown Dependabot also keeps, so a
+# broken or compromised release has time to be caught first. For a fix that cannot wait, add
+# exclude-newer-package = { <name> = false } here, lock, and remove it once the release is a
+# week old.
+exclude-newer = "7 days"
 
 [tool.ruff]
 line-length = 100

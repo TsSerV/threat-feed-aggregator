@@ -1,4 +1,4 @@
-# Build stage: the uv image, at the same uv version that wrote uv.lock.
+# Build stage: the uv image. Any uv 0.13 reads uv.lock; pyproject.toml refuses an older one.
 FROM ghcr.io/astral-sh/uv:0.13.16-python3.14-trixie-slim@sha256:f2d2167dba93301db72c4abb7eac15033ea3e10f93d8cf4fcf0aaad7b403f74d AS builder
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0
 WORKDIR /app
