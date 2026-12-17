@@ -84,6 +84,9 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          # As in ci.yml: the newest uv known to this setup-uv release, checksum-verified.
+          version: latest-known
+          require-checksums: true
           enable-cache: true
 
       # Every locked dependency of every group, read from uv.lock. Runs pip-audit from the

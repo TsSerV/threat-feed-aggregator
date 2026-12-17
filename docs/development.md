@@ -1,6 +1,6 @@
 # Development
 
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/). It installs Python 3.14 for you.
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.13 or later; an older uv refuses to run in this project, because it would rewrite `uv.lock` in an older format. uv installs Python 3.14 for you.
 
 ```sh
 git clone https://github.com/TsSerV/threat-feed-aggregator.git
@@ -12,6 +12,8 @@ make check
 `make check` runs what the CI `check` job runs: a check that no private file (local configuration, `.env`, a database, personal notes) is tracked, ruff (lint and format), mypy in strict mode, and pytest. `make format` rewrites files to match the style.
 
 `make audit` checks every locked dependency for known vulnerabilities with pip-audit. It needs the network.
+
+Dependencies resolve only to releases at least seven days old (`exclude-newer` in `pyproject.toml`), the same cooldown Dependabot keeps, so `uv add` and `uv lock` never pick a release published hours ago. For a fix that cannot wait, the comment next to that setting says how to let one package through.
 
 Run the command from the checkout:
 

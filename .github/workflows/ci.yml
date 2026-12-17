@@ -29,6 +29,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          # The newest uv this setup-uv release knows, not the newest published. It moves only
+          # when Dependabot updates setup-uv, after the 7-day cooldown, and its checksum ships
+          # with setup-uv, so the download is verified.
+          version: latest-known
+          require-checksums: true
           enable-cache: true
 
       # Installs the Python version in .python-version, then the locked dependencies.
