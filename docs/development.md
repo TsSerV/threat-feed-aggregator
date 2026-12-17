@@ -18,11 +18,23 @@ Dependencies resolve only to releases at least seven days old (`exclude-newer` i
 Run the command from the checkout:
 
 ```sh
+mkdir -p data
+export TFA_DATA_DIR=data TFA_LOG_FORMAT=console
 uv run tfa --help
-TFA_LOG_FORMAT=console uv run tfa worker
+uv run tfa migrate
 ```
 
-Settings are `TFA_` environment variables; `.env.example` lists them. Logs are JSON, one object per line on stderr. `TFA_LOG_FORMAT=console` makes them easier to read, and `TFA_LOG_LEVEL=debug` shows more.
+Settings are `TFA_` environment variables; `.env.example` lists the ones an operator sets. `TFA_DATA_DIR` is the folder of the database. It defaults to `/data`, the volume in the container, so a run from the checkout needs its own; `data/` is git-ignored. Logs are JSON, one object per line on stderr. `TFA_LOG_FORMAT=console` makes them easier to read, and `TFA_LOG_LEVEL=debug` shows more.
+
+## Changing the database
+
+The tables are described in `models.py`, and every change to them needs a migration. With the variables above set and the database up to date, change the model and generate one:
+
+```sh
+uv run alembic revision --autogenerate --rev-id 0002 -m "what changes"
+```
+
+Revision IDs count up. Read the generated file and tidy it: autogenerate misses renames, for example. A test compares the migrations with the models, and fails when one is missing. Never edit a migration that has reached `main`.
 
 ## Container image
 
@@ -60,7 +72,7 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 ## Layout
 
 ```
-src/threat_feed_aggregator/   the package; cli.py is the `tfa` command
+src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
 tests/                        tests, one file per module
 scripts/                      repository tooling, such as the private-files check
 docs/                         design and guides

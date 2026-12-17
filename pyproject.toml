@@ -8,7 +8,9 @@ license-files = ["LICENSE"]
 authors = [{ name = "Serhii Tsykunov" }]
 requires-python = ">=3.14"
 dependencies = [
+    "alembic>=1.20.1",
     "pydantic-settings>=2.16.4",
+    "sqlalchemy>=2.1.10",
     "structlog>=26.1.0",
 ]
 
@@ -41,6 +43,11 @@ required-version = ">=0.13"
 # exclude-newer-package = { <name> = false } here, lock, and remove it once the release is a
 # week old.
 exclude-newer = "7 days"
+
+[tool.alembic]
+# For writing a migration; docs/development.md shows how. `tfa migrate` does not read this.
+script_location = "src/threat_feed_aggregator/migrations"
+file_template = "%%(rev)s_%%(slug)s"
 
 [tool.ruff]
 line-length = 100

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from threat_feed_aggregator.settings import SettingsError, load_settings
+from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
 
 
 def test_defaults_suit_a_container() -> None:
@@ -10,6 +10,21 @@ def test_defaults_suit_a_container() -> None:
 
     assert settings.log_level == "info"
     assert settings.log_format == "json"
+    assert Settings.model_fields["data_dir"].default == Path("/data")
+
+
+@pytest.mark.parametrize("set_explicitly", [True, False])
+def test_the_data_directory_must_exist(
+    set_explicitly: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    if set_explicitly:
+        monkeypatch.setenv("TFA_DATA_DIR", str(tmp_path / "missing"))
+    else:
+        monkeypatch.delenv("TFA_DATA_DIR")
+        monkeypatch.setattr(Path, "is_dir", lambda _path: False)
+
+    with pytest.raises(SettingsError, match="TFA_DATA_DIR"):
+        load_settings()
 
 
 def test_values_come_from_prefixed_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:

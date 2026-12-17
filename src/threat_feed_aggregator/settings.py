@@ -4,9 +4,10 @@ What to collect and how to rank it is not here: that is config/sources.yaml and
 config/profile.yaml. A setting is added together with the code that uses it.
 """
 
+from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, ValidationError
+from pydantic import BeforeValidator, DirectoryPath, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_PREFIX = "TFA_"
@@ -33,6 +34,8 @@ class Settings(BaseSettings):
 
     log_level: Annotated[LogLevel, AnyCase] = "info"
     log_format: Annotated[LogFormat, AnyCase] = "json"
+    # The volume in compose.yaml. Must exist: creating it here would hide a missing volume.
+    data_dir: DirectoryPath = Path("/data")
 
 
 def load_settings() -> Settings:
