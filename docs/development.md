@@ -19,7 +19,10 @@ Run the command from the checkout:
 
 ```sh
 uv run tfa --help
+TFA_LOG_FORMAT=console uv run tfa worker
 ```
+
+Settings are `TFA_` environment variables; `.env.example` lists them. Logs are JSON, one object per line on stderr. `TFA_LOG_FORMAT=console` makes them easier to read, and `TFA_LOG_LEVEL=debug` shows more.
 
 ## Container image
 

@@ -15,6 +15,11 @@ x-app: &app
   # Limits a runaway parse of a hostile feed.
   mem_limit: 512m
   pids_limit: 256
+  # Settings every role reads, from .env or the shell. Empty means the default. Secrets do not
+  # belong here: they go only to the role that needs them.
+  environment:
+    TFA_LOG_LEVEL: ${TFA_LOG_LEVEL:-}
+    TFA_LOG_FORMAT: ${TFA_LOG_FORMAT:-}
   volumes:
     - data:/data
 
