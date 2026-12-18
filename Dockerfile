@@ -33,6 +33,12 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# Inside a container 127.0.0.1 is the container itself, so the dashboard has to listen on all of
+# the container's interfaces to be reached at all. What reaches the container is decided where
+# the port is published: compose.yaml publishes it on the host's loopback interface only.
+ENV TFA_WEB_HOST=0.0.0.0
+EXPOSE 8000
+
 USER 999:999
 
 # Compose and Kubernetes choose the role: tfa migrate | worker | web.

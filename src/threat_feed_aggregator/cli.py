@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 import structlog
 
-from threat_feed_aggregator import __version__, worker
+from threat_feed_aggregator import __version__, web, worker
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.logs import configure_logging
 from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
@@ -29,15 +29,14 @@ def run_worker(settings: Settings, options: argparse.Namespace) -> None:
     worker.run(settings, once=options.once)
 
 
-def not_implemented(_settings: Settings, _options: argparse.Namespace) -> None:
-    """Stands in for a role that arrives in a later change."""
-    log.warning("not implemented yet")
+def run_web(settings: Settings, _options: argparse.Namespace) -> None:
+    web.run(settings)
 
 
 ROLES: dict[str, Role] = {
     "migrate": Role("Apply database migrations, then exit.", run_migrate),
     "worker": Role("Fetch, normalise and score items from the configured sources.", run_worker),
-    "web": Role("Serve the dashboard.", not_implemented),
+    "web": Role("Serve the dashboard.", run_web),
 }
 
 # What `tfa health` can ask about: a role that keeps running, and how to tell it is alive.

@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from threat_feed_aggregator import __version__, worker
+from threat_feed_aggregator import __version__, web, worker
 from threat_feed_aggregator.cli import ROLES, main
 from threat_feed_aggregator.settings import load_settings
 
@@ -39,15 +39,6 @@ def test_a_role_that_fails_logs_one_line_and_exits_with_1(
     assert line["event"] == "role failed"
     assert line["level"] == "error"
     assert "file is not a database" in line["exception"]
-
-
-def test_a_role_that_is_not_written_yet_starts_and_exits_cleanly(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert main(["web"]) == 0
-    line = log_lines(capsys)[-1]
-    assert line["role"] == "web"
-    assert line["event"] == "not implemented yet"
 
 
 def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> None:
@@ -103,13 +94,13 @@ def test_a_rejected_sources_file_stops_the_worker_with_the_problems(
     assert "exception" not in line
 
 
-@pytest.mark.parametrize("role", ["migrate", "web"])
 def test_only_the_worker_needs_the_configuration(
-    role: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("TFA_CONFIG_DIR", str(tmp_path / "missing"))
 
-    assert main([role]) == 0
+    assert main(["migrate"]) == 0
+    web.create_app(load_settings()).state.engine.dispose()
 
 
 def test_a_role_uses_the_settings(

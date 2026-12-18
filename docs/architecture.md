@@ -351,15 +351,16 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 
 | Threat | Control |
 |---|---|
+| Another site reading the dashboard through the reader's browser | A site can point a name of its own at `127.0.0.1`, and the browser then treats the dashboard as part of that site. Only requests whose `Host` header is a loopback name are answered, until a base URL can be configured. |
 | Unauthenticated access | Loopback bind by default; login required unless `none` is set explicitly; trusted-proxy header honoured only from configured addresses. |
 | Credential attacks | Argon2id; attempt rate limiting and lockout back-off; generic error messages; no default password - the first-run hash is supplied by the operator. |
 | Session theft and fixation | Random 256-bit session IDs stored hashed; `HttpOnly; SameSite=Strict`; rotation at login; idle and absolute expiry; sign-out deletes the session. |
 | CSRF | Per-session token on every state-changing request, checked server-side, plus `SameSite=Strict`. |
 | Stored XSS from feed content | No HTML is stored. Templates auto-escape; scripts use `textContent` only. CSP: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. No inline scripts or styles. |
 | Malicious or tracking links | Only `https` URLs to a named site are stored, without tracking parameters; a link to a numeric address or a bare host name, which could point into the reader's own network, is dropped at ingestion. Hostname shown next to the title; `rel="noopener noreferrer"`; `Referrer-Policy: no-referrer`. |
-| Clickjacking, MIME sniffing | `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, restrictive `Permissions-Policy`; HSTS when the base URL is `https`. |
+| Clickjacking, MIME sniffing | `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, restrictive `Permissions-Policy`; HSTS when the base URL is `https`. Pages are sent with `Cache-Control: no-store`. |
 | Injection | Parameterised queries through SQLAlchemy only; request models with length and type limits. |
-| Third-party code in the browser | None: no CDN, no analytics, no external requests. |
+| Third-party code in the browser | None: no CDN, no analytics, no external requests. No interactive API documentation and no JSON API either; errors are plain HTML pages. |
 
 ### Container and host
 

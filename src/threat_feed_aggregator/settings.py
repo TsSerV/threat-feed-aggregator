@@ -7,7 +7,7 @@ config/profile.yaml. A setting is added together with the code that uses it.
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, DirectoryPath, ValidationError
+from pydantic import BeforeValidator, DirectoryPath, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_PREFIX = "TFA_"
@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     # The folder with sources.yaml. Not checked here: only the worker is given it, and the
     # worker reports a missing file itself.
     config_dir: Path = Path("/config")
+    # Where the dashboard listens: this machine only. The image sets 0.0.0.0, which inside a
+    # container is the container's own network, and compose.yaml decides what reaches it.
+    web_host: str = "127.0.0.1"
+    web_port: Annotated[int, Field(ge=1, le=65535)] = 8000
 
 
 def load_settings() -> Settings:
