@@ -3,10 +3,10 @@
 
 # Threat Feed Aggregator
 
-Threat Feed Aggregator will collect security news, analysis, post-mortems and vulnerability
-advisories from the sources you choose, and rank them against the software you run. It is
-self-hosted and starts with one command. It uses no LLM: every item shows the rules that
-put it in front of you.
+Threat Feed Aggregator collects security news, analysis, post-mortems and vulnerability
+advisories from the sources you choose, and will rank them against the software you run. It
+is self-hosted and starts with one command. It uses no LLM: every item will show the rules
+that put it in front of you.
 
 ## Why
 
@@ -22,9 +22,22 @@ run. Commercial tools filter it for teams, at team prices. This is the personal 
 
 ## Status
 
-Early. Nothing runs yet. The design is in
-[Architecture and decisions](docs/architecture.md), and the quick start below describes the
-first release.
+Early, and already usable as a plain reader.
+
+What works today:
+
+- It reads the RSS and Atom feeds you list, a few at a time, each on its own schedule.
+- It stores every article once, as plain text with a clean link, whatever the feed sent.
+- The dashboard shows the last 24 hours, newest first, in a light or a dark theme.
+
+What does not yet:
+
+- Vulnerability data (CISA KEV, EPSS, CVSS) and ranking against your stack. The points
+  under "Why" describe where this is going.
+- Read state, search and older days.
+- A login. Until there is one, the dashboard is for your own machine only.
+
+The design is in [Architecture and decisions](docs/architecture.md).
 
 ## Quick start
 
@@ -38,16 +51,19 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Open <http://127.0.0.1:8000>. The dashboard listens on your own machine only.
+The first start builds the image, which takes about a minute. Then open
+<http://127.0.0.1:8000>: the first articles are there within seconds. The dashboard listens
+on your own machine only.
 
-Then make it yours:
+Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
+`https` address can be added. The file is git-ignored, and the worker picks up a change
+within half a minute. `config/profile.yaml` will describe the products you run, once
+ranking is there.
 
-- `config/sources.yaml` turns sources on and off.
-- `config/profile.yaml` lists the products you run and sets the thresholds.
-
-Both files are git-ignored. The worker picks up changes on its next cycle.
-
-`docker compose down` stops it and keeps the data. `docker compose down -v` deletes the data.
+- `docker compose logs worker` shows what was read, and why a feed failed if one did.
+- `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the
+  data.
+- To update: `git pull`, then `docker compose up -d --build`.
 
 ## Documentation
 

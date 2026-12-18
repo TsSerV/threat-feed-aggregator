@@ -46,12 +46,13 @@ def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> Non
     capsys.readouterr()
 
     assert main(["worker", "--once"]) == 0
-    loaded, failed = log_lines(capsys)
+    loaded, *failed = log_lines(capsys)
     assert loaded["event"] == "sources loaded"
     assert loaded["role"] == "worker"
     # conftest.py switches the network off, and a source that fails is not a role that fails.
-    assert failed["event"] == "source failed"
-    assert failed["reason"] == "the network is off in tests"
+    assert len(failed) == loaded["enabled"] > 0
+    assert {line["event"] for line in failed} == {"source failed"}
+    assert {line["reason"] for line in failed} == {"the network is off in tests"}
 
 
 def test_health_tells_whether_the_worker_is_alive(capsys: pytest.CaptureFixture[str]) -> None:

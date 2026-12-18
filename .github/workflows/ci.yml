@@ -95,7 +95,9 @@ jobs:
           docker compose logs
           test "$health" = healthy
           # The dashboard from the host, as a browser would ask for it.
-          curl --fail --silent --show-error --dump-header headers.txt http://127.0.0.1:8000/ | grep --quiet '<h1>'
+          # Whether the feeds of the example answered or not, the page is in one of its states.
+          curl --fail --silent --show-error --dump-header headers.txt http://127.0.0.1:8000/ > page.html
+          grep --quiet --extended-regexp 'class="(items|empty)"' page.html
           grep --ignore-case --quiet "^content-security-policy: default-src 'none'" headers.txt
           # Not published on any other interface of the host.
           test "$(docker compose port web 8000)" = 127.0.0.1:8000
