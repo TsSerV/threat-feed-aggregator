@@ -1,0 +1,264 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xml:lang="en-US">
+  <id>tag:github.com,2008:/TsSerV/threat-feed-aggregator/commits/main</id>
+  <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commits/main"/>
+  <link type="application/atom+xml" rel="self" href="https://github.com/TsSerV/threat-feed-aggregator/commits/main.atom"/>
+  <title>Recent Commits to threat-feed-aggregator:main</title>
+  <updated>2026-12-18T15:54:27Z</updated>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/eb357aba93c9337c370e5c20e45b0d7334408780</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/eb357aba93c9337c370e5c20e45b0d7334408780"/>
+    <title>
+        feat: add the safe fetcher (#30)
+    </title>
+    <updated>2026-12-18T15:54:27Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;feat: add the safe fetcher (#30)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/6e6dda62fc2c840255dca3e9f644631617477ac2</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/6e6dda62fc2c840255dca3e9f644631617477ac2"/>
+    <title>
+        feat: load and validate the sources file (#28)
+    </title>
+    <updated>2026-12-18T14:31:12Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;feat: load and validate the sources file (#28)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/218f141247eb81931f522d5643920130eb8d148c</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/218f141247eb81931f522d5643920130eb8d148c"/>
+    <title>
+        feat: add the database and its first migration (#26)
+    </title>
+    <updated>2026-12-17T20:13:03Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;feat: add the database and its first migration (#26)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/87e6b8adc626646a5269d02a8160dc5504fea1b2</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/87e6b8adc626646a5269d02a8160dc5504fea1b2"/>
+    <title>
+        feat: add settings and structured logging (#24)
+    </title>
+    <updated>2026-12-17T19:52:28Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;feat: add settings and structured logging (#24)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/5d349c2a42ee84b86a1b781efedfa3f68958a464</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/5d349c2a42ee84b86a1b781efedfa3f68958a464"/>
+    <title>
+        chore: pin the uv version and wait a week for new releases (#22)
+    </title>
+    <updated>2026-12-17T15:37:11Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;chore: pin the uv version and wait a week for new releases (#22)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/ccb8dfb7ac17366bdedc8453895c1b4ccb99f7f7</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/ccb8dfb7ac17366bdedc8453895c1b4ccb99f7f7"/>
+    <title>
+        ci: run OpenSSF Scorecard and show its badge (#20)
+    </title>
+    <updated>2026-12-16T19:23:17Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;ci: run OpenSSF Scorecard and show its badge (#20)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/07bf211ba361f399505ce4edf496f3c5446a5679</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/07bf211ba361f399505ce4edf496f3c5446a5679"/>
+    <title>
+        ci: lint the workflows and the Dockerfile (#18)
+    </title>
+    <updated>2026-12-16T18:39:06Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;ci: lint the workflows and the Dockerfile (#18)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/04896c6aeed2ee3b6de0d513b5b76b6767f11e08</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/04896c6aeed2ee3b6de0d513b5b76b6767f11e08"/>
+    <title>
+        ci: add security checks (#16)
+    </title>
+    <updated>2026-12-16T17:37:59Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;ci: add security checks (#16)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/ca4a1b687092eac82139819a1ef4aa72a28052c9</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/ca4a1b687092eac82139819a1ef4aa72a28052c9"/>
+    <title>
+        docs: use plain dashes instead of em dashes in the documentation (#14)
+    </title>
+    <updated>2026-12-16T17:10:15Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;docs: use plain dashes instead of em dashes in the documentation (#14)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/a46d3e3d6d6c52d6da852ff35b71d07db8e3b920</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/a46d3e3d6d6c52d6da852ff35b71d07db8e3b920"/>
+    <title>
+        docs: add a security policy and contribution basics (#12)
+    </title>
+    <updated>2026-12-16T16:14:51Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;docs: add a security policy and contribution basics (#12)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/b30f63cce19d7759a093ce1ea5c747da253a5a65</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/b30f63cce19d7759a093ce1ea5c747da253a5a65"/>
+    <title>
+        chore: keep dependencies up to date with Dependabot (#10)
+    </title>
+    <updated>2026-12-16T15:50:52Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;chore: keep dependencies up to date with Dependabot (#10)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/496a08b13150a92c6e42cd43b908c4672f4cbef8</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/496a08b13150a92c6e42cd43b908c4672f4cbef8"/>
+    <title>
+        feat: run the roles with Docker Compose (#8)
+    </title>
+    <updated>2026-12-16T15:11:12Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;feat: run the roles with Docker Compose (#8)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/fa77480bf2e9304473e12cb267e14c8a071830e1</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/fa77480bf2e9304473e12cb267e14c8a071830e1"/>
+    <title>
+        feat: build a container image (#6)
+    </title>
+    <updated>2026-12-16T14:49:22Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;feat: build a container image (#6)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/31175d61aac824082b270bbc3c65007d14c77a35</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/31175d61aac824082b270bbc3c65007d14c77a35"/>
+    <title>
+        ci: run the checks on every pull request (#4)
+    </title>
+    <updated>2026-12-16T13:39:33Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;ci: run the checks on every pull request (#4)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/83d2ea24ecb8e3b9c525a481e98e6d0a3b835d1c</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/83d2ea24ecb8e3b9c525a481e98e6d0a3b835d1c"/>
+    <title>
+        chore: set up the Python project skeleton (#2)
+    </title>
+    <updated>2026-12-16T12:22:22Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;chore: set up the Python project skeleton (#2)&lt;/pre&gt;
+    </content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/05b3faefbbe5f0d0bf1ec47924f8a5bdc742249b</id>
+    <link type="text/html" rel="alternate" href="https://github.com/TsSerV/threat-feed-aggregator/commit/05b3faefbbe5f0d0bf1ec47924f8a5bdc742249b"/>
+    <title>
+        docs: add README, licence and architecture
+    </title>
+    <updated>2026-12-16T11:36:02Z</updated>
+    <media:thumbnail height="30" width="30" url="https://avatars.githubusercontent.com/u/102306245?s=30&amp;v=4"/>
+    <author>
+      <name>TsSerV</name>
+      <uri>https://github.com/TsSerV</uri>
+    </author>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap;width:81ex&#39;&gt;docs: add README, licence and architecture&lt;/pre&gt;
+    </content>
+  </entry>
+</feed>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Example CERT feed</title>
+    <link>https://cert.example/articles</link>
+    <description>Advisories from an example CERT</description>
+    <atom:link xmlns:atom="http://www.w3.org/2005/Atom" href="https://cert.example/api/articles/rss" rel="self" type="application/rss+xml" />
+    <item>
+      <title>Фішингова кампанія проти державних установ</title>
+      <link>https://cert.example/article/1001</link>
+      <description>Виявлено розсилку листів зі шкідливим вкладенням.</description>
+      <pubDate>Wed, 30 Sep 2026 06:41:30 GMT</pubDate>
+      <guid>https://cert.example/article/1001</guid>
+    </item>
+    <item>
+      <title>Critical flaw in Example Server &amp; Proxy (CVE-2026-1234)</title>
+      <link>
+        https://cert.example/article/1002
+      </link>
+      <description><![CDATA[<p>Attackers exploit <b>CVE-2026-1234</b> in the wild.</p>]]></description>
+      <content:encoded><![CDATA[<p>The full article, which the adapter does not use.</p>]]></content:encoded>
+      <media:title>A caption for the picture</media:title>
+      <pubDate>Tue, 29 Sep 2026 18:05:00 +0300</pubDate>
+      <guid isPermaLink="false">cert-example-1002</guid>
+    </item>
+    <item>
+      <title>Post-mortem: what happened on 12 September</title>
+      <guid>https://cert.example/article/1003</guid>
+      <content:encoded><![CDATA[<p>Root cause and lessons learned.</p>]]></content:encoded>
+      <dc:date>2026-09-28T09:00:00Z</dc:date>
+    </item>
+    <item>
+      <title>An item that links nowhere</title>
+      <description>No link and no permalink.</description>
+      <guid isPermaLink="false">cert-example-1004</guid>
+    </item>
+  </channel>
+</rss>
