@@ -75,6 +75,8 @@ One image, three commands:
 
 Sources are data, not code. A registry entry selects an adapter and can be switched on or off by editing a mounted file; `worker` reloads it without a rebuild.
 
+`worker` checks the whole file before it uses any of it. An unknown key, an id or a key used twice, a URL that is not `https` or that carries a user name or password, an adapter this release does not have, or a polling interval under 5 minutes stops it with a message that names the entry and the field. The message never repeats a value from the file, because a feed URL can carry a token.
+
 ```yaml
 # config.example/sources.yaml - copy to config/ (git-ignored) and edit
 - id: cisa-kev

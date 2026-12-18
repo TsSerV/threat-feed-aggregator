@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     log_format: Annotated[LogFormat, AnyCase] = "json"
     # The volume in compose.yaml. Must exist: creating it here would hide a missing volume.
     data_dir: DirectoryPath = Path("/data")
+    # The folder with sources.yaml. Not checked here: only the worker is given it, and the
+    # worker reports a missing file itself.
+    config_dir: Path = Path("/config")
 
 
 def load_settings() -> Settings:

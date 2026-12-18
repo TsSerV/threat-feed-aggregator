@@ -54,14 +54,16 @@ jobs:
       - run: docker build --tag threat-feed-aggregator:ci .
 
       # An image can build and still fail to start. Run every role the way Compose will:
-      # read-only root filesystem, no capabilities, no privilege escalation, and a volume for
-      # the database. No network yet, because no role needs one so far.
+      # read-only root filesystem, no capabilities, no privilege escalation, a volume for the
+      # database and the example configuration, read-only. No network yet, because no role
+      # needs one so far.
       - name: Smoke test
         run: |
           set -eu
           run() {
             docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
-              --network none --volume /data threat-feed-aggregator:ci "$@"
+              --network none --volume /data --volume "$PWD/config.example:/config:ro" \
+              threat-feed-aggregator:ci "$@"
           }
           run tfa --version
           for role in migrate worker web; do run tfa "$role"; done

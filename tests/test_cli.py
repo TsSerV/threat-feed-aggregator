@@ -43,9 +43,38 @@ def test_a_role_that_fails_logs_one_line_and_exits_with_1(
 @pytest.mark.parametrize("role", ["web", "worker"])
 def test_each_role_starts_and_exits_cleanly(role: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([role]) == 0
-    line = json.loads(capsys.readouterr().err)
+    line = log_lines(capsys)[-1]
     assert line["role"] == role
     assert line["event"] == "not implemented yet"
+
+
+def test_the_worker_reads_the_sources(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["worker"]) == 0
+    assert log_lines(capsys)[0]["event"] == "sources loaded"
+
+
+def test_a_rejected_sources_file_stops_the_worker_with_the_problems(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "sources.yaml").write_text("- id: Not An Id\n")
+
+    assert main(["worker"]) == 2
+    [line] = log_lines(capsys)
+    assert line["event"] == "sources file rejected"
+    assert line["level"] == "error"
+    assert line["file"] == str(tmp_path / "sources.yaml")
+    assert "source 1 url: required" in line["problems"]
+    assert "exception" not in line
+
+
+@pytest.mark.parametrize("role", ["migrate", "web"])
+def test_only_the_worker_needs_the_configuration(
+    role: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(tmp_path / "missing"))
+
+    assert main([role]) == 0
 
 
 def test_a_role_uses_the_settings(

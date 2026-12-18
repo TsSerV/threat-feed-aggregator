@@ -1,0 +1,212 @@
+from pathlib import Path
+
+import pytest
+
+from threat_feed_aggregator.settings import load_settings
+from threat_feed_aggregator.sources import SourcesError, load_sources
+
+CERT_UA = """\
+- id: cert-ua
+  adapter: rss
+  url: https://cert.gov.ua/api/articles/rss
+  category: gov
+  enabled: false
+  poll_minutes: 30
+"""
+PRIVATE_VALUE = "hunter2"
+
+
+def write(folder: Path, text: str) -> Path:
+    (folder / "sources.yaml").write_text(text)
+    return folder
+
+
+def rejection(folder: Path, text: str) -> SourcesError:
+    with pytest.raises(SourcesError) as error:
+        load_sources(write(folder, text))
+    return error.value
+
+
+def test_a_source_is_read_with_its_fields(tmp_path: Path) -> None:
+    [source] = load_sources(write(tmp_path, CERT_UA))
+
+    assert source.id == "cert-ua"
+    assert source.adapter == "rss"
+    assert str(source.url) == "https://cert.gov.ua/api/articles/rss"
+    assert source.url.host == "cert.gov.ua"
+    assert source.category == "gov"
+    assert source.enabled is False
+    assert source.poll_minutes == 30
+
+
+def test_a_source_is_enabled_and_polled_hourly_unless_it_says_otherwise(tmp_path: Path) -> None:
+    text = "- {id: a, adapter: rss, url: 'https://example.com/feed', category: news}"
+
+    [source] = load_sources(write(tmp_path, text))
+
+    assert source.enabled is True
+    assert source.poll_minutes == 60
+
+
+def test_sources_keep_the_order_of_the_file(tmp_path: Path) -> None:
+    text = CERT_UA + CERT_UA.replace("cert-ua", "a-second") + CERT_UA.replace("cert-ua", "third")
+
+    assert [source.id for source in load_sources(write(tmp_path, text))] == [
+        "cert-ua",
+        "a-second",
+        "third",
+    ]
+
+
+def test_an_empty_list_is_allowed(tmp_path: Path) -> None:
+    assert load_sources(write(tmp_path, "[]")) == ()
+
+
+def test_the_example_file_is_valid() -> None:
+    # conftest.py points the settings at config.example.
+    sources = load_sources(load_settings().config_dir)
+
+    assert sources
+    assert any(source.enabled for source in sources)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "field"),
+    [
+        ("id: cert-ua", "id: Cert UA", "id"),
+        ("id: cert-ua", "id: ../cert", "id"),
+        ("id: cert-ua", "id: no", "id"),  # YAML reads a bare no as false
+        ("id: cert-ua", 'id: "cert-ua\\n"', "id"),
+        ("id: cert-ua", f"id: {'a' * 65}", "id"),
+        ("adapter: rss", "adapter: kev_json", "adapter"),
+        ("category: gov", "category: blog", "category"),
+        ("url: https://", "url: http://", "url"),
+        ("url: https://", "url: file:///", "url"),
+        ("url: https://cert.gov.ua", "url: cert.gov.ua", "url"),
+        ("url: https://", "url: https://user:password@", "url"),
+        ("url: https://", "url: https://token@", "url"),
+        ("enabled: false", "enabled: 'no'", "enabled"),
+        ("poll_minutes: 30", "poll_minutes: 4", "poll_minutes"),
+        ("poll_minutes: 30", "poll_minutes: 1441", "poll_minutes"),
+        ("poll_minutes: 30", "poll_minutes: '30'", "poll_minutes"),
+        ("enabled: false", "enabld: false", "enabld"),
+        ("  category: gov\n", "", "category"),
+        ("  url: https://cert.gov.ua/api/articles/rss\n", "", "url"),
+    ],
+)
+def test_a_wrong_entry_is_rejected_with_its_field(
+    old: str, new: str, field: str, tmp_path: Path
+) -> None:
+    assert old in CERT_UA
+
+    error = rejection(tmp_path, CERT_UA.replace(old, new))
+
+    [problem] = error.problems
+    assert f" {field}: " in problem
+
+
+def test_an_unknown_adapter_is_answered_with_the_known_ones(tmp_path: Path) -> None:
+    error = rejection(tmp_path, CERT_UA.replace("adapter: rss", "adapter: atom"))
+
+    assert "'rss'" in error.problems[0]
+
+
+def test_every_problem_is_reported_with_its_entry(tmp_path: Path) -> None:
+    text = (
+        CERT_UA
+        + CERT_UA.replace("cert-ua", "second").replace("https://", "http://")
+        + CERT_UA.replace("id: cert-ua", "id: Not An Id").replace("gov", "blog")
+    )
+
+    error = rejection(tmp_path, text)
+
+    assert len(error.problems) == 3
+    assert error.problems[0].startswith("source 2 (second) url: ")
+    assert error.problems[1].startswith("source 3 id: ")
+    assert error.problems[2].startswith("source 3 category: ")
+    assert error.path == tmp_path / "sources.yaml"
+    assert str(tmp_path / "sources.yaml") in str(error)
+    assert all(problem in str(error) for problem in error.problems)
+
+
+def test_two_sources_cannot_share_an_id(tmp_path: Path) -> None:
+    text = CERT_UA + CERT_UA.replace("cert-ua", "other") + CERT_UA
+
+    error = rejection(tmp_path, text)
+
+    assert error.problems == ["source 3 (cert-ua) id: already used by source 1"]
+
+
+def test_a_key_given_twice_is_rejected(tmp_path: Path) -> None:
+    # YAML itself would keep the last one, and the source would be polled after all.
+    error = rejection(tmp_path, CERT_UA + "  enabled: true\n")
+
+    assert error.problems == ["line 7: a key appears twice in one entry"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "sources: []",
+        "just some text",
+        "- cert-ua",
+        "- [cert-ua]",
+    ],
+)
+def test_the_file_must_be_a_list_of_entries(text: str, tmp_path: Path) -> None:
+    assert rejection(tmp_path, text).problems
+
+
+def test_an_error_does_not_repeat_values(tmp_path: Path) -> None:
+    # A feed URL can carry a token, so no value from the file reaches the message.
+    text = (
+        CERT_UA.replace("https://cert.gov.ua", f"http://cert.gov.ua/{PRIVATE_VALUE}")
+        .replace("cert-ua", f"{PRIVATE_VALUE}!")
+        .replace("gov\n", f"{PRIVATE_VALUE}\n")
+        .replace("poll_minutes: 30", f"poll_minutes: {PRIVATE_VALUE}")
+    )
+
+    error = rejection(tmp_path, text)
+
+    assert len(error.problems) == 4
+    assert PRIVATE_VALUE not in str(error)
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+
+
+def test_a_syntax_error_gives_the_line_and_not_the_content(tmp_path: Path) -> None:
+    text = CERT_UA + f"- id: [unclosed\n  url: https://example.com/{PRIVATE_VALUE}\n"
+
+    error = rejection(tmp_path, text)
+
+    [problem] = error.problems
+    assert problem.startswith("line 8")
+    assert PRIVATE_VALUE not in str(error)
+    assert error.__suppress_context__
+
+
+def test_yaml_cannot_build_python_objects(tmp_path: Path) -> None:
+    marker = tmp_path / "created"
+    # With an unsafe loader, reading this line creates the folder.
+    text = f"- !!python/object/apply:os.mkdir ['{marker}']"
+
+    assert rejection(tmp_path, text).problems
+    assert not marker.exists()
+
+
+def test_a_missing_file_says_where_it_was_expected(tmp_path: Path) -> None:
+    with pytest.raises(SourcesError) as error:
+        load_sources(tmp_path / "config")
+
+    assert error.value.path == tmp_path / "config" / "sources.yaml"
+    assert error.value.problems == ["cannot read the file: No such file or directory"]
+
+
+def test_a_file_that_is_not_text_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "sources.yaml").write_bytes(b"- id: \xff\xfe\x00")
+
+    with pytest.raises(SourcesError) as error:
+        load_sources(tmp_path)
+
+    assert error.value.problems == ["the file is not UTF-8 text"]
