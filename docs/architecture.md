@@ -156,7 +156,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 
 | Level | Rule | Availability |
 |---|---|---|
-| Exact | Same canonical URL hash → unique-key conflict, second copy dropped | First release |
+| Exact | Same canonical URL hash → unique-key conflict, second copy dropped. The first copy stays as it was, with its source, its title and the time it was first seen. | First release |
 | Same CVE | Items sharing a CVE within 7 days join one cluster | First release |
 | Same story | Normalised-title token similarity above a threshold within 72 h | Later |
 
