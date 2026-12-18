@@ -1,6 +1,34 @@
 {% extends "base.html" %}
 {% block title %}Today{% endblock %}
+{% block scripts %}
+<script src="/static/app.js" defer></script>
+{% endblock %}
 {% block main %}
 <h1>Today</h1>
-<p class="empty">Nothing to show yet. The worker is collecting items, and this page will list them.</p>
+{% if notice %}
+<p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if rows %}
+<p class="summary">{{ summary }} Links open in a new tab.</p>
+<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open.</p>
+<ul class="items">
+{% for row in rows %}
+<li class="item">
+{% if row.link %}
+<h2 class="item-title"><a href="{{ row.link }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a></h2>
+{% else %}
+<h2 class="item-title">{{ row.title }}</h2>
+{% endif %}
+<p class="item-meta">{% if row.host %}<span class="item-host">{{ row.host }}</span> · {% endif %}{{ row.source }} · {{ row.category }} · <time datetime="{{ row.published }}" title="{{ row.published_title }}">{{ row.age }}</time></p>
+{% if row.excerpt %}
+<p class="item-excerpt">{{ row.excerpt }}</p>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% elif never_read %}
+<p class="empty">No source has been read yet. The worker reads the sources soon after it starts.</p>
+{% else %}
+<p class="empty">Nothing new in the last 24 hours.</p>
+{% endif %}
 {% endblock %}

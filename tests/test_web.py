@@ -9,6 +9,8 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
@@ -18,7 +20,16 @@ from fastapi import FastAPI
 
 from threat_feed_aggregator import web
 from threat_feed_aggregator.database import migrate
+from threat_feed_aggregator.models import SourceState
+from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
+from threat_feed_aggregator.sources import Source
+from threat_feed_aggregator.store import save_source_state, store_entries
+
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+CERT = Source.model_validate(
+    {"id": "cert-example", "adapter": "rss", "url": "https://cert.example/rss", "category": "gov"}
+)
 
 # The policy of docs/architecture.md, section 9, word for word.
 CONTENT_SECURITY_POLICY = (
@@ -75,9 +86,67 @@ class Browser:
 
 @pytest.fixture
 def app(settings: Settings) -> Iterator[FastAPI]:
-    app = web.create_app(settings)
+    app = web.create_app(settings, clock=lambda: NOW)
     yield app
     app.state.engine.dispose()
+
+
+def entry(
+    path: str = "a",
+    *,
+    title: str = "Title",
+    excerpt: str = "Excerpt",
+    minutes_ago: float = 60,
+    url: str | None = None,
+) -> CleanEntry:
+    return CleanEntry(
+        title=title,
+        url=url or f"https://news.example/{path}",
+        excerpt=excerpt,
+        published_at=NOW - timedelta(minutes=minutes_ago),
+    )
+
+
+def add_items(app: FastAPI, *entries: CleanEntry, source: Source = CERT) -> None:
+    with app.state.engine.begin() as connection:
+        store_entries(connection, source, list(entries), now=NOW)
+
+
+def sources_read(app: FastAPI, *, hours_ago: float = 0.5) -> None:
+    """Record that the worker read a source without an error, that long ago."""
+    state = SourceState(
+        source_id="cert-example",
+        consecutive_failures=0,
+        last_success_at=NOW - timedelta(hours=hours_ago),
+    )
+    with app.state.engine.begin() as connection:
+        save_source_state(connection, state)
+
+
+class Markup(HTMLParser):
+    """The tags of a page with their attributes, and the text of each script and style."""
+
+    def __init__(self, page: str) -> None:
+        super().__init__()
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.inline: list[str] = []
+        self.open: str | None = None
+        self.feed(page)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, dict(attrs)))
+        self.open = tag
+
+    def handle_endtag(self, tag: str) -> None:
+        self.open = None
+
+    def handle_data(self, data: str) -> None:
+        if self.open in {"script", "style"} and data.strip():
+            self.inline.append(data)
+
+    def all(self, tag: str) -> list[dict[str, str | None]]:
+        return [attributes for name, attributes in self.tags if name == tag]
 
 
 @pytest.fixture
@@ -104,24 +173,299 @@ def test_the_front_page_is_a_complete_html_document(client: Browser) -> None:
     assert "<h1>" in page
 
 
-def test_pages_have_nothing_inline_and_nothing_from_elsewhere(client: Browser) -> None:
+def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
+    app: FastAPI, client: Browser
+) -> None:
     # The content security policy would block it, and something blocked is something broken.
-    for path in ("/", "/no-such-page"):
-        page = client.get(path).text.lower()
+    add_items(app, entry("a"), entry("b", title="<style>p{}</style><script>alert(1)</script>"))
+    sources_read(app, hours_ago=30)
 
-        assert "<style" not in page
-        assert " style=" not in page
-        assert "<script" not in page
-        assert "javascript:" not in page
-        assert " onclick=" not in page
-        assert " onload=" not in page
-        assert "http://" not in page
-        assert "https://" not in page
-        assert 'src="//' not in page
+    for path in ("/", "/no-such-page"):
+        markup = Markup(client.get(path).text)
+
+        assert markup.all("style") == []
+        assert markup.inline == []
+        assert [script["src"] for script in markup.all("script")] == (
+            ["/static/app.js"] if path == "/" else []
+        )
+        assert [link["href"] for link in markup.all("link")] == ["/static/app.css"]
+        assert markup.all("img") == []
+        assert markup.all("iframe") == []
+        for _tag, attributes in markup.tags:
+            assert "style" not in attributes
+            assert not [name for name in attributes if name.startswith("on")]
+            for name in ("src", "action", "formaction"):
+                assert (attributes.get(name) or "/").startswith(
+                    "/static/"
+                ) or name not in attributes
+        # The only addresses on another site are the links to the articles.
+        elsewhere = [
+            href for a in markup.all("a") if not (href := a["href"] or "").startswith(("/", "#"))
+        ]
+        assert sorted(elsewhere) == (
+            ["https://news.example/a", "https://news.example/b"] if path == "/" else []
+        )
 
 
 def test_a_private_dashboard_asks_not_to_be_indexed(client: Browser) -> None:
     assert '<meta name="robots" content="noindex, nofollow">' in client.get("/").text
+
+
+# Today
+
+
+def test_the_items_of_the_last_day_are_listed_newest_first(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("yesterday", minutes_ago=23 * 60 + 59),
+        entry("too-old", minutes_ago=24 * 60),
+        entry("last-week", minutes_ago=7 * 24 * 60),
+        entry("morning", minutes_ago=180),
+        entry("just-now", minutes_ago=0),
+    )
+    sources_read(app)
+
+    page = client.get("/").text
+
+    links = [a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("https://")]
+    assert links == [
+        "https://news.example/just-now",
+        "https://news.example/morning",
+        "https://news.example/yesterday",
+    ]
+    assert '<p class="summary">3 items from the last 24 hours. Links open in a new tab.</p>' in page
+
+
+def test_an_item_shows_what_it_is_and_where_it_leads(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app, entry("advisories/7?id=1", title="A flaw in Example Server", excerpt="Patch now.")
+    )
+    sources_read(app)
+
+    page = client.get("/").text
+
+    assert (
+        '<h2 class="item-title"><a href="https://news.example/advisories/7?id=1" target="_blank" '
+        'rel="noopener noreferrer">A flaw in Example Server</a></h2>'
+    ) in page
+    assert (
+        '<p class="item-meta"><span class="item-host">news.example</span> · cert-example · gov · '
+        '<time datetime="2026-12-18T11:00:00+00:00" title="2026-12-18 11:00 UTC">1 h ago</time></p>'
+    ) in page
+    assert '<p class="item-excerpt">Patch now.</p>' in page
+    assert '<p class="summary">1 item from the last 24 hours. Links open in a new tab.</p>' in page
+
+
+def test_an_item_without_an_excerpt_has_no_empty_paragraph(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(excerpt=""))
+
+    assert "item-excerpt" not in client.get("/").text
+
+
+@pytest.mark.parametrize(
+    ("minutes_ago", "age"),
+    [
+        (0, "just now"),
+        (0.9, "just now"),
+        (1, "1 min ago"),
+        (59.9, "59 min ago"),
+        (60, "1 h ago"),
+        (119, "1 h ago"),
+        (120, "2 h ago"),
+        (23 * 60 + 59, "23 h ago"),
+    ],
+)
+def test_the_age_of_an_item_is_said_briefly(
+    minutes_ago: float, age: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(minutes_ago=minutes_ago))
+
+    assert f">{age}</time>" in client.get("/").text
+
+
+def test_everything_from_a_feed_is_shown_as_text(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry(
+            title='<script>alert(1)</script> & "quotes"',
+            excerpt='"><img src=x onerror=alert(2)> </p><h1>big</h1> {{ 7 * 7 }} {% raw %}',
+            url="https://news.example/a?x=\"><script>alert(3)</script>&y='z'",
+        ),
+    )
+
+    page = client.get("/").text
+    markup = Markup(page)
+
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &#34;quotes&#34;" in page
+    assert "&#34;&gt;&lt;img src=x onerror=alert(2)&gt;" in page
+    assert "{{ 7 * 7 }} {% raw %}" in page
+    assert markup.all("script") == [{"src": "/static/app.js", "defer": None}]
+    assert markup.all("img") == []
+    assert len(markup.all("h1")) == 1
+    # The address arrives in the href whole, and nowhere else.
+    [link] = [a for a in markup.all("a") if (a["href"] or "").startswith("https://")]
+    assert link == {
+        "href": "https://news.example/a?x=\"><script>alert(3)</script>&y='z'",
+        "target": "_blank",
+        "rel": "noopener noreferrer",
+    }
+
+
+def test_only_an_https_address_becomes_a_link(app: FastAPI, client: Browser) -> None:
+    # Nothing stores such an item. If something ever does, it is still not a link.
+    add_items(
+        app,
+        entry(title="Script", url="javascript:alert(1)"),
+        entry(title="Plain", url="http://news.example/plain"),
+        entry(title="Data", url="data:text/html,<script>alert(1)</script>"),
+    )
+
+    page = client.get("/").text
+
+    assert [a["href"] for a in Markup(page).all("a")] == ["#main", "/"]
+    for title in ("Script", "Plain", "Data"):
+        assert f'<h2 class="item-title">{title}</h2>' in page
+    # Nothing of such an address is shown, not even as the name of a site.
+    for piece in ("javascript:", "alert(1)", "text/html", "data:"):
+        assert piece not in page
+    assert page.count('<span class="item-host">') == 1
+    assert '<span class="item-host">news.example</span>' in page
+
+
+def test_a_very_long_day_is_cut_to_the_newest_items(app: FastAPI, client: Browser) -> None:
+    add_items(app, *(entry(str(number), minutes_ago=number) for number in range(205)))
+
+    page = client.get("/").text
+
+    links = [a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("https://")]
+    assert len(links) == 200
+    assert links[0] == "https://news.example/0"
+    assert links[-1] == "https://news.example/199"
+    assert (
+        '<p class="summary">The newest 200 of 205 items from the last 24 hours. '
+        "Links open in a new tab.</p>"
+    ) in page
+
+
+def test_a_day_without_news_says_so(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("last-week", minutes_ago=7 * 24 * 60))
+    sources_read(app)
+
+    page = client.get("/").text
+
+    assert '<p class="empty">Nothing new in the last 24 hours.</p>' in page
+    assert "<ul" not in page
+    assert "summary" not in page
+    assert "notice" not in page
+
+
+def test_before_the_first_poll_the_page_says_what_to_expect(client: Browser) -> None:
+    page = client.get("/").text
+
+    assert (
+        '<p class="empty">No source has been read yet. '
+        "The worker reads the sources soon after it starts.</p>"
+    ) in page
+    assert "Nothing new" not in page
+    assert "notice" not in page
+
+
+@pytest.mark.parametrize(
+    ("hours_ago", "notice"),
+    [
+        (0, None),
+        (23.9, None),
+        (24, None),
+        (24.1, "No source has been read for 24 hours. Check that the worker is running."),
+        (47.9, "No source has been read for 47 hours. Check that the worker is running."),
+        (48, "No source has been read for 2 days. Check that the worker is running."),
+        (24 * 30, "No source has been read for 30 days. Check that the worker is running."),
+    ],
+)
+def test_data_that_has_gone_stale_is_pointed_out(
+    hours_ago: float, notice: str | None, app: FastAPI, client: Browser
+) -> None:
+    # Every source is tried at least once a day, so a day without one success is an outage.
+    add_items(app, entry())
+    sources_read(app, hours_ago=hours_ago)
+
+    page = client.get("/").text
+
+    if notice is None:
+        assert "notice" not in page
+    else:
+        assert f'<p class="notice" role="status">{notice}</p>' in page
+    # The items that are there are still shown.
+    assert "https://news.example/a" in page
+
+
+def test_the_page_reads_the_clock_on_every_request(settings: Settings) -> None:
+    moments = iter([NOW, NOW + timedelta(hours=30)])
+    app = web.create_app(settings, clock=lambda: next(moments))
+    try:
+        add_items(app, entry())
+        first, second = Browser(app).get("/").text, Browser(app).get("/").text
+    finally:
+        app.state.engine.dispose()
+
+    assert "https://news.example/a" in first
+    assert "https://news.example/a" not in second
+
+
+def test_the_real_clock_is_used_unless_another_is_given(settings: Settings) -> None:
+    app = web.create_app(settings)
+    try:
+        with app.state.engine.begin() as connection:
+            recent = CleanEntry("Recent", "https://news.example/recent", "", datetime.now(UTC))
+            store_entries(connection, CERT, [recent], now=datetime.now(UTC))
+        page = Browser(app).get("/").text
+    finally:
+        app.state.engine.dispose()
+
+    assert "https://news.example/recent" in page
+    assert ">just now</time>" in page
+
+
+# Keyboard
+
+
+def test_the_page_offers_keys_that_only_the_script_switches_on(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry())
+
+    page = client.get("/").text
+
+    # Hidden in the markup: without the script the keys do nothing, and the hint would lie.
+    assert (
+        '<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, '
+        "<kbd>o</kbd> open.</p>"
+    ) in page
+    assert '<script src="/static/app.js" defer></script>' in page
+
+
+def test_the_script_is_small_and_only_moves_the_focus(client: Browser) -> None:
+    response = client.get("/static/app.js")
+    script = response.text
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/javascript")
+    assert response.headers["cache-control"] == "no-cache"
+    # It writes nothing into the page and talks to nobody.
+    for forbidden in (
+        "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "Function(",
+        "fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "localStorage", "cookie", "http",
+    ):  # fmt: skip
+        assert forbidden not in script
+    for key in ('"j"', '"k"', '"o"'):
+        assert key in script
+
+
+def test_styles_and_scripts_stay_within_the_budget() -> None:
+    static = Path(web.__file__).parent / "static"
+
+    assert sorted(path.name for path in static.iterdir()) == ["app.css", "app.js"]
+    assert sum(path.stat().st_size for path in static.iterdir()) < 50_000
 
 
 # Security headers

@@ -14,6 +14,8 @@ from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.store import (
     item_id,
+    latest_success,
+    load_items_since,
     load_source_states,
     save_source_state,
     store_entries,
@@ -255,3 +257,65 @@ def test_saving_state_is_part_of_the_callers_transaction(engine: Engine) -> None
 
     with engine.connect() as connection:
         assert load_source_states(connection) == {}
+
+
+# What the dashboard reads
+
+
+def test_items_newer_than_a_moment_are_read_newest_first(connection: Connection) -> None:
+    ages = {"old": 30, "edge": 24, "morning": 5, "now": 0, "noon": 2}
+    batch = [entry(name, published_at=NOW - timedelta(hours=hours)) for name, hours in ages.items()]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    items, total = load_items_since(connection, NOW - timedelta(hours=24), limit=10)
+
+    # An item published at the moment itself is not newer than it.
+    assert [item.url.rpartition("/")[2] for item in items] == ["now", "noon", "morning"]
+    assert total == 3
+    assert items[0].published_at == NOW
+    assert items[0].published_at.tzinfo is UTC
+    assert (items[0].title, items[0].source_id, items[0].category) == (
+        "Title",
+        "cert-example",
+        "gov",
+    )
+
+
+def test_only_the_newest_items_are_read_and_the_rest_are_counted(connection: Connection) -> None:
+    batch = [
+        entry(str(minute), published_at=NOW - timedelta(minutes=minute)) for minute in range(30)
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    items, total = load_items_since(connection, NOW - timedelta(hours=1), limit=5)
+
+    assert [item.url.rpartition("/")[2] for item in items] == ["0", "1", "2", "3", "4"]
+    assert total == 30
+
+
+def test_items_published_at_the_same_moment_keep_one_order(connection: Connection) -> None:
+    store_entries(connection, CERT, [entry(name) for name in "cab"], now=NOW)
+
+    first, _total = load_items_since(connection, EARLIER - timedelta(hours=1), limit=10)
+    second, _total = load_items_since(connection, EARLIER - timedelta(hours=1), limit=10)
+
+    assert [item.id for item in first] == [item.id for item in second]
+    assert len(first) == 3
+
+
+def test_no_items_is_an_empty_list(connection: Connection) -> None:
+    assert load_items_since(connection, EARLIER, limit=10) == ([], 0)
+
+
+def test_the_latest_success_is_the_newest_of_all_sources(connection: Connection) -> None:
+    assert latest_success(connection) is None
+
+    save_source_state(connection, state("never", last_success_at=None))
+    assert latest_success(connection) is None
+
+    save_source_state(connection, state("a", last_success_at=EARLIER))
+    save_source_state(connection, state("b", last_success_at=NOW))
+    save_source_state(connection, state("c", last_success_at=EARLIER - timedelta(days=3)))
+
+    assert latest_success(connection) == NOW
+    assert latest_success(connection).tzinfo is UTC  # type: ignore[union-attr]
