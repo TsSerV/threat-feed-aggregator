@@ -135,7 +135,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | `item_state` | `user_id`, `item_id`, `read_at`, `bookmarked_at` |
 
 - Indexes on `items(published_at)`, `items(score)`, `items(cluster_id)`.
-- Times are stored in UTC. `published_at` falls back to `first_seen_at` when a source gives no usable date, so every item has a place in the order.
+- Times are stored in UTC. `published_at` falls back to `first_seen_at` when a source gives no usable date, or one in the future, so every item has a place in the order and none can hold the top by its date.
 - `tfa migrate` applies all pending migrations in one transaction, so a failed upgrade leaves the database as it was. There are no downgrades: to go back, restore the backup taken before the upgrade.
 - Retention: `worker` deletes items older than 180 days (bookmarked items are kept); CVE records are kept.
 - Only title, link and a short excerpt are stored. Full article text is never stored or redistributed. Raw feed payloads are not kept.
@@ -147,8 +147,8 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 ### Normalisation
 
 1. Parse with a hardened XML/JSON parser; reject on size or structure limits.
-2. Strip all markup to plain text; collapse whitespace; truncate.
-3. Canonicalise the URL: lower-case host, drop fragment and tracking parameters (`utm_*`, `fbclid`, …), keep `https` only.
+2. Strip all markup to plain text; drop control characters and invisible formatting, such as the bidirectional overrides that make text read as something else; collapse whitespace; truncate the title to 300 characters and the excerpt to 500.
+3. Canonicalise the URL: lower-case host, drop fragment and tracking parameters (`utm_*`, `fbclid`, …), keep `https` only. The link must lead to a named site: one with a user name, a numeric address or a bare host name is refused, and an entry without a usable link is dropped.
 4. Extract `CVE-\d{4}-\d{4,}` and `CWE-\d+` from title and excerpt.
 5. Tag by keyword rules, e.g. `postmortem` when the title matches `post-?mortem|incident report|root cause|what happened|lessons learned`.
 
@@ -356,7 +356,7 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | Session theft and fixation | Random 256-bit session IDs stored hashed; `HttpOnly; SameSite=Strict`; rotation at login; idle and absolute expiry; sign-out deletes the session. |
 | CSRF | Per-session token on every state-changing request, checked server-side, plus `SameSite=Strict`. |
 | Stored XSS from feed content | No HTML is stored. Templates auto-escape; scripts use `textContent` only. CSP: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. No inline scripts or styles. |
-| Malicious or tracking links | Only `https` URLs become links; hostname shown next to the title; `rel="noopener noreferrer"`; `Referrer-Policy: no-referrer`. |
+| Malicious or tracking links | Only `https` URLs to a named site are stored, without tracking parameters; a link to a numeric address or a bare host name, which could point into the reader's own network, is dropped at ingestion. Hostname shown next to the title; `rel="noopener noreferrer"`; `Referrer-Policy: no-referrer`. |
 | Clickjacking, MIME sniffing | `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Opener-Policy: same-origin`, restrictive `Permissions-Policy`; HSTS when the base URL is `https`. |
 | Injection | Parameterised queries through SQLAlchemy only; request models with length and type limits. |
 | Third-party code in the browser | None: no CDN, no analytics, no external requests. |
