@@ -11,6 +11,7 @@ def test_defaults_suit_a_container() -> None:
     assert settings.log_level == "info"
     assert settings.log_format == "json"
     assert Settings.model_fields["data_dir"].default == Path("/data")
+    assert Settings.model_fields["config_dir"].default == Path("/config")
 
 
 @pytest.mark.parametrize("set_explicitly", [True, False])
@@ -25,6 +26,15 @@ def test_the_data_directory_must_exist(
 
     with pytest.raises(SettingsError, match="TFA_DATA_DIR"):
         load_settings()
+
+
+def test_the_configuration_folder_may_be_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Only the worker gets it, and the worker reports a missing file itself.
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(tmp_path / "missing"))
+
+    assert load_settings().config_dir == tmp_path / "missing"
 
 
 def test_values_come_from_prefixed_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:

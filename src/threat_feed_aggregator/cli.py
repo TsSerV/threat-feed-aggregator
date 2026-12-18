@@ -7,10 +7,11 @@ from typing import NamedTuple
 
 import structlog
 
-from threat_feed_aggregator import __version__
+from threat_feed_aggregator import __version__, worker
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.logs import configure_logging
 from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
+from threat_feed_aggregator.sources import SourcesError
 
 log = structlog.stdlib.get_logger()
 
@@ -27,9 +28,7 @@ def not_implemented(_settings: Settings) -> None:
 
 ROLES: dict[str, Role] = {
     "migrate": Role("Apply database migrations, then exit.", migrate),
-    "worker": Role(
-        "Fetch, normalise and score items from the configured sources.", not_implemented
-    ),
+    "worker": Role("Fetch, normalise and score items from the configured sources.", worker.run),
     "web": Role("Serve the dashboard.", not_implemented),
 }
 
@@ -57,6 +56,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(settings, role=args.command)
     try:
         ROLES[args.command].run(settings)
+    except SourcesError as error:
+        # The operator's mistake, like a wrong setting: say what to fix, without a traceback.
+        log.error("sources file rejected", file=str(error.path), problems=error.problems)
+        return 2
     except Exception:
         # Python would print a bare traceback, outside the log format.
         log.exception("role failed")
