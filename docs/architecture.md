@@ -345,7 +345,7 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | Oversized or slow responses | 5 MB cap on the body, which also holds for a compressed body after decompression; 5 s to connect and 20 s for the whole fetch, name lookup included; max 200 entries per poll, bounded concurrency. |
 | XML attacks (XXE, entity expansion) | One parser for all XML. It refuses any document with a DOCTYPE, so no entity can be declared, expanded or fetched, and it caps the depth and the size of the tree it builds. |
 | Poisoned content steering ranking | Source tiers; muted keywords; reasons shown for every item. |
-| A failing source blocking others | Per-source timeout, failure counter and exponential backoff. |
+| A failing source blocking others | Per-source timeout and failure counter. The wait before the next attempt doubles with each failure in a row, up to a day. At most 4 sources are fetched at once, and an error in one never stops the others. |
 
 ### Dashboard (`web`)
 

@@ -1,4 +1,4 @@
-"""Storing items, each one once.
+"""Storing items, each one once, and what the worker remembers about each source.
 
 An item's id is the SHA-256 of its canonical link, and the id is the primary key. So an entry
 that is already there, from this source or from another, conflicts with the stored one and is
@@ -9,10 +9,10 @@ import hashlib
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import Connection
+from sqlalchemy import Connection, select
 from sqlalchemy.dialects.sqlite import insert
 
-from threat_feed_aggregator.models import Item
+from threat_feed_aggregator.models import Item, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.sources import Source
 
@@ -48,3 +48,19 @@ def store_entries(
     # writer can slip in between a check and an insert.
     statement = insert(Item).on_conflict_do_nothing(index_elements=[Item.id]).returning(Item.id)
     return len(connection.execute(statement, rows).all())
+
+
+def load_source_states(connection: Connection) -> dict[str, SourceState]:
+    """What is remembered about each source that was polled before, by source id."""
+    rows = connection.execute(select(SourceState))
+    return {row.source_id: SourceState(**row._mapping) for row in rows}
+
+
+def save_source_state(connection: Connection, state: SourceState) -> None:
+    """Save the state of one source, replacing what was known about it."""
+    values = {column.name: getattr(state, column.name) for column in SourceState.__table__.columns}
+    connection.execute(
+        insert(SourceState)
+        .values(values)
+        .on_conflict_do_update(index_elements=[SourceState.source_id], set_=values)
+    )

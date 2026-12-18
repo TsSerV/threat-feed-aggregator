@@ -54,20 +54,25 @@ jobs:
       - run: docker build --tag threat-feed-aggregator:ci .
 
       # An image can build and still fail to start. Run every role the way Compose will:
-      # read-only root filesystem, no capabilities, no privilege escalation, a volume for the
-      # database and the example configuration, read-only. No network yet, because no role
-      # needs one so far.
+      # read-only root filesystem, no capabilities, no privilege escalation, one volume for the
+      # database and the example configuration, read-only. No network: the worker runs one
+      # round, finds its source out of reach, and that is not a failure of the worker.
       - name: Smoke test
         run: |
           set -eu
           run() {
             docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
-              --network none --volume /data --volume "$PWD/config.example:/config:ro" \
-              threat-feed-aggregator:ci "$@"
+              --network none --volume tfa-smoke:/data \
+              --volume "$PWD/config.example:/config:ro" threat-feed-aggregator:ci "$@"
           }
           run tfa --version
-          for role in migrate worker web; do run tfa "$role"; done
+          run tfa migrate
+          run tfa worker --once
+          run tfa web
+          # No worker is running on this volume, and the health check says so.
+          if run tfa health worker; then exit 1; fi
           test "$(run id -u)" = 999
+          docker volume rm tfa-smoke
 
       # The wiring a user gets from the quick start: migrate first, then worker and web,
       # with the data volume writable by the unprivileged user and nothing else writable.
@@ -77,8 +82,20 @@ jobs:
           cp -R config.example config
           cp .env.example .env
           docker compose config --quiet
-          docker compose up --build --abort-on-container-failure
+          docker compose up --build --detach
+          worker=$(docker compose ps --quiet worker)
+          # Healthy means that migrate has finished and the worker's loop is turning.
+          for _attempt in $(seq 1 30); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' "$worker")
+            [ "$health" = healthy ] && break
+            sleep 2
+          done
+          docker compose logs
+          test "$health" = healthy
           docker compose run --rm --no-deps worker sh -c 'test -w /data && test -w /tmp && ! test -w /app'
           # migrate has created the database on the shared volume, where the others see it.
           docker compose run --rm --no-deps web test -s /data/tfa.db
+          # The worker stops when asked, without waiting to be killed.
+          docker compose stop --timeout 10 worker
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" = 0
           docker compose down --volumes

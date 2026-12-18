@@ -67,6 +67,10 @@ def configure_logging(settings: Settings, role: str) -> None:
         )
     )
     logging.basicConfig(level=settings.log_level.upper(), handlers=[handler], force=True)
+    # The HTTP library logs every request with its full address at level info, and more at
+    # debug. The address of a feed can carry a token, so only its warnings get through.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def escape_control_characters(_logger: WrappedLogger, _method: str, event: EventDict) -> EventDict:

@@ -7,12 +7,17 @@ from sqlalchemy import Connection, Engine, func, inspect, select
 from sqlalchemy.exc import StatementError
 
 from threat_feed_aggregator.database import create_database_engine, migrate
-from threat_feed_aggregator.models import Item
+from threat_feed_aggregator.models import Item, SourceState
 from threat_feed_aggregator.normalise import CleanEntry, normalise
 from threat_feed_aggregator.rss import Entry
 from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.sources import Source
-from threat_feed_aggregator.store import item_id, store_entries
+from threat_feed_aggregator.store import (
+    item_id,
+    load_source_states,
+    save_source_state,
+    store_entries,
+)
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 EARLIER = datetime(2026, 12, 17, 9, 30, tzinfo=UTC)
@@ -173,3 +178,80 @@ def test_a_time_without_a_zone_is_rejected(connection: Connection) -> None:
 
     with pytest.raises(StatementError, match="time zone"):
         store_entries(connection, CERT, [entry()], now=naive)
+
+
+# What the worker remembers about a source
+
+
+def state(source_id: str = "cert-example", **fields: object) -> SourceState:
+    values: dict[str, object] = {
+        "etag": '"abc"',
+        "last_modified": "Wed, 16 Dec 2026 10:00:00 GMT",
+        "last_success_at": EARLIER,
+        "consecutive_failures": 0,
+        "next_poll_at": NOW,
+    }
+    return SourceState(source_id=source_id, **(values | fields))
+
+
+def fields(saved: SourceState) -> dict[str, object]:
+    return {column.name: getattr(saved, column.name) for column in SourceState.__table__.columns}
+
+
+def test_a_source_that_was_never_polled_has_no_state(connection: Connection) -> None:
+    assert load_source_states(connection) == {}
+
+
+def test_the_state_of_a_source_is_saved_and_read_back(connection: Connection) -> None:
+    save_source_state(connection, state())
+
+    saved = load_source_states(connection)
+
+    assert saved.keys() == {"cert-example"}
+    assert fields(saved["cert-example"]) == {
+        "source_id": "cert-example",
+        "etag": '"abc"',
+        "last_modified": "Wed, 16 Dec 2026 10:00:00 GMT",
+        "last_success_at": EARLIER,
+        "consecutive_failures": 0,
+        "next_poll_at": NOW,
+    }
+
+
+def test_saving_again_replaces_every_field(connection: Connection) -> None:
+    save_source_state(connection, state())
+    later = NOW + timedelta(hours=4)
+
+    save_source_state(
+        connection,
+        state(etag=None, last_modified=None, consecutive_failures=3, next_poll_at=later),
+    )
+
+    [saved] = load_source_states(connection).values()
+    assert saved.etag is None
+    assert saved.last_modified is None
+    assert saved.last_success_at == EARLIER
+    assert saved.consecutive_failures == 3
+    assert saved.next_poll_at == later
+
+
+def test_each_source_has_its_own_state(connection: Connection) -> None:
+    save_source_state(connection, state("cert-example", consecutive_failures=1))
+    save_source_state(connection, state("news-example", consecutive_failures=2))
+    save_source_state(connection, state("cert-example", consecutive_failures=5))
+
+    saved = load_source_states(connection)
+
+    assert {name: one.consecutive_failures for name, one in saved.items()} == {
+        "cert-example": 5,
+        "news-example": 2,
+    }
+
+
+def test_saving_state_is_part_of_the_callers_transaction(engine: Engine) -> None:
+    with engine.connect() as connection:
+        save_source_state(connection, state())
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert load_source_states(connection) == {}
