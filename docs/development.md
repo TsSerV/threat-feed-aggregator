@@ -74,7 +74,7 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
-tests/                        tests, one file per module
+tests/                        tests, one file per module; fixtures/ holds feeds to test with, hostile ones included
 scripts/                      repository tooling, such as the private-files check
 docs/                         design and guides
 ```
