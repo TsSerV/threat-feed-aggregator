@@ -4,8 +4,9 @@ from typing import Any
 
 import pytest
 
-from threat_feed_aggregator import __version__
+from threat_feed_aggregator import __version__, worker
 from threat_feed_aggregator.cli import ROLES, main
+from threat_feed_aggregator.settings import load_settings
 
 
 def test_help_lists_every_role(capsys: pytest.CaptureFixture[str]) -> None:
@@ -14,8 +15,8 @@ def test_help_lists_every_role(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert exit_info.value.code == 0
     out = capsys.readouterr().out
-    for role in ROLES:
-        assert role in out
+    for command in [*ROLES, "health"]:
+        assert command in out
 
 
 def log_lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
@@ -40,17 +41,51 @@ def test_a_role_that_fails_logs_one_line_and_exits_with_1(
     assert "file is not a database" in line["exception"]
 
 
-@pytest.mark.parametrize("role", ["web", "worker"])
-def test_each_role_starts_and_exits_cleanly(role: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main([role]) == 0
+def test_a_role_that_is_not_written_yet_starts_and_exits_cleanly(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["web"]) == 0
     line = log_lines(capsys)[-1]
-    assert line["role"] == role
+    assert line["role"] == "web"
     assert line["event"] == "not implemented yet"
 
 
-def test_the_worker_reads_the_sources(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["worker"]) == 0
-    assert log_lines(capsys)[0]["event"] == "sources loaded"
+def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> None:
+    main(["migrate"])
+    capsys.readouterr()
+
+    assert main(["worker", "--once"]) == 0
+    loaded, failed = log_lines(capsys)
+    assert loaded["event"] == "sources loaded"
+    assert loaded["role"] == "worker"
+    # conftest.py switches the network off, and a source that fails is not a role that fails.
+    assert failed["event"] == "source failed"
+    assert failed["reason"] == "the network is off in tests"
+
+
+def test_health_tells_whether_the_worker_is_alive(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["health", "worker"]) == 1
+    assert capsys.readouterr().err == "tfa: the worker is not running, or it is stuck\n"
+
+    (load_settings().data_dir / worker.HEARTBEAT_FILE).touch()
+
+    assert main(["health", "worker"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_health_is_asked_about_a_role(capsys: pytest.CaptureFixture[str]) -> None:
+    for arguments in (["health"], ["health", "migrate"], ["health", "everything"]):
+        with pytest.raises(SystemExit) as exit_info:
+            main(arguments)
+        assert exit_info.value.code == 2
+    capsys.readouterr()
+
+
+def test_only_the_worker_runs_one_round() -> None:
+    for role in ("migrate", "web"):
+        with pytest.raises(SystemExit) as exit_info:
+            main([role, "--once"])
+        assert exit_info.value.code == 2
 
 
 def test_a_rejected_sources_file_stops_the_worker_with_the_problems(
@@ -80,9 +115,11 @@ def test_only_the_worker_needs_the_configuration(
 def test_a_role_uses_the_settings(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    main(["migrate"])
+    capsys.readouterr()
     monkeypatch.setenv("TFA_LOG_LEVEL", "error")
 
-    assert main(["worker"]) == 0
+    assert main(["worker", "--once"]) == 0
     assert capsys.readouterr().err == ""
 
 

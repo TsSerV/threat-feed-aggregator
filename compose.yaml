@@ -1,5 +1,5 @@
 # One image, three roles. Private by default: only web publishes a port, on this machine only.
-# The roles exit straight away for now, so there are no restart policies yet.
+# migrate runs once, worker keeps running. web has no dashboard yet and exits straight away.
 name: threat-feed-aggregator
 
 x-app: &app
@@ -32,6 +32,16 @@ services:
   worker:
     <<: *app
     command: ["tfa", "worker"]
+    restart: unless-stopped
+    # The worker has no port to ask. It touches a file in /data while its loop turns, and
+    # this checks how old the file is.
+    healthcheck:
+      test: ["CMD", "tfa", "health", "worker"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
     # The only role that reads the sources and the profile, and the only one given secrets.
     env_file:
       - path: .env

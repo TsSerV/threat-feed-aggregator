@@ -1,11 +1,15 @@
+import asyncio
+import ipaddress
 import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import pytest
 import structlog
 
+from threat_feed_aggregator.fetcher import Address, fetch
 from threat_feed_aggregator.logs import configure_logging
 from threat_feed_aggregator.settings import LogFormat, LogLevel, Settings
 
@@ -115,3 +119,30 @@ def test_console_lines_are_readable(capsys: pytest.CaptureFixture[str]) -> None:
     assert "source polled" in err
     assert "source=cert-ua" in err
     assert "role=worker" in err
+
+
+def test_the_http_library_does_not_log_the_addresses_it_fetches(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # httpx logs every request with its full address at level info, and httpcore says more at
+    # debug. The address of a feed can carry a token.
+    configure(log_level="debug")
+
+    async def no_dns(_host: str, _port: int) -> list[Address]:
+        return [ipaddress.ip_address("93.184.216.34")]
+
+    async def get() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(304))
+        await fetch(
+            "https://feeds.example.com/feed?key=hunter2", resolve=no_dns, transport=transport
+        )
+        logging.getLogger("httpx").warning("something worth knowing")
+
+    asyncio.run(get())
+
+    lines = json_lines(capsys)
+    assert [line["event"] for line in lines if line["logger"] == "httpx"] == [
+        "something worth knowing"
+    ]
+    assert "hunter2" not in repr(lines)
+    assert not [line for line in lines if line["logger"].startswith("httpcore")]
