@@ -1,4 +1,4 @@
-"""Storing items, each one once, and what the worker remembers about each source.
+"""Storing items, each one once, what the worker remembers about each source, and reading both.
 
 An item's id is the SHA-256 of its canonical link, and the id is the primary key. So an entry
 that is already there, from this source or from another, conflicts with the stored one and is
@@ -9,7 +9,7 @@ import hashlib
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, func, select
 from sqlalchemy.dialects.sqlite import insert
 
 from threat_feed_aggregator.models import Item, SourceState
@@ -64,3 +64,20 @@ def save_source_state(connection: Connection, state: SourceState) -> None:
         .values(values)
         .on_conflict_do_update(index_elements=[SourceState.source_id], set_=values)
     )
+
+
+def load_items_since(
+    connection: Connection, moment: datetime, *, limit: int
+) -> tuple[list[Item], int]:
+    """The newest items published after a moment, newest first, and how many there are in all."""
+    newer = Item.published_at > moment
+    total = connection.scalar(select(func.count()).select_from(Item).where(newer)) or 0
+    # The id settles the order of items published at the same moment.
+    newest_first = select(Item).where(newer).order_by(Item.published_at.desc(), Item.id)
+    rows = connection.execute(newest_first.limit(limit))
+    return [Item(**row._mapping) for row in rows], total
+
+
+def latest_success(connection: Connection) -> datetime | None:
+    """When a source was last read without an error, or None if none ever was."""
+    return connection.scalar(select(func.max(SourceState.last_success_at)))

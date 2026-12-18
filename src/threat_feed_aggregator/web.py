@@ -9,10 +9,13 @@ is loaded from another site, so the content security policy can refuse all of th
 
 import re
 import signal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import structlog
 import uvicorn
@@ -28,7 +31,9 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from threat_feed_aggregator.database import create_database_engine
+from threat_feed_aggregator.models import Item
 from threat_feed_aggregator.settings import Settings
+from threat_feed_aggregator.store import latest_success, load_items_since
 
 log = structlog.stdlib.get_logger()
 
@@ -55,6 +60,14 @@ SECURITY_HEADERS = {
 
 # The names this machine has for itself, with an optional port.
 LOOPBACK_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IGNORECASE)
+
+# "Today" is the last 24 hours, not the calendar day: in the morning that is everything since
+# yesterday morning, wherever the reader is.
+TODAY = timedelta(hours=24)
+# More than anyone reads in a day. The page says so when it leaves items out.
+MAX_ITEMS = 200
+# Every source is tried at least once a day, so a day without one success is an outage.
+STALE_AFTER = timedelta(hours=24)
 
 ERROR_MESSAGES = {
     HTTPStatus.NOT_FOUND: "There is no page at this address.",
@@ -103,7 +116,69 @@ def _add_headers(headers: MutableHeaders, path: str, status: int) -> None:
         headers["Cache-Control"] = "no-store"
 
 
-def create_app(settings: Settings) -> FastAPI:
+@dataclass(frozen=True)
+class Row:
+    """An item as the list shows it. Every string is text from a feed: templates escape it."""
+
+    title: str
+    # Missing unless the address is https, whatever is in the database.
+    link: str | None
+    host: str
+    source: str
+    category: str
+    excerpt: str
+    published: str
+    published_title: str
+    age: str
+
+
+def _row(item: Item, now: datetime) -> Row:
+    address = urlsplit(item.url)
+    is_https = address.scheme == "https"
+    return Row(
+        title=item.title,
+        link=item.url if is_https else None,
+        # The name of the site, so the reader sees where a link leads before following it.
+        host=(address.hostname or "") if address.scheme in {"http", "https"} else "",
+        source=item.source_id,
+        category=item.category,
+        excerpt=item.excerpt,
+        published=item.published_at.isoformat(),
+        published_title=f"{item.published_at:%Y-%m-%d %H:%M} UTC",
+        age=_age(now - item.published_at),
+    )
+
+
+def _age(age: timedelta) -> str:
+    minutes = int(age.total_seconds() // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes} min ago"
+    hours = minutes // 60
+    return f"{hours} h ago" if hours < 24 else f"{hours // 24} d ago"
+
+
+def _summary(shown: int, total: int) -> str:
+    if shown < total:
+        return f"The newest {shown} of {total} items from the last 24 hours."
+    return f"{total} {'item' if total == 1 else 'items'} from the last 24 hours."
+
+
+def _stale_notice(read_at: datetime | None, now: datetime) -> str | None:
+    if read_at is None or now - read_at <= STALE_AFTER:
+        return None
+    hours = int((now - read_at).total_seconds() // 3600)
+    silence = f"{hours} hours" if hours < 48 else f"{hours // 24} days"
+    return f"No source has been read for {silence}. Check that the worker is running."
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) -> FastAPI:
+    """Build the application. `clock` exists for tests."""
     engine = create_database_engine(settings)
 
     @asynccontextmanager
@@ -130,13 +205,26 @@ def create_app(settings: Settings) -> FastAPI:
             autoescape=True,
             # A misspelt name in a template is an error, not an empty space on the page.
             undefined=StrictUndefined,
+            # A template tag on a line of its own leaves no empty line behind.
+            trim_blocks=True,
+            lstrip_blocks=True,
         )
     )
     app.mount("/static", StaticFiles(directory=PACKAGE / "static"), name="static")
 
     @app.get("/")
     def today(request: Request) -> Response:
-        return templates.TemplateResponse(request, "today.html")
+        now = clock()
+        with engine.connect() as connection:
+            items, total = load_items_since(connection, now - TODAY, limit=MAX_ITEMS)
+            read_at = latest_success(connection)
+        context = {
+            "rows": [_row(item, now) for item in items],
+            "summary": _summary(len(items), total),
+            "notice": _stale_notice(read_at, now),
+            "never_read": read_at is None,
+        }
+        return templates.TemplateResponse(request, "today.html", context)
 
     @app.get("/health")
     def health() -> Response:

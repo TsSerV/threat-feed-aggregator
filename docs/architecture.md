@@ -195,7 +195,7 @@ Changing the profile re-scores stored items on the next worker cycle.
 
 | View | Content |
 |---|---|
-| **Today** (default) | Priority group first, then the feed for the day, clusters collapsed into one row with "+N sources". |
+| **Today** (default) | Priority group first, then the feed of the last 24 hours, newest first, clusters collapsed into one row with "+N sources". The last 24 hours and not the calendar day: in the morning that is everything since yesterday morning, wherever the reader is. At most 200 items; the page says so when it leaves some out. |
 | **Feed** | Any day or range. Filters: category, source, tag, "matches my stack", unread, bookmarked, text search over titles and excerpts. |
 | **Vulnerabilities** | CVE cards: CVSS, EPSS, KEV status and date, affected profile products, every article that mentions the CVE. |
 | **Sources** | Health: last successful poll, failure count, items in the last 7 days. |
@@ -210,7 +210,7 @@ An item row shows title, source, age, category, reason chips, CVE chips. Activat
 - WCAG 2.2 AA: contrast, visible focus, semantic landmarks, full keyboard operation (`j`/`k` move, `o` open, `/` search), `prefers-reduced-motion` respected.
 - Works without JavaScript; scripts only enhance.
 - Filter state lives in the URL, so every view is linkable and the back button works.
-- Explicit states: empty ("nothing above threshold today") and a stale-data banner when no source has succeeded recently.
+- Explicit states: empty ("nothing above threshold today"), no source read yet, and a stale-data banner when no source has been read for 24 hours. Every source is tried at least once a day, so that long without one success is an outage.
 - Budget: under 50 KB of compressed CSS and JavaScript.
 
 ### Access
