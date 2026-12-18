@@ -341,8 +341,8 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 
 | Threat | Control |
 |---|---|
-| SSRF, including into the operator's own network | Fetch only registry URLs; `https` only; resolve and reject private, loopback, link-local and metadata ranges unless a host is explicitly allow-listed; redirects re-validated, same registrable domain, max 3. Article links found inside feeds are never fetched. |
-| Oversized or slow responses | 5 MB streamed cap, connect 5 s / total 20 s, max 200 entries per poll, bounded concurrency. |
+| SSRF, including into the operator's own network | Fetch only registry URLs; `https` only, with the certificate verified. The fetcher resolves the host itself, refuses it if any of its addresses is private, loopback, link-local, multicast or otherwise not public (cloud metadata addresses included), and connects to an address that passed, so a second DNS answer cannot send it elsewhere. Redirects are followed by hand and checked the same way: `https` only, to the same host or a parent or sub-domain of it, at most 3. A host on a private network cannot be allowed yet. Proxy settings from the environment are ignored, and no cookie is kept or sent. Article links found inside feeds are never fetched. |
+| Oversized or slow responses | 5 MB cap on the body, which also holds for a compressed body after decompression; 5 s to connect and 20 s for the whole fetch, name lookup included; max 200 entries per poll, bounded concurrency. |
 | XML attacks (XXE, entity expansion) | Hardened parser with DTDs and external entities disabled. |
 | Poisoned content steering ranking | Source tiers; muted keywords; reasons shown for every item. |
 | A failing source blocking others | Per-source timeout, failure counter and exponential backoff. |
