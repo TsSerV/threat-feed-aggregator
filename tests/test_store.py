@@ -1,0 +1,175 @@
+import hashlib
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import Connection, Engine, func, inspect, select
+from sqlalchemy.exc import StatementError
+
+from threat_feed_aggregator.database import create_database_engine, migrate
+from threat_feed_aggregator.models import Item
+from threat_feed_aggregator.normalise import CleanEntry, normalise
+from threat_feed_aggregator.rss import Entry
+from threat_feed_aggregator.settings import load_settings
+from threat_feed_aggregator.sources import Source
+from threat_feed_aggregator.store import item_id, store_entries
+
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+EARLIER = datetime(2026, 12, 17, 9, 30, tzinfo=UTC)
+CERT = Source.model_validate(
+    {"id": "cert-example", "adapter": "rss", "url": "https://cert.example/rss", "category": "gov"}
+)
+NEWS = Source.model_validate(
+    {"id": "news-example", "adapter": "rss", "url": "https://news.example/rss", "category": "news"}
+)
+
+
+@pytest.fixture
+def engine() -> Iterator[Engine]:
+    settings = load_settings()
+    migrate(settings)
+    engine = create_database_engine(settings)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def connection(engine: Engine) -> Iterator[Connection]:
+    with engine.connect() as connection:
+        yield connection
+
+
+def entry(path: str = "a", title: str = "Title", published_at: datetime = EARLIER) -> CleanEntry:
+    return CleanEntry(
+        title=title,
+        url=f"https://example.com/{path}",
+        excerpt=f"Excerpt of {path}",
+        published_at=published_at,
+    )
+
+
+def stored(connection: Connection) -> list[Item]:
+    return [Item(**row._mapping) for row in connection.execute(select(Item).order_by(Item.url))]
+
+
+def count(connection: Connection) -> int:
+    return connection.scalar(select(func.count()).select_from(Item)) or 0
+
+
+def test_an_entry_becomes_an_item(connection: Connection) -> None:
+    assert store_entries(connection, CERT, [entry()], now=NOW) == 1
+
+    [item] = stored(connection)
+    assert item.id == hashlib.sha256(b"https://example.com/a").hexdigest()
+    assert item.source_id == "cert-example"
+    assert item.category == "gov"
+    assert item.title == "Title"
+    assert item.url == "https://example.com/a"
+    assert item.excerpt == "Excerpt of a"
+    assert item.published_at == EARLIER
+    assert item.first_seen_at == NOW
+
+
+def test_the_id_is_the_hash_of_the_link() -> None:
+    cyrillic = "https://example.com/%D1%97"
+
+    assert item_id("https://example.com/a") == hashlib.sha256(b"https://example.com/a").hexdigest()
+    assert item_id(cyrillic) == hashlib.sha256(cyrillic.encode()).hexdigest()
+    assert len(item_id("https://example.com/a")) == 64
+    assert item_id("https://example.com/a") != item_id("https://example.com/A")
+
+
+def test_it_reports_how_many_entries_were_new(connection: Connection) -> None:
+    assert store_entries(connection, CERT, [entry("a"), entry("b"), entry("c")], now=NOW) == 3
+    assert store_entries(connection, CERT, [entry("b"), entry("d"), entry("a")], now=NOW) == 1
+    assert count(connection) == 4
+
+
+def test_an_entry_that_is_already_stored_is_left_as_it_was(connection: Connection) -> None:
+    store_entries(connection, CERT, [entry(title="First")], now=NOW)
+
+    later = NOW + timedelta(hours=1)
+    again = entry(title="Edited since", published_at=NOW)
+    assert store_entries(connection, NEWS, [again], now=later) == 0
+
+    [item] = stored(connection)
+    assert item.title == "First"
+    assert item.source_id == "cert-example"
+    assert item.category == "gov"
+    assert item.published_at == EARLIER
+    assert item.first_seen_at == NOW
+
+
+def test_an_entry_twice_in_one_batch_is_stored_once(connection: Connection) -> None:
+    batch = [entry("a", title="First"), entry("b"), entry("a", title="Second")]
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 2
+    assert [item.title for item in stored(connection)] == ["First", "Title"]
+
+
+def test_the_same_article_under_two_tracking_tags_is_one_item(connection: Connection) -> None:
+    raw = [
+        Entry("Story", "https://Example.com/story?utm_source=rss#top", "", EARLIER),
+        Entry("Story", "https://example.com/story?utm_source=newsletter&fbclid=1", "", EARLIER),
+        Entry("Story", "https://example.com/story?page=2", "", EARLIER),
+    ]
+    clean = [result for item in raw if (result := normalise(item, now=NOW)) is not None]
+
+    assert store_entries(connection, CERT, clean, now=NOW) == 2
+    assert [item.url for item in stored(connection)] == [
+        "https://example.com/story",
+        "https://example.com/story?page=2",
+    ]
+
+
+def test_two_articles_with_one_title_are_two_items(connection: Connection) -> None:
+    assert store_entries(connection, CERT, [entry("a"), entry("b")], now=NOW) == 2
+
+
+def test_an_empty_batch_stores_nothing(connection: Connection) -> None:
+    assert store_entries(connection, CERT, [], now=NOW) == 0
+    assert count(connection) == 0
+
+
+def test_a_large_batch_is_stored(connection: Connection) -> None:
+    batch = [entry(str(number)) for number in range(1000)]
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 1000
+    assert store_entries(connection, CERT, batch, now=NOW) == 0
+    assert count(connection) == 1000
+
+
+def test_storing_is_part_of_the_callers_transaction(engine: Engine) -> None:
+    # The worker saves a poll's items and what it learned about the source together.
+    with engine.connect() as connection:
+        store_entries(connection, CERT, [entry("kept")], now=NOW)
+        connection.commit()
+        store_entries(connection, CERT, [entry("undone")], now=NOW)
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert [item.url for item in stored(connection)] == ["https://example.com/kept"]
+
+
+def test_text_is_stored_as_data_whatever_it_says(connection: Connection, engine: Engine) -> None:
+    hostile = "'); DROP TABLE items; -- \" \\ % _ \x00 NULL"
+
+    store_entries(connection, CERT, [entry(title=hostile)], now=NOW)
+
+    assert [item.title for item in stored(connection)] == [hostile]
+    assert "items" in inspect(engine).get_table_names()
+
+
+def test_times_come_back_in_utc(connection: Connection) -> None:
+    store_entries(connection, CERT, [entry()], now=NOW)
+
+    [item] = stored(connection)
+    assert item.published_at.tzinfo is UTC
+    assert item.first_seen_at.tzinfo is UTC
+
+
+def test_a_time_without_a_zone_is_rejected(connection: Connection) -> None:
+    naive = datetime(2026, 12, 18, 12, 0)  # the mistake under test
+
+    with pytest.raises(StatementError, match="time zone"):
+        store_entries(connection, CERT, [entry()], now=naive)
