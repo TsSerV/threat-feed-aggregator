@@ -1,5 +1,6 @@
 # Sources the worker polls. Copy this folder to config/ (git-ignored) and edit the copy.
 # The worker checks the file when it starts, and stops with a message if an entry is wrong.
+# While it runs it reads the file again every half a minute, so a change needs no restart.
 #
 #   id            your name for the source: lower-case letters, digits and hyphens. Unique.
 #   adapter       how the source is read. This release has rss, for RSS and Atom feeds.
@@ -7,9 +8,16 @@
 #   category      vuln-data, gov, news, analysis, postmortem or vendor.
 #   enabled       false keeps the entry and stops polling it. Default: true.
 #   poll_minutes  minutes between polls, from 5 to 1440. Default: 60.
+- id: bleepingcomputer
+  adapter: rss
+  url: https://www.bleepingcomputer.com/feed/
+  category: news
+  enabled: true
+  poll_minutes: 30
+
 - id: cert-ua
   adapter: rss
   url: https://cert.gov.ua/api/articles/rss
   category: gov
   enabled: true
-  poll_minutes: 30
+  poll_minutes: 60
