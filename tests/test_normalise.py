@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from threat_feed_aggregator.cve import MAX_PER_TEXT
 from threat_feed_aggregator.normalise import (
     MAX_EXCERPT,
     MAX_TITLE,
@@ -59,6 +60,7 @@ def test_an_entry_is_cleaned() -> None:
         url="https://example.com/advisories/1?id=7",
         excerpt="Attackers exploit CVE-2026-1234 in the wild. Patch now.",
         published_at=EARLIER,
+        cves=("CVE-2026-1234",),
     )
 
 
@@ -425,6 +427,79 @@ def test_times_without_a_zone_are_a_mistake_of_the_caller() -> None:
         normalise(entry(published_at=naive), now=NOW)
     with pytest.raises(ValueError, match="time zone"):
         normalise(entry(), now=naive)
+
+
+# CVE ids
+
+
+def test_an_entry_that_names_no_cve_has_none() -> None:
+    assert clean().cves == ()
+
+
+def test_ids_are_taken_from_the_title_first_and_then_the_text() -> None:
+    result = clean(
+        title="Patch for CVE-2026-2000 is out",
+        summary="It also fixes CVE-2026-1000, and CVE-2026-2000 was exploited.",
+    )
+
+    assert result.cves == ("CVE-2026-2000", "CVE-2026-1000")
+
+
+def test_an_id_past_the_end_of_the_excerpt_is_still_found() -> None:
+    result = clean(summary="word " * 300 + "and CVE-2026-1234 at the very end.")
+
+    assert "CVE-2026-1234" not in result.excerpt
+    assert result.cves == ("CVE-2026-1234",)
+
+
+def test_an_id_past_the_end_of_the_title_is_still_found() -> None:
+    result = clean(title="word " * 100 + "CVE-2026-1234", summary="")
+
+    assert "CVE-2026-1234" not in result.title
+    assert result.cves == ("CVE-2026-1234",)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Fixed: CVE-<b>2026</b>-1234",
+        "Fixed: <a href='https://example.com/x'>CVE-2026-1234</a>.",
+        "Fixed: CVE&#45;2026&#45;1234",
+        "Fixed: CVE-2026-\u00ad1234",  # a soft hyphen, where a browser may break the line
+        "Fixed: CVE-2026-\u200b1234",  # a zero-width space
+    ],
+)
+def test_an_id_is_read_as_a_browser_would_show_it(summary: str) -> None:
+    assert clean(summary=summary).cves == ("CVE-2026-1234",)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "<script>var id = 'CVE-2026-1234';</script>Nothing to see.",
+        "<a href='https://example.com/CVE-2026-1234'>the advisory</a>",
+        "<img alt='CVE-2026-1234' src='x.png'>",
+        "<!-- CVE-2026-1234 -->An update.",
+        "<p>CVE-2026-</p><p>1234</p>",
+    ],
+)
+def test_an_id_that_a_reader_would_not_see_is_not_found(summary: str) -> None:
+    assert clean(summary=summary).cves == ()
+
+
+def test_the_title_and_the_text_do_not_run_into_one_id() -> None:
+    assert clean(title="Advisory for CVE-2026-", summary="1234 is the build number.").cves == ()
+
+
+def test_the_ids_of_one_entry_are_bounded_across_title_and_text() -> None:
+    title = " ".join(f"CVE-2026-{number}" for number in range(1000, 1030))
+    summary = " ".join(f"CVE-2025-{number}" for number in range(1000, 1100))
+
+    cves = clean(title=title, summary=summary).cves
+
+    assert len(cves) == MAX_PER_TEXT == 50
+    assert cves[:30] == tuple(f"CVE-2026-{number}" for number in range(1000, 1030))
+    assert cves[30:] == tuple(f"CVE-2025-{number}" for number in range(1000, 1020))
 
 
 # Hostile input

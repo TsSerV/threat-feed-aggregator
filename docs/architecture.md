@@ -128,7 +128,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 |---|---|
 | `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` |
 | `cves` | `cve_id`, `cvss`, `epss`, `kev_added_at`, `cpe_products`, `first_seen_at` |
-| `item_cves` | `item_id`, `cve_id` - join for the per-CVE view and for re-scoring |
+| `item_cves` | `item_id`, `cve_id`, `position` - which item names which CVE, for the per-CVE view and for re-scoring. `position` is the order in which the item names them, the title first: the whole text is not stored, so the order could not be worked out later. Rows go when their item goes. |
 | `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at` |
 | `users` | `id`, `username`, `password_hash` (single row) |
 | `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at` |
@@ -149,7 +149,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 1. Parse with a hardened XML/JSON parser; reject on size or structure limits.
 2. Strip all markup to plain text; drop control characters and invisible formatting, such as the bidirectional overrides that make text read as something else; collapse whitespace; truncate the title to 300 characters and the excerpt to 500.
 3. Canonicalise the URL: lower-case host, drop fragment and tracking parameters (`utm_*`, `fbclid`, …), keep `https` only. The link must lead to a named site: one with a user name, a numeric address or a bare host name is refused, and an entry without a usable link is dropped.
-4. Extract `CVE-\d{4}-\d{4,}` and `CWE-\d+` from title and excerpt.
+4. Find the CVE ids that the title and the text name. The text is searched before it is cut to an excerpt, so an id named late in a long summary is not lost, and after the markup is gone, so an id is read as a browser would show it. An id is stored in one form, `CVE-2026-1234`, whatever its case and whichever dash the feed used. What is not an id is not stored: a year before 1999, a number of five digits or more that starts with a zero, digits of another script. An item keeps the first 50, so one entry cannot fill the table. CWE ids are taken up together with tags.
 5. Tag by keyword rules, e.g. `postmortem` when the title matches `post-?mortem|incident report|root cause|what happened|lessons learned`.
 
 ### Deduplication and grouping

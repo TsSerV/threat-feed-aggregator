@@ -7,7 +7,7 @@ from sqlalchemy import Connection, Engine, func, inspect, select
 from sqlalchemy.exc import StatementError
 
 from threat_feed_aggregator.database import create_database_engine, migrate
-from threat_feed_aggregator.models import Item, SourceState
+from threat_feed_aggregator.models import Item, ItemCve, SourceState
 from threat_feed_aggregator.normalise import CleanEntry, normalise
 from threat_feed_aggregator.rss import Entry
 from threat_feed_aggregator.settings import load_settings
@@ -46,13 +46,29 @@ def connection(engine: Engine) -> Iterator[Connection]:
         yield connection
 
 
-def entry(path: str = "a", title: str = "Title", published_at: datetime = EARLIER) -> CleanEntry:
+def entry(
+    path: str = "a",
+    title: str = "Title",
+    published_at: datetime = EARLIER,
+    cves: tuple[str, ...] = (),
+) -> CleanEntry:
     return CleanEntry(
         title=title,
         url=f"https://example.com/{path}",
         excerpt=f"Excerpt of {path}",
         published_at=published_at,
+        cves=cves,
     )
+
+
+def mentions(connection: Connection) -> list[tuple[str, str]]:
+    """Each mention as the item's address and the CVE, in the order an item names them."""
+    rows = connection.execute(
+        select(Item.url, ItemCve.cve_id)
+        .join(ItemCve, ItemCve.item_id == Item.id)
+        .order_by(Item.url, ItemCve.position)
+    )
+    return [(row.url.removeprefix("https://example.com/"), row.cve_id) for row in rows]
 
 
 def stored(connection: Connection) -> list[Item]:
@@ -131,6 +147,76 @@ def test_the_same_article_under_two_tracking_tags_is_one_item(connection: Connec
 
 def test_two_articles_with_one_title_are_two_items(connection: Connection) -> None:
     assert store_entries(connection, CERT, [entry("a"), entry("b")], now=NOW) == 2
+
+
+def test_the_cves_an_entry_names_are_stored_with_it_in_their_order(connection: Connection) -> None:
+    batch = [
+        entry("a", cves=("CVE-2026-2000", "CVE-2025-1000", "CVE-2026-1500")),
+        entry("b"),
+        entry("c", cves=("CVE-2026-2000",)),
+    ]
+
+    store_entries(connection, CERT, batch, now=NOW)
+
+    assert mentions(connection) == [
+        ("a", "CVE-2026-2000"),
+        ("a", "CVE-2025-1000"),
+        ("a", "CVE-2026-1500"),
+        ("c", "CVE-2026-2000"),
+    ]
+    positions = connection.scalars(select(ItemCve.position).order_by(ItemCve.position)).all()
+    assert positions == [0, 0, 1, 2]
+
+
+def test_a_second_copy_of_an_item_adds_no_mentions(connection: Connection) -> None:
+    # The first copy stays as it was, and so does what it mentions.
+    store_entries(connection, CERT, [entry("a", cves=("CVE-2026-1000",))], now=NOW)
+    store_entries(connection, CERT, [entry("b")], now=NOW)
+
+    again = [entry("a", cves=("CVE-2026-9999",)), entry("b", cves=("CVE-2026-9999",))]
+    assert store_entries(connection, NEWS, again, now=NOW) == 0
+
+    assert mentions(connection) == [("a", "CVE-2026-1000")]
+
+
+def test_of_two_copies_in_one_batch_the_first_gives_the_mentions(connection: Connection) -> None:
+    batch = [
+        entry("a", title="First", cves=("CVE-2026-1000",)),
+        entry("a", title="Second", cves=("CVE-2026-2000", "CVE-2026-1000")),
+    ]
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 1
+
+    assert mentions(connection) == [("a", "CVE-2026-1000")]
+
+
+def test_a_cve_named_twice_by_one_entry_is_one_mention(connection: Connection) -> None:
+    twice = entry("a", cves=("CVE-2026-1000", "CVE-2026-2000", "CVE-2026-1000"))
+
+    store_entries(connection, CERT, [twice], now=NOW)
+
+    assert mentions(connection) == [("a", "CVE-2026-1000"), ("a", "CVE-2026-2000")]
+
+
+def test_mentions_are_part_of_the_callers_transaction(engine: Engine) -> None:
+    with engine.connect() as connection:
+        store_entries(connection, CERT, [entry("a", cves=("CVE-2026-1000",))], now=NOW)
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert mentions(connection) == []
+        assert connection.scalar(select(func.count()).select_from(ItemCve)) == 0
+
+
+def test_a_batch_with_many_mentions_is_stored(connection: Connection) -> None:
+    batch = [
+        entry(str(number), cves=tuple(f"CVE-2026-{number * 100 + extra}" for extra in range(50)))
+        for number in range(100, 300)
+    ]
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 200
+
+    assert connection.scalar(select(func.count()).select_from(ItemCve)) == 10_000
 
 
 def test_an_empty_batch_stores_nothing(connection: Connection) -> None:
