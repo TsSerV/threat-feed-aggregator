@@ -6,7 +6,7 @@ A column or table is added, with its migration, together with the code that uses
 from datetime import UTC, date, datetime
 from typing import Any, ClassVar
 
-from sqlalchemy import DateTime, Dialect, ForeignKey, MetaData, String, TypeDecorator
+from sqlalchemy import JSON, DateTime, Dialect, ForeignKey, MetaData, String, TypeDecorator
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -108,6 +108,35 @@ class EpssScore(Base):
     epss: Mapped[float]
     # The share of all scored CVEs with a lower score, from 0 to 1.
     percentile: Mapped[float]
+
+
+class NvdRecord(Base):
+    """What NVD says about a CVE, as its last answer gave it. One row for each CVE that NVD
+    was asked about and has a record of.
+    """
+
+    __tablename__ = "nvd_records"
+
+    cve_id: Mapped[str] = mapped_column(String(28), primary_key=True)
+    # As NVD words it, such as "Analyzed", "Awaiting Analysis" or "Rejected".
+    status: Mapped[str]
+    published_at: Mapped[datetime | None]
+    # The English description, as plain text. Empty when the record has none.
+    description: Mapped[str]
+    # One CVSS score, taken by the rule in nvd.py, or nothing when the record has none.
+    # From 0 to 10.
+    cvss_score: Mapped[float | None]
+    # The version of the standard the score is by: "4.0", "3.1", "3.0" or "2.0".
+    cvss_version: Mapped[str | None]
+    # Empty when the record gives no vector that can be shown.
+    cvss_vector: Mapped[str | None]
+    # Whose score it is: "nvd", "cna" for the vendor that assigned the CVE, or "other".
+    cvss_source: Mapped[str | None]
+    # The products the record names, as a list of {"vendor", "product", "cpe"}: the names of
+    # CPEs first ("cpe": true), then the vendor's own words. Kept from the start, although
+    # nothing reads them yet: to have them later, NVD would have to be asked about every CVE
+    # again, at a few requests a minute.
+    products: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
 
 
 class SourceState(Base):

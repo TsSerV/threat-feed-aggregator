@@ -11,9 +11,10 @@ from itertools import batched
 from sqlalchemy import Connection, delete, func, insert, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from threat_feed_aggregator import nvd
 from threat_feed_aggregator.epss import Scores
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import EpssScore, KevEntry
+from threat_feed_aggregator.models import EpssScore, KevEntry, NvdRecord
 
 # CISA takes an entry out of its catalog now and then, never many at once. A catalog that
 # lost more than this share of the stored one is a broken file, and it is not stored.
@@ -98,3 +99,41 @@ def load_epss(connection: Connection, cve_ids: Collection[str]) -> dict[str, Eps
         return {}
     rows = connection.execute(select(EpssScore).where(EpssScore.cve_id.in_(cve_ids)))
     return {row.cve_id: EpssScore(**row._mapping) for row in rows}
+
+
+def save_nvd(connection: Connection, record: nvd.Record) -> None:
+    """Store what NVD says about one CVE, in the place of what it said before.
+
+    Nothing is committed here: the caller decides what else belongs to the same transaction.
+    """
+    cvss = record.cvss
+    values = {
+        "cve_id": record.cve_id,
+        "status": record.status,
+        "published_at": record.published_at,
+        "description": record.description,
+        # All four together, or none: a score that NVD took back leaves nothing behind.
+        "cvss_score": cvss.score if cvss else None,
+        "cvss_version": cvss.version if cvss else None,
+        "cvss_vector": cvss.vector if cvss else None,
+        "cvss_source": cvss.source if cvss else None,
+        "products": [
+            {"vendor": product.vendor, "product": product.product, "cpe": product.cpe}
+            for product in record.products
+        ],
+    }
+    connection.execute(
+        sqlite_insert(NvdRecord)
+        .values(values)
+        .on_conflict_do_update(index_elements=[NvdRecord.cve_id], set_=values)
+    )
+
+
+def load_nvd(connection: Connection, cve_ids: Collection[str]) -> dict[str, NvdRecord]:
+    """The records of the given CVEs, by CVE id. One that NVD was not asked about, or has no
+    record of, is left out.
+    """
+    if not cve_ids:
+        return {}
+    rows = connection.execute(select(NvdRecord).where(NvdRecord.cve_id.in_(cve_ids)))
+    return {row.cve_id: NvdRecord(**row._mapping) for row in rows}

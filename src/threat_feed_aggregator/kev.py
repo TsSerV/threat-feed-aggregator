@@ -5,12 +5,11 @@ nothing: an entry is kept only if it has a CVE id in the form ids are stored in 
 Fields that are not used, and fields that did not exist when this was written, are ignored.
 """
 
-import json
 import re
 from dataclasses import dataclass
 from datetime import date
 
-from threat_feed_aggregator import cve
+from threat_feed_aggregator import cve, safe_json
 from threat_feed_aggregator.normalise import tidy_text
 
 # Ten times the catalog of 2026. A document that lists more is something else.
@@ -51,12 +50,9 @@ class Catalog:
 
 def parse(body: bytes) -> Catalog:
     try:
-        document = json.loads(body)
-    except RecursionError:
-        raise KevError("nested too deeply") from None
-    except ValueError:
-        # Not JSON, not text in an encoding of Unicode, or a number too long to be one.
-        raise KevError("not valid JSON") from None
+        document = safe_json.parse(body)
+    except safe_json.JsonError as error:
+        raise KevError(str(error)) from None
 
     listed = document.get("vulnerabilities") if isinstance(document, dict) else None
     if not isinstance(listed, list):

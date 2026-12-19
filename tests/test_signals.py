@@ -1,21 +1,23 @@
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 from sqlalchemy import Connection, Engine, func, select
 
-from threat_feed_aggregator import epss
+from threat_feed_aggregator import epss, nvd
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import EpssScore, KevEntry
+from threat_feed_aggregator.models import EpssScore, KevEntry, NvdRecord
 from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.signals import (
     Refused,
     Replaced,
     load_epss,
     load_kev,
+    load_nvd,
     replace_epss,
     replace_kev,
+    save_nvd,
 )
 
 ADDED = date(2026, 12, 1)
@@ -368,3 +370,197 @@ def test_the_scores_of_no_cves_are_none(connection: Connection) -> None:
     replace_epss(connection, scored(1000))
 
     assert load_epss(connection, []) == {}
+
+
+# NVD records
+
+PUBLISHED = datetime(2026, 12, 16, 21, 22, 7, 210000, tzinfo=UTC)
+VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+
+SCORE = nvd.Cvss(score=9.8, version="3.1", vector=VECTOR, source="nvd")
+PRODUCTS = (nvd.Product("acme", "tool", cpe=True), nvd.Product("Acme Corp", "Acme Tool", cpe=False))
+
+
+def record(
+    number: int = 1000,
+    *,
+    status: str = "Analyzed",
+    published_at: datetime | None = PUBLISHED,
+    description: str | None = None,
+    cvss: nvd.Cvss | None = SCORE,
+    products: tuple[nvd.Product, ...] = PRODUCTS,
+) -> nvd.Record:
+    return nvd.Record(
+        cve_id=f"CVE-2026-{number}",
+        status=status,
+        published_at=published_at,
+        description=f"A flaw in tool {number}." if description is None else description,
+        cvss=cvss,
+        products=products,
+    )
+
+
+def stored_records(connection: Connection) -> list[NvdRecord]:
+    rows = connection.execute(select(NvdRecord).order_by(NvdRecord.cve_id))
+    return [NvdRecord(**row._mapping) for row in rows]
+
+
+def columns(saved: NvdRecord) -> dict[str, object]:
+    return {column.name: getattr(saved, column.name) for column in NvdRecord.__table__.columns}
+
+
+def test_a_record_is_stored_as_it_was_read(connection: Connection) -> None:
+    save_nvd(connection, record())
+
+    [saved] = stored_records(connection)
+    assert columns(saved) == {
+        "cve_id": "CVE-2026-1000",
+        "status": "Analyzed",
+        "published_at": PUBLISHED,
+        "description": "A flaw in tool 1000.",
+        "cvss_score": 9.8,
+        "cvss_version": "3.1",
+        "cvss_vector": VECTOR,
+        "cvss_source": "nvd",
+        "products": [
+            {"vendor": "acme", "product": "tool", "cpe": True},
+            {"vendor": "Acme Corp", "product": "Acme Tool", "cpe": False},
+        ],
+    }
+    assert saved.published_at is not None
+    assert saved.published_at.tzinfo is UTC
+
+
+def test_a_record_without_a_score_a_date_or_products_is_stored_without_them(
+    connection: Connection,
+) -> None:
+    rejected = record(status="Rejected", published_at=None, description="", cvss=None, products=())
+
+    save_nvd(connection, rejected)
+
+    [saved] = stored_records(connection)
+    assert columns(saved) == {
+        "cve_id": "CVE-2026-1000",
+        "status": "Rejected",
+        "published_at": None,
+        "description": "",
+        "cvss_score": None,
+        "cvss_version": None,
+        "cvss_vector": None,
+        "cvss_source": None,
+        "products": [],
+    }
+
+
+def test_a_newer_answer_about_a_cve_replaces_every_field(connection: Connection) -> None:
+    save_nvd(connection, record(status="Awaiting Analysis", cvss=nvd.Cvss(7.5, "4.0", "", "cna")))
+
+    later = record(
+        status="Analyzed",
+        description="Now described by NVD.",
+        published_at=PUBLISHED.replace(year=2025),
+        products=(nvd.Product("acme", "tool", cpe=True),),
+    )
+    save_nvd(connection, later)
+
+    [saved] = stored_records(connection)
+    assert (saved.status, saved.description, saved.published_at) == (
+        "Analyzed",
+        "Now described by NVD.",
+        PUBLISHED.replace(year=2025),
+    )
+    assert (saved.cvss_score, saved.cvss_version, saved.cvss_vector, saved.cvss_source) == (
+        9.8,
+        "3.1",
+        VECTOR,
+        "nvd",
+    )
+    assert saved.products == [{"vendor": "acme", "product": "tool", "cpe": True}]
+
+
+def test_a_score_that_nvd_took_back_is_gone(connection: Connection) -> None:
+    save_nvd(connection, record())
+
+    save_nvd(connection, record(status="Rejected", cvss=None, products=()))
+
+    [saved] = stored_records(connection)
+    assert (saved.cvss_score, saved.cvss_version, saved.cvss_vector, saved.cvss_source) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert saved.products == []
+
+
+def test_each_cve_has_its_own_record(connection: Connection) -> None:
+    save_nvd(connection, record(1000))
+    save_nvd(connection, record(2000, status="Deferred"))
+    save_nvd(connection, record(1000, status="Modified"))
+
+    assert [(saved.cve_id, saved.status) for saved in stored_records(connection)] == [
+        ("CVE-2026-1000", "Modified"),
+        ("CVE-2026-2000", "Deferred"),
+    ]
+
+
+def test_saving_a_record_is_part_of_the_callers_transaction(engine: Engine) -> None:
+    with engine.begin() as connection:
+        save_nvd(connection, record(1000))
+
+    with engine.connect() as connection:
+        save_nvd(connection, record(1000, status="Modified"))
+        save_nvd(connection, record(2000))
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert [(saved.cve_id, saved.status) for saved in stored_records(connection)] == [
+            ("CVE-2026-1000", "Analyzed")
+        ]
+
+
+def test_the_text_of_a_record_is_stored_as_data_whatever_it_says(connection: Connection) -> None:
+    hostile = "Robert'); DROP TABLE nvd_records;--"
+    products = (nvd.Product(hostile, '{"cpe": true}', cpe=False),)
+
+    save_nvd(connection, record(description=hostile, status=hostile, products=products))
+
+    [saved] = stored_records(connection)
+    assert (saved.description, saved.status) == (hostile, hostile)
+    assert saved.products == [{"vendor": hostile, "product": '{"cpe": true}', "cpe": False}]
+
+
+def test_a_record_with_the_most_products_it_can_have_is_stored(connection: Connection) -> None:
+    many = tuple(
+        nvd.Product("v" * 100, f"{number:03}" + "p" * 97, cpe=True) for number in range(100)
+    )
+
+    save_nvd(connection, record(products=many))
+
+    [saved] = stored_records(connection)
+    assert len(saved.products) == 100
+    assert saved.products[-1]["product"] == "099" + "p" * 97
+
+
+def test_the_records_of_the_cves_asked_for_are_read(connection: Connection) -> None:
+    for number in (1000, 2000, 3000):
+        save_nvd(connection, record(number))
+
+    found = load_nvd(connection, ["CVE-2026-1000", "CVE-2026-3000", "CVE-2026-9999"])
+
+    # A CVE without a record is not in the answer.
+    assert found.keys() == {"CVE-2026-1000", "CVE-2026-3000"}
+    first = found["CVE-2026-1000"]
+    assert (first.cve_id, first.cvss_score, first.description) == (
+        "CVE-2026-1000",
+        9.8,
+        "A flaw in tool 1000.",
+    )
+    assert first.products[0] == {"vendor": "acme", "product": "tool", "cpe": True}
+
+
+def test_the_records_of_no_cves_are_none(connection: Connection) -> None:
+    save_nvd(connection, record())
+
+    assert load_nvd(connection, []) == {}
