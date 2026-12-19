@@ -50,7 +50,7 @@ def test_creating_a_table_is_rolled_back_with_its_transaction(engine: Engine) ->
 def test_migrations_build_what_the_models_describe(settings: Settings, engine: Engine) -> None:
     migrate(settings)
 
-    assert {"items", "item_cves", "kev_entries", "source_state"} <= set(
+    assert {"epss_scores", "items", "item_cves", "kev_entries", "source_state"} <= set(
         inspect(engine).get_table_names()
     )
     with engine.connect() as connection:
@@ -206,6 +206,22 @@ def test_a_source_state_has_to_say_its_kind(settings: Settings, engine: Engine) 
         connection.execute(
             text("INSERT INTO source_state (source_id, consecutive_failures) VALUES ('a', 0)")
         )
+
+
+def test_the_scores_are_kept_in_one_tree_keyed_by_cve(settings: Settings, engine: Engine) -> None:
+    # A table of 400,000 short rows that is only ever asked by its key: without a row id it
+    # takes 17 MB where it would take 27.
+    migrate(settings)
+
+    with engine.connect() as connection:
+        built = connection.scalar(text("SELECT sql FROM sqlite_master WHERE name = 'epss_scores'"))
+        plan = connection.execute(
+            text("EXPLAIN QUERY PLAN SELECT epss FROM epss_scores WHERE cve_id = 'CVE-2026-1000'")
+        ).all()
+
+    assert built.rstrip().endswith("WITHOUT ROWID")
+    assert "PRIMARY KEY" in plan[0].detail
+    assert Base.metadata.tables["epss_scores"].dialect_options["sqlite"]["with_rowid"] is False
 
 
 def test_an_item_takes_its_mentions_with_it(settings: Settings, engine: Engine) -> None:

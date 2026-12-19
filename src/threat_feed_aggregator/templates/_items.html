@@ -16,13 +16,20 @@
 </li>
 {% endmacro %}
 {# What is known about a CVE beyond its id, under its heading. #}
-{% macro known(name, kev) %}
+{% macro known(name, kev, epss) %}
 {% if name %}
 <p class="cve-name">{{ name }}</p>
 {% endif %}
 {% if kev %}
 <p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since <time datetime="{{ kev.since }}">{{ kev.since }}</time>{% if kev.ransomware %} · used in ransomware campaigns{% endif %}</p>
 {% endif %}
+{% if epss %}
+<p class="cve-epss">EPSS {{ epss.score }} · {{ epss.percentile }} percentile</p>
+{% endif %}
+{% endmacro %}
+{# Where what is said about CVEs comes from. FIRST asks those who show its scores to say so. #}
+{% macro credit() %}
+<p class="credit">Known exploited: the CISA KEV catalog. EPSS: the estimated chance of exploitation in the next 30 days, from <a href="https://www.first.org/epss/" target="_blank" rel="noopener noreferrer">FIRST</a>.</p>
 {% endmacro %}
 {% macro keys() %}
 <p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open.</p>

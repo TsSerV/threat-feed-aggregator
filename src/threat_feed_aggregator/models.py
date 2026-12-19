@@ -91,6 +91,25 @@ class KevEntry(Base):
     ransomware: Mapped[bool]
 
 
+class EpssScore(Base):
+    """The EPSS score of a CVE, as the last file of FIRST gave it. One row for every CVE that
+    has a score, whether an item names it or not, so a CVE named for the first time has its
+    score at once.
+    """
+
+    __tablename__ = "epss_scores"
+    # Only ever asked by its key, and large: without a row id SQLite keeps the rows in the
+    # tree of the key itself, at about two thirds of the size.
+    # The lint exception: ruff wants ClassVar here, and SQLAlchemy's typing of the name forbids it.
+    __table_args__ = {"sqlite_with_rowid": False}  # noqa: RUF012
+
+    cve_id: Mapped[str] = mapped_column(String(28), primary_key=True)
+    # The estimated chance of exploitation in the next 30 days, from 0 to 1.
+    epss: Mapped[float]
+    # The share of all scored CVEs with a lower score, from 0 to 1.
+    percentile: Mapped[float]
+
+
 class SourceState(Base):
     """What the worker remembers between polls. The source itself is configuration."""
 

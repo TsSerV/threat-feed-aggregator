@@ -6,15 +6,23 @@ said, and what a source no longer says is gone with its next read.
 
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from itertools import batched
 
-from sqlalchemy import Connection, delete, insert, select
+from sqlalchemy import Connection, delete, func, insert, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from threat_feed_aggregator.epss import Scores
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import KevEntry
+from threat_feed_aggregator.models import EpssScore, KevEntry
 
 # CISA takes an entry out of its catalog now and then, never many at once. A catalog that
 # lost more than this share of the stored one is a broken file, and it is not stored.
 MAX_KEV_LOSS = 0.1
+# The number of CVEs with an EPSS score only grows. A file that has this share fewer than
+# what is stored was cut off somewhere.
+MAX_EPSS_LOSS = 0.1
+# How many scores go into the database with one statement.
+EPSS_BATCH = 20_000
 
 
 class Refused(Exception):
@@ -65,3 +73,28 @@ def load_kev(connection: Connection, cve_ids: Collection[str]) -> dict[str, KevE
         return {}
     rows = connection.execute(select(KevEntry).where(KevEntry.cve_id.in_(cve_ids)))
     return {row.cve_id: KevEntry(**row._mapping) for row in rows}
+
+
+def replace_epss(connection: Connection, scores: Scores) -> None:
+    """Put the scores of a file in the place of the stored ones.
+
+    Nothing is committed here, and a reader sees the old scores until the caller commits. The
+    file is read as it is stored, one batch at a time.
+    """
+    old = connection.scalar(select(func.count()).select_from(EpssScore)) or 0
+    if scores.count < old * (1 - MAX_EPSS_LOSS):
+        raise Refused(f"the file has {scores.count} scores where {old} are stored")
+
+    connection.execute(delete(EpssScore))
+    # Of a CVE scored twice, the first score is kept.
+    statement = sqlite_insert(EpssScore).on_conflict_do_nothing()
+    for batch in batched(scores, EPSS_BATCH, strict=False):
+        connection.execute(statement, [score._asdict() for score in batch])
+
+
+def load_epss(connection: Connection, cve_ids: Collection[str]) -> dict[str, EpssScore]:
+    """The scores of the given CVEs, by CVE id. One without a score is left out."""
+    if not cve_ids:
+        return {}
+    rows = connection.execute(select(EpssScore).where(EpssScore.cve_id.in_(cve_ids)))
+    return {row.cve_id: EpssScore(**row._mapping) for row in rows}

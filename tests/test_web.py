@@ -18,13 +18,13 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 
-from threat_feed_aggregator import web
+from threat_feed_aggregator import epss, web
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
-from threat_feed_aggregator.signals import replace_kev
+from threat_feed_aggregator.signals import replace_epss, replace_kev
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.store import save_source_state, store_entries
 
@@ -150,6 +150,17 @@ def in_kev(
         replace_kev(connection, entries)
 
 
+def with_epss(app: FastAPI, *rows: tuple[int, float, float]) -> None:
+    """Store EPSS scores: for CVE-2026-<number> a score and a percentile each."""
+    lines = [f"CVE-2026-{number},{score},{percentile}" for number, score, percentile in rows]
+    scores = epss.parse(("cve,epss,percentile\n" + "\n".join(lines) + "\n").encode())
+    with app.state.engine.begin() as connection:
+        replace_epss(connection, scores)
+
+
+FIRST = "https://www.first.org/epss/"
+
+
 class Markup(HTMLParser):
     """The tags of a page with their attributes, and the text of each script and style."""
 
@@ -210,13 +221,14 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
         entry("b", title="<style>p{}</style><script>alert(1)</script>"),
     )
     in_kev(app, 1000, name="<style>p{}</style><script>alert(2)</script>", ransomware=True)
+    with_epss(app, (1000, 0.9, 0.99))
     sources_read(app, hours_ago=30)
     articles = ["https://news.example/a", "https://news.example/b"]
     record = "https://www.cve.org/CVERecord?id=CVE-2026-1000"
     pages = {
         "/": (True, articles),
-        "/vulnerabilities": (True, articles[:1]),
-        "/vulnerabilities/CVE-2026-1000": (True, [*articles[:1], record]),
+        "/vulnerabilities": (True, [*articles[:1], FIRST]),
+        "/vulnerabilities/CVE-2026-1000": (True, [*articles[:1], record, FIRST]),
         "/no-such-page": (False, []),
     }
 
@@ -648,7 +660,7 @@ def test_the_page_of_a_cve_that_is_not_in_the_catalog_says_nothing_about_it(
     page = client.get("/vulnerabilities/CVE-2026-2000").text
 
     assert '<h1>CVE-2026-2000</h1>\n<p class="summary">' in page
-    for absent in ("cve-kev", "cve-name", "Known exploited", "chip-kev"):
+    for absent in ("cve-kev", "cve-name", 'class="kev"', "chip-kev"):
         assert absent not in page
 
 
@@ -671,6 +683,112 @@ def test_the_name_from_the_catalog_is_shown_as_text_and_left_out_when_empty(
         assert page.count('class="cve-name"') == 1
     assert 'class="cve-name"' not in client.get("/vulnerabilities/CVE-2026-2000").text
     assert 'class="cve-kev"' in client.get("/vulnerabilities/CVE-2026-2000").text
+
+
+def test_the_epss_score_of_a_cve_is_shown_in_the_list(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-2000",)))
+    with_epss(app, (1000, 0.04753, 0.92303), (3000, 0.9, 0.99))
+
+    page = client.get("/vulnerabilities").text
+
+    assert (
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-1000">CVE-2026-1000</a></h2>\n'
+        '<p class="cve-epss">EPSS 4.7% · 92nd percentile</p>\n'
+        '<p class="item-meta">1 item · last named '
+    ) in page
+    # The other CVE has no score, and nothing is said about one.
+    assert page.count('class="cve-epss"') == 1
+
+
+def test_the_page_of_a_cve_shows_its_score_under_what_cisa_says(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000", "CVE-2026-2000")))
+    in_kev(app, 1000)
+    with_epss(app, (1000, 0.91234, 0.99501), (10000, 0.3, 0.4), (3000, 0.5, 0.6))
+
+    # A CVE that the same item names, and that has no score of its own, shows none.
+    assert "cve-epss" not in client.get("/vulnerabilities/CVE-2026-2000").text
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        "<h1>CVE-2026-1000</h1>\n"
+        '<p class="cve-name">Example Server Code Injection Vulnerability</p>\n'
+        '<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since '
+        '<time datetime="2026-12-01">2026-12-01</time></p>\n'
+        '<p class="cve-epss">EPSS 91.2% · 99th percentile</p>\n'
+        '<p class="summary">1 item names it. Links open in a new tab.</p>'
+    ) in page
+
+
+def test_a_cve_with_a_score_and_nothing_else_shows_the_score_alone(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    with_epss(app, (1000, 0.5, 0.5))
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        "<h1>CVE-2026-1000</h1>\n"
+        '<p class="cve-epss">EPSS 50.0% · 50th percentile</p>\n'
+        '<p class="summary">'
+    ) in page
+    assert "cve-kev" not in page
+
+
+@pytest.mark.parametrize(
+    ("score", "percentile", "shown"),
+    [
+        # Cut, not rounded: 99.999% is not 100%.
+        (0.99999, 1.0, "EPSS 99.9% · 100th percentile"),
+        (1.0, 0.999, "EPSS 100.0% · 99th percentile"),
+        (0.04753, 0.92303, "EPSS 4.7% · 92nd percentile"),
+        (0.29, 0.58, "EPSS 29.0% · 58th percentile"),
+        (0.001, 0.01, "EPSS 0.1% · 1st percentile"),
+        (0.00099, 0.02, "EPSS under 0.1% · 2nd percentile"),
+        (0.00054, 4e-05, "EPSS under 0.1% · 0th percentile"),
+        (0.0, 0.0, "EPSS under 0.1% · 0th percentile"),
+        (0.5, 0.03, "EPSS 50.0% · 3rd percentile"),
+        (0.5, 0.04, "EPSS 50.0% · 4th percentile"),
+        (0.5, 0.11, "EPSS 50.0% · 11th percentile"),
+        (0.5, 0.12, "EPSS 50.0% · 12th percentile"),
+        (0.5, 0.13, "EPSS 50.0% · 13th percentile"),
+        (0.5, 0.21, "EPSS 50.0% · 21st percentile"),
+        (0.5, 0.22, "EPSS 50.0% · 22nd percentile"),
+        (0.5, 0.23, "EPSS 50.0% · 23rd percentile"),
+    ],
+)
+def test_a_score_is_said_in_per_cent_and_its_place_among_the_others(
+    score: float, percentile: float, shown: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    with_epss(app, (1000, score, percentile))
+
+    assert f'<p class="cve-epss">{shown}</p>' in client.get("/vulnerabilities/CVE-2026-1000").text
+
+
+@pytest.mark.parametrize("path", ["/vulnerabilities", "/vulnerabilities/CVE-2026-1000"])
+def test_the_pages_about_cves_say_where_the_data_comes_from(
+    path: str, app: FastAPI, client: Browser
+) -> None:
+    # FIRST asks those who show its scores to say so.
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    page = client.get(path).text
+
+    assert (
+        '<p class="credit">Known exploited: the CISA KEV catalog. EPSS: the estimated chance '
+        'of exploitation in the next 30 days, from <a href="https://www.first.org/epss/" '
+        'target="_blank" rel="noopener noreferrer">FIRST</a>.</p>'
+    ) in page
+
+
+def test_a_list_without_cves_credits_nobody(app: FastAPI, client: Browser) -> None:
+    sources_read(app)
+
+    assert 'class="credit"' not in client.get("/vulnerabilities").text
+    assert 'class="credit"' not in client.get("/").text
 
 
 def test_a_cve_in_the_catalog_that_no_item_names_has_no_page(app: FastAPI, client: Browser) -> None:
@@ -751,7 +869,9 @@ def test_a_cve_named_often_shows_its_newest_items_and_leads_to_the_rest(
 
     page = client.get("/vulnerabilities").text
 
-    stories = [a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("https")]
+    stories = [
+        a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("https://news.")
+    ]
     assert stories == [f"https://news.example/{n}" for n in (1, 2, 3)]
     assert '<p class="item-meta">5 items · last named ' in page
     assert (
@@ -831,7 +951,7 @@ def test_what_a_feed_wrote_is_shown_as_text_on_the_vulnerabilities_page(
     assert markup.all("script") == [{"src": "/static/app.js", "defer": None}]
     # An address that is not https is not a link here either.
     assert '<li><span class="unlinked">Plain</span><span class="item-meta">' in page
-    [link] = [a for a in markup.all("a") if (a["href"] or "").startswith("https://")]
+    [link] = [a for a in markup.all("a") if (a["href"] or "").startswith("https://news.")]
     assert link["href"] == 'https://news.example/a?x="><script>alert(3)</script>'
 
 

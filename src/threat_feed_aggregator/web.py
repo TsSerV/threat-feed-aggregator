@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_DOWN, Decimal
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -31,9 +32,9 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from threat_feed_aggregator.database import create_database_engine
-from threat_feed_aggregator.models import Item, KevEntry
+from threat_feed_aggregator.models import EpssScore, Item, KevEntry
 from threat_feed_aggregator.settings import Settings
-from threat_feed_aggregator.signals import load_kev
+from threat_feed_aggregator.signals import load_epss, load_kev
 from threat_feed_aggregator.store import (
     NamedCve,
     latest_success,
@@ -151,6 +152,16 @@ class KevMark:
 
 
 @dataclass(frozen=True)
+class EpssMark:
+    """The EPSS score of a CVE, as a page shows it."""
+
+    # The estimated chance of exploitation in the next 30 days, as 4.7% or "under 0.1%".
+    score: str
+    # Its place among all scored CVEs, as 92nd.
+    percentile: str
+
+
+@dataclass(frozen=True)
 class Row:
     """An item as the list shows it. Every string is text from a feed: templates escape it."""
 
@@ -179,6 +190,8 @@ class Card:
     name: str
     # Missing unless the CVE is in the stored KEV catalog.
     kev: KevMark | None
+    # Missing unless the stored file of scores has one for the CVE.
+    epss: EpssMark | None
     # How many items name it, in words.
     count: str
     rows: list[Row]
@@ -215,11 +228,33 @@ def _kev_mark(entry: KevEntry | None) -> KevMark | None:
     return KevMark(since=entry.date_added.isoformat(), ransomware=entry.ransomware)
 
 
-def _card(cve: NamedCve, now: datetime, entry: KevEntry | None) -> Card:
+def _epss_mark(score: EpssScore | None) -> EpssMark | None:
+    if score is None:
+        return None
+    # Cut and not rounded, so that 99.999% is not shown as 100%. Through the decimal form the
+    # number was written in: 0.29 times 100 is 28.999999999999996 as a float.
+    per_cent = (Decimal(str(score.epss)) * 100).quantize(Decimal("0.1"), rounding=ROUND_DOWN)
+    place = int(Decimal(str(score.percentile)) * 100)
+    return EpssMark(
+        score=f"{per_cent}%" if per_cent >= Decimal("0.1") else "under 0.1%",
+        percentile=_ordinal(place),
+    )
+
+
+def _ordinal(number: int) -> str:
+    """A number as a place in a row: 1st, 2nd, 3rd, 4th, 11th, 21st."""
+    if number % 100 in (11, 12, 13):
+        return f"{number}th"
+    ending = {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{ending}"
+
+
+def _card(cve: NamedCve, now: datetime, entry: KevEntry | None, score: EpssScore | None) -> Card:
     return Card(
         cve_id=cve.cve_id,
         name=entry.name if entry else "",
         kev=_kev_mark(entry),
+        epss=_epss_mark(score),
         count=_count(cve.total, "item"),
         rows=[_row(item, now) for item in cve.items],
         more=cve.total > len(cve.items),
@@ -329,11 +364,14 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             named, total = load_cves_named_since(
                 connection, now - RECENT, limit=MAX_CVES, items_per_cve=ITEMS_PER_CVE
             )
-            exploited = load_kev(connection, [cve.cve_id for cve in named])
+            listed = [cve.cve_id for cve in named]
+            exploited, scores = load_kev(connection, listed), load_epss(connection, listed)
             read_at = latest_success(connection, "items")
         context = {
             "view": "vulnerabilities",
-            "cards": [_card(cve, now, exploited.get(cve.cve_id)) for cve in named],
+            "cards": [
+                _card(cve, now, exploited.get(cve.cve_id), scores.get(cve.cve_id)) for cve in named
+            ],
             "summary": _cves_summary(len(named), total),
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
@@ -349,6 +387,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             exploited = load_kev(
                 connection, {cve_id, *(cve for named in cves.values() for cve in named)}
             )
+            score = load_epss(connection, [cve_id]).get(cve_id)
         if not items:
             # Only a CVE that a stored item names has a page. The id is then one that was
             # read from the database, in the one form ids are stored in.
@@ -359,6 +398,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             "cve_id": cve_id,
             "name": entry.name if entry else "",
             "kev": _kev_mark(entry),
+            "epss": _epss_mark(score),
             "rows": [
                 _row(
                     item,

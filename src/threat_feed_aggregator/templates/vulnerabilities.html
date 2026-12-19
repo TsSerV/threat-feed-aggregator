@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_items.html" import keys, known %}
+{% from "_items.html" import credit, keys, known %}
 {% block title %}Vulnerabilities{% endblock %}
 {% block scripts %}
 <script src="/static/app.js" defer></script>
@@ -16,7 +16,7 @@
 {% for card in cards %}
 <li class="cve">
 <h2 class="cve-title"><a href="/vulnerabilities/{{ card.cve_id|urlencode }}">{{ card.cve_id }}</a></h2>
-{{ known(card.name, card.kev) -}}
+{{ known(card.name, card.kev, card.epss) -}}
 <p class="item-meta">{{ card.count }} · last named <time datetime="{{ card.rows[0].published }}" title="{{ card.rows[0].published_title }}">{{ card.rows[0].age }}</time></p>
 <ul class="cve-items">
 {% for row in card.rows %}
@@ -29,6 +29,7 @@
 </li>
 {% endfor %}
 </ul>
+{{ credit() -}}
 {% elif never_read %}
 <p class="empty">No source has been read yet. The worker reads the sources soon after it starts.</p>
 {% else %}

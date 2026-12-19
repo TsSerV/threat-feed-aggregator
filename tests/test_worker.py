@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import os
 import signal
@@ -16,8 +17,8 @@ from sqlalchemy import Engine, select
 
 from threat_feed_aggregator import worker
 from threat_feed_aggregator.database import create_database_engine, migrate
-from threat_feed_aggregator.fetcher import Fetched, FetchError, NotModified
-from threat_feed_aggregator.models import Item, ItemCve, KevEntry, SourceState
+from threat_feed_aggregator.fetcher import DEFAULT_LIMITS, Fetched, FetchError, Limits, NotModified
+from threat_feed_aggregator.models import EpssScore, Item, ItemCve, KevEntry, SourceState
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.sources import Source, SourcesError
 from threat_feed_aggregator.store import load_source_states, save_source_state
@@ -51,6 +52,7 @@ class Feeds:
     def __init__(self) -> None:
         self.answers: dict[str, Answer] = {}
         self.calls: list[tuple[str, str | None, str | None]] = []
+        self.limits: dict[str, Limits] = {}
         self.seconds = 0.0
         self.in_flight = 0
         self.most_in_flight = 0
@@ -61,10 +63,16 @@ class Feeds:
         return [name for name, _etag, _last_modified in self.calls]
 
     async def __call__(
-        self, url: str, *, etag: str | None = None, last_modified: str | None = None
+        self,
+        url: str,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        limits: Limits = DEFAULT_LIMITS,
     ) -> Fetched | NotModified:
         name = url.removeprefix("https://").partition(".")[0]
         self.calls.append((name, etag, last_modified))
+        self.limits[name] = limits
         self.on_call(name)
         self.in_flight += 1
         self.most_in_flight = max(self.most_in_flight, self.in_flight)
@@ -151,6 +159,25 @@ def catalog(*numbers: int, count: int | None = None) -> bytes:
     ]
     document = {"count": len(entries) if count is None else count, "vulnerabilities": entries}
     return json.dumps(document).encode()
+
+
+def epss_source(**fields: object) -> Source:
+    address = f"https://epss.example/scores.csv.gz?key={PRIVATE_VALUE}"
+    values = {"id": "epss", "adapter": "epss_csv", "url": address, "category": "vuln-data"}
+    return Source.model_validate(values | fields)
+
+
+def scores(
+    *numbers: int, comment: str = "#model_version:v4,score_date:2026-12-18T12:00:23Z"
+) -> bytes:
+    """The daily file of EPSS scores, packed, with a score for CVE-2026-<number> each."""
+    rows = [f"CVE-2026-{number},0.{number % 9 + 1},0.5" for number in numbers]
+    return gzip.compress("\n".join([comment, "cve,epss,percentile", *rows, ""]).encode())
+
+
+def scored(engine: Engine) -> list[str]:
+    with engine.connect() as connection:
+        return list(connection.scalars(select(EpssScore.cve_id).order_by(EpssScore.cve_id)))
 
 
 def exploited(engine: Engine) -> list[str]:
@@ -455,6 +482,214 @@ def test_the_address_of_the_catalog_is_never_logged(
     assert len(logs) == 2
     assert PRIVATE_VALUE not in repr(logs)
     assert "kev.example" not in repr(logs)
+
+
+# EPSS scores
+
+
+def test_the_epss_scores_are_stored(engine: Engine, feeds: Feeds) -> None:
+    feeds.answers["epss"] = Fetched(
+        body=scores(1000, 2001), etag='"day1"', last_modified=None, content_type=None
+    )
+
+    cycle(engine, epss_source(poll_minutes=120))
+
+    assert scored(engine) == ["CVE-2026-1000", "CVE-2026-2001"]
+    with engine.connect() as connection:
+        row = connection.execute(select(EpssScore).order_by(EpssScore.cve_id)).all()[0]
+    assert (row.epss, row.percentile) == (0.2, 0.5)
+    state = states(engine)["epss"]
+    assert (state.etag, state.consecutive_failures, state.kind) == ('"day1"', 0, "signals")
+    assert state.next_poll_at == NOW + timedelta(hours=2)
+    assert links(engine) == []
+
+
+def test_the_file_of_scores_may_be_larger_and_slower_than_a_feed(
+    engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["epss"] = scores(1000)
+    feeds.answers["kev"] = catalog(1000)
+
+    cycle(engine, source("alpha"), kev_source(), epss_source())
+
+    # The packed file is 3 MB in 2026, and 13 MB if a server has it unpacked on the way.
+    assert feeds.limits["epss"] == Limits(max_bytes=32 * 1024 * 1024, total_seconds=60.0)
+    assert feeds.limits["epss"].connect_seconds == DEFAULT_LIMITS.connect_seconds
+    assert feeds.limits["epss"].max_redirects == DEFAULT_LIMITS.max_redirects
+    # Nothing else gets more than a feed does.
+    assert feeds.limits["alpha"] == DEFAULT_LIMITS
+    assert feeds.limits["kev"] == DEFAULT_LIMITS
+    assert DEFAULT_LIMITS.max_bytes == 5 * 1024 * 1024
+
+
+def test_a_poll_of_the_scores_says_what_it_read(engine: Engine, feeds: Feeds, logs: Logs) -> None:
+    rows = "".join(f"CVE-2026-{number},0.5,0.5\n" for number in range(1000, 1200))
+    text = f"#model_version:v4,score_date:2026-12-18T12:00:23Z\ncve,epss,percentile\n{rows}oops\n"
+    feeds.answers["epss"] = gzip.compress(text.encode())
+
+    cycle(engine, epss_source())
+
+    assert events(logs, "source polled") == [
+        {
+            "event": "source polled",
+            "log_level": "info",
+            "source": "epss",
+            "read": 200,
+            "skipped": 1,
+            "score_date": "2026-12-18",
+            "not_modified": False,
+        }
+    ]
+
+
+def test_a_file_that_does_not_say_its_day_is_logged_without_one(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["epss"] = scores(1000, comment="#")
+
+    cycle(engine, epss_source())
+
+    [polled] = events(logs, "source polled")
+    assert "score_date" not in polled
+    assert (polled["read"], polled["skipped"]) == (1, 0)
+
+
+def test_scores_that_have_not_changed_leave_the_stored_ones(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["epss"] = Fetched(
+        body=scores(1000, 2000), etag='"day1"', last_modified=None, content_type=None
+    )
+    cycle(engine, epss_source())
+    feeds.answers["epss"] = NotModified()
+
+    cycle(engine, epss_source(), now=NOW + timedelta(hours=2))
+
+    assert feeds.calls[-1] == ("epss", '"day1"', None)
+    assert scored(engine) == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert events(logs, "source polled")[-1]["not_modified"] is True
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (b"<html>Access denied</html>", "the columns are not cve, epss, percentile"),
+        (scores(*range(1000, 1020))[:-12], "the gzip file is cut short"),
+        (gzip.compress(b"cve,epss,percentile\n" + b"oops\n" * 30), "30 of 30 rows cannot be read"),
+        (scores(*range(1000, 1017)), "the file has 17 scores where 20 are stored"),
+        (FetchError("the response is too large"), "the response is too large"),
+    ],
+)
+def test_a_file_of_scores_that_cannot_be_used_leaves_the_stored_ones(
+    answer: bytes | Exception, reason: str, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["epss"] = Fetched(
+        body=scores(*range(1000, 1020)), etag='"day1"', last_modified=None, content_type=None
+    )
+    cycle(engine, epss_source())
+    feeds.answers["epss"] = answer
+
+    cycle(engine, epss_source(), now=NOW + timedelta(hours=2))
+
+    assert scored(engine) == [f"CVE-2026-{number}" for number in range(1000, 1020)]
+    [failed] = events(logs, "source failed")
+    assert (failed["source"], failed["reason"], failed["failures"]) == ("epss", reason, 1)
+    state = states(engine)["epss"]
+    assert (state.etag, state.consecutive_failures, state.kind) == ('"day1"', 1, "signals")
+    assert events(logs, "source failed unexpectedly") == []
+
+
+def test_the_scores_and_their_state_are_saved_together_or_not_at_all(
+    engine: Engine, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeds.answers["epss"] = scores(1000, 2000)
+    saved: list[SourceState] = []
+
+    def fail_once(connection: Any, state: SourceState) -> None:
+        saved.append(state)
+        if len(saved) == 1:
+            raise RuntimeError("the disk is full")
+        save_source_state(connection, state)
+
+    monkeypatch.setattr(worker, "save_source_state", fail_once)
+
+    cycle(engine, epss_source())
+
+    assert scored(engine) == []
+    assert states(engine)["epss"].consecutive_failures == 1
+
+
+def test_the_file_of_scores_is_polled_when_nothing_else_is_being_fetched(
+    engine: Engine, feeds: Feeds
+) -> None:
+    # Checking and storing it holds the worker for seconds, and a fetch that is in flight
+    # meanwhile would run into its time limit.
+    feeds.answers["epss"] = scores(1000)
+    feeds.seconds = 0.01
+    in_flight: dict[str, int] = {}
+    feeds.on_call = lambda name: in_flight.update({name: feeds.in_flight})
+    names = ["alpha", "beta", "gamma", "delta", "epsilon"]
+
+    # Listed first, and still polled last.
+    cycle(engine, epss_source(), *map(source, names))
+
+    assert sorted(feeds.polled[:-1]) == sorted(names)
+    assert feeds.polled[-1] == "epss"
+    assert in_flight["epss"] == 0
+    assert feeds.most_in_flight == worker.MAX_CONCURRENT
+    assert scored(engine) == ["CVE-2026-1000"]
+
+
+def test_two_files_of_scores_are_polled_one_after_the_other(engine: Engine, feeds: Feeds) -> None:
+    feeds.answers["epss"] = scores(1000)
+    feeds.answers["other"] = scores(1000)
+    feeds.seconds = 0.01
+    other = epss_source(id="other", url="https://other.example/scores.csv.gz")
+
+    cycle(engine, epss_source(), other)
+
+    assert feeds.polled == ["epss", "other"]
+    assert feeds.most_in_flight == 1
+
+
+def test_a_feed_that_fails_does_not_keep_the_scores_from_being_polled(
+    engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["epss"] = scores(1000)
+    feeds.answers["alpha"] = FetchError("HTTP 503")
+    feeds.answers["beta"] = RuntimeError("a bug nobody expected")
+
+    cycle(engine, source("alpha"), source("beta"), epss_source())
+
+    assert scored(engine) == ["CVE-2026-1000"]
+
+
+def test_scores_that_are_not_due_are_not_polled_after_the_others(
+    engine: Engine, feeds: Feeds
+) -> None:
+    remember(engine, "epss", kind="signals", next_poll_at=NOW + timedelta(hours=1))
+
+    cycle(engine, source("alpha"), epss_source(), epss_source(id="off", enabled=False))
+
+    assert feeds.polled == ["alpha"]
+
+
+def test_the_three_kinds_of_source_do_not_touch_each_others_data(
+    engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["epss"] = scores(1000, 3000)
+    feeds.answers["kev"] = catalog(1000, 2000)
+
+    cycle(engine, source("alpha"), kev_source(), epss_source())
+
+    assert links(engine) == ["https://example.com/alpha"]
+    assert exploited(engine) == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert scored(engine) == ["CVE-2026-1000", "CVE-2026-3000"]
+    assert {name: state.kind for name, state in states(engine).items()} == {
+        "alpha": "items",
+        "kev": "signals",
+        "epss": "signals",
+    }
 
 
 # When a source is due

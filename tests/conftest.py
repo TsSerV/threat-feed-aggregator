@@ -30,7 +30,7 @@ def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """The worker reaches no real server from a test, whatever sources it is given."""
 
-    async def refuse(_url: str, **_validators: str | None) -> Fetched | NotModified:
+    async def refuse(_url: str, **_options: object) -> Fetched | NotModified:
         raise FetchError("the network is off in tests")
 
     monkeypatch.setattr(worker, "fetch", refuse)
