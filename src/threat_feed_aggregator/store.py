@@ -95,9 +95,11 @@ def load_items_since(
     return [Item(**row._mapping) for row in rows], total
 
 
-def latest_success(connection: Connection) -> datetime | None:
-    """When a source was last read without an error, or None if none ever was."""
-    return connection.scalar(select(func.max(SourceState.last_success_at)))
+def latest_success(connection: Connection, kind: str) -> datetime | None:
+    """When a source of that kind was last read without an error, or None if none ever was."""
+    return connection.scalar(
+        select(func.max(SourceState.last_success_at)).where(SourceState.kind == kind)
+    )
 
 
 @dataclass(frozen=True)

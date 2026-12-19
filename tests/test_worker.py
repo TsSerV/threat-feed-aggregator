@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -16,7 +17,7 @@ from sqlalchemy import Engine, select
 from threat_feed_aggregator import worker
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.fetcher import Fetched, FetchError, NotModified
-from threat_feed_aggregator.models import Item, ItemCve, SourceState
+from threat_feed_aggregator.models import Item, ItemCve, KevEntry, SourceState
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.sources import Source, SourcesError
 from threat_feed_aggregator.store import load_source_states, save_source_state
@@ -125,9 +126,36 @@ def remember(engine: Engine, name: str = "alpha", **fields: object) -> None:
         "last_success_at": None,
         "consecutive_failures": 0,
         "next_poll_at": None,
+        "kind": "items",
     }
     with engine.begin() as connection:
         save_source_state(connection, SourceState(source_id=name, **(values | fields)))
+
+
+def kev_source(**fields: object) -> Source:
+    address = f"https://kev.example/catalog.json?key={PRIVATE_VALUE}"
+    values = {"id": "kev", "adapter": "kev_json", "url": address, "category": "vuln-data"}
+    return Source.model_validate(values | fields)
+
+
+def catalog(*numbers: int, count: int | None = None) -> bytes:
+    """A KEV catalog that lists CVE-2026-<number> for each number."""
+    entries = [
+        {
+            "cveID": f"CVE-2026-{number}",
+            "vulnerabilityName": f"Flaw {number}",
+            "dateAdded": "2026-12-01",
+            "knownRansomwareCampaignUse": "Known" if number % 2 else "Unknown",
+        }
+        for number in numbers
+    ]
+    document = {"count": len(entries) if count is None else count, "vulnerabilities": entries}
+    return json.dumps(document).encode()
+
+
+def exploited(engine: Engine) -> list[str]:
+    with engine.connect() as connection:
+        return list(connection.scalars(select(KevEntry.cve_id).order_by(KevEntry.cve_id)))
 
 
 def links(engine: Engine) -> list[str]:
@@ -261,6 +289,172 @@ def test_a_poll_says_what_it_found(engine: Engine, feeds: Feeds, logs: Logs) -> 
         "not_modified": False,
     }
     assert (second["read"], second["dropped"], second["new"]) == (5, 2, 0)
+
+
+def test_a_source_that_has_not_changed_says_so_and_counts_nothing(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["alpha"] = NotModified()
+
+    cycle(engine, source())
+
+    assert events(logs, "source polled") == [
+        {"event": "source polled", "log_level": "info", "source": "alpha", "not_modified": True}
+    ]
+
+
+# A source of vulnerability data
+
+
+def test_the_kev_catalog_is_stored(engine: Engine, feeds: Feeds) -> None:
+    feeds.answers["kev"] = Fetched(
+        body=catalog(1000, 2001), etag='"v1"', last_modified=None, content_type=None
+    )
+
+    cycle(engine, kev_source(poll_minutes=120))
+
+    assert exploited(engine) == ["CVE-2026-1000", "CVE-2026-2001"]
+    with engine.connect() as connection:
+        entry = connection.execute(select(KevEntry).order_by(KevEntry.cve_id)).all()[1]
+    assert (entry.name, entry.ransomware, str(entry.date_added)) == (
+        "Flaw 2001",
+        True,
+        "2026-12-01",
+    )
+    # It is remembered like any other source, and stores no items.
+    state = states(engine)["kev"]
+    assert (state.etag, state.consecutive_failures, state.kind) == ('"v1"', 0, "signals")
+    assert state.last_success_at == NOW
+    assert state.next_poll_at == NOW + timedelta(hours=2)
+    assert links(engine) == []
+
+
+def test_a_feed_and_a_catalog_are_each_remembered_as_what_they_are(
+    engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["kev"] = catalog(1000)
+    feeds.answers["broken"] = FetchError("HTTP 503")
+
+    cycle(engine, source("alpha"), kev_source(), source("broken"))
+
+    assert {name: state.kind for name, state in states(engine).items()} == {
+        "alpha": "items",
+        "kev": "signals",
+        "broken": "items",
+    }
+    assert links(engine) == ["https://example.com/alpha"]
+    assert exploited(engine) == ["CVE-2026-1000"]
+
+
+def test_a_poll_of_the_catalog_says_what_changed(engine: Engine, feeds: Feeds, logs: Logs) -> None:
+    feeds.answers["kev"] = catalog(*range(1000, 1020))
+    cycle(engine, kev_source())
+    broken = json.loads(catalog(*range(1001, 1022)))
+    broken["vulnerabilities"][0]["cveID"] = "not an id"
+    feeds.answers["kev"] = json.dumps(broken).encode()
+    cycle(engine, kev_source(), now=NOW + timedelta(hours=2))
+
+    first, second = events(logs, "source polled")
+    assert first == {
+        "event": "source polled",
+        "log_level": "info",
+        "source": "kev",
+        "read": 20,
+        "skipped": 0,
+        "added": 20,
+        "removed": 0,
+        "not_modified": False,
+    }
+    # CVE-2026-1000 was taken out, CVE-2026-1001 could not be read, and two are new.
+    assert (second["read"], second["skipped"], second["added"], second["removed"]) == (20, 1, 2, 2)
+    assert exploited(engine) == [f"CVE-2026-{number}" for number in range(1002, 1022)]
+
+
+def test_a_catalog_that_has_not_changed_leaves_the_stored_one(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["kev"] = Fetched(
+        body=catalog(1000, 2000), etag='"v1"', last_modified=None, content_type=None
+    )
+    cycle(engine, kev_source())
+    feeds.answers["kev"] = NotModified()
+
+    cycle(engine, kev_source(), now=NOW + timedelta(hours=2))
+
+    assert feeds.calls[-1] == ("kev", '"v1"', None)
+    assert exploited(engine) == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert states(engine)["kev"].etag == '"v1"'
+    assert events(logs, "source polled")[-1] == {
+        "event": "source polled",
+        "log_level": "info",
+        "source": "kev",
+        "not_modified": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (b"<html>Access denied</html>", "not valid JSON"),
+        (b'{"vulnerabilities": {}}', "not a catalog"),
+        (catalog(1000, 2000, count=5), "the catalog does not hold as many entries as it says"),
+        (catalog(*range(5000, 5030)), "the catalog lost 20 of its 20 entries"),
+        (catalog(*range(1003, 1020)), "the catalog lost 3 of its 20 entries"),
+        (FetchError("HTTP 503"), "HTTP 503"),
+    ],
+)
+def test_a_catalog_that_cannot_be_used_leaves_the_stored_one(
+    answer: bytes | Exception, reason: str, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["kev"] = Fetched(
+        body=catalog(*range(1000, 1020)), etag='"v1"', last_modified=None, content_type=None
+    )
+    cycle(engine, kev_source())
+    feeds.answers["kev"] = answer
+
+    cycle(engine, kev_source(), now=NOW + timedelta(hours=2))
+
+    assert exploited(engine) == [f"CVE-2026-{number}" for number in range(1000, 1020)]
+    [failed] = events(logs, "source failed")
+    assert (failed["source"], failed["reason"], failed["failures"]) == ("kev", reason, 1)
+    state = states(engine)["kev"]
+    # The validator of the last good read is kept, and so is its time.
+    assert (state.etag, state.consecutive_failures, state.kind) == ('"v1"', 1, "signals")
+    assert state.last_success_at == NOW
+    assert events(logs, "source failed unexpectedly") == []
+
+
+def test_the_catalog_and_its_state_are_saved_together_or_not_at_all(
+    engine: Engine, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeds.answers["kev"] = catalog(1000, 2000)
+    saved: list[SourceState] = []
+
+    def fail_once(connection: Any, state: SourceState) -> None:
+        saved.append(state)
+        if len(saved) == 1:
+            raise RuntimeError("the disk is full")
+        save_source_state(connection, state)
+
+    monkeypatch.setattr(worker, "save_source_state", fail_once)
+
+    cycle(engine, kev_source())
+
+    assert exploited(engine) == []
+    assert states(engine)["kev"].consecutive_failures == 1
+
+
+def test_the_address_of_the_catalog_is_never_logged(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["kev"] = catalog(1000)
+    cycle(engine, kev_source())
+    feeds.answers["kev"] = b"not json"
+    cycle(engine, kev_source(), now=NOW + timedelta(hours=2))
+
+    assert len(logs) == 2
+    assert PRIVATE_VALUE not in repr(logs)
+    assert "kev.example" not in repr(logs)
 
 
 # When a source is due

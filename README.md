@@ -30,11 +30,12 @@ What works today:
 - It stores every article once, as plain text with a clean link, whatever the feed sent.
 - The dashboard shows the last 24 hours, newest first, in a light or a dark theme.
 - It finds the CVEs that articles name, and shows which articles name each.
+- It marks the CVEs that are known to be exploited, from the CISA KEV catalog.
 
 What does not yet:
 
-- Vulnerability data (CISA KEV, EPSS, CVSS) and ranking against your stack. The points
-  under "Why" describe where this is going.
+- EPSS and CVSS scores, and ranking against your stack. The points under "Why" describe
+  where this is going.
 - Read state, search and older days.
 - A login. Until there is one, the dashboard is for your own machine only.
 

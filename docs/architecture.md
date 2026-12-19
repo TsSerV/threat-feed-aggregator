@@ -75,6 +75,8 @@ One image, three commands:
 
 Sources are data, not code. A registry entry selects an adapter and can be switched on or off by editing a mounted file; `worker` reloads it without a rebuild.
 
+A source gives one of two things. A feed gives items, which the dashboard lists. A catalog of vulnerability data gives signals about CVEs and no items: it is polled, remembered and retried like a feed, and what it gives is stored in the table of that source (§4). The category `vuln-data` goes with the adapters of the second kind and with no other, and the registry refuses an entry that mixes the two.
+
 `worker` checks the whole file before it uses any of it. An unknown key, an id or a key used twice, a URL that is not `https` or that carries a user name or password, an adapter this release does not have, or a polling interval under 5 minutes stops it with a message that names the entry and the field. The message never repeats a value from the file, because a feed URL can carry a token.
 
 ```yaml
@@ -129,7 +131,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` |
 | `kev_entries` | `cve_id`, `date_added`, `name`, `ransomware` - the CISA catalog of Known Exploited Vulnerabilities as the last read gave it. The table is the catalog: a new one takes its place whole, in one transaction, so an entry that CISA takes out is gone. |
 | `item_cves` | `item_id`, `cve_id`, `position` - which item names which CVE, for the per-CVE view and for re-scoring. `position` is the order in which the item names them, the title first: the whole text is not stored, so the order could not be worked out later. Rows go when their item goes. |
-| `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at` |
+| `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at`, `kind` - `kind` is what the source gives, `items` or `signals`. The sources file is the worker's alone, so this is how the dashboard tells a feed that was read from a catalog that was read. |
 | `users` | `id`, `username`, `password_hash` (single row) |
 | `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at` |
 | `item_state` | `user_id`, `item_id`, `read_at`, `bookmarked_at` |
@@ -198,10 +200,10 @@ Changing the profile re-scores stored items on the next worker cycle.
 |---|---|
 | **Today** (default) | Priority group first, then the feed of the last 24 hours, newest first, clusters collapsed into one row with "+N sources". The last 24 hours and not the calendar day: in the morning that is everything since yesterday morning, wherever the reader is. At most 200 items; the page says so when it leaves some out. |
 | **Feed** | Any day or range. Filters: category, source, tag, "matches my stack", unread, bookmarked, text search over titles and excerpts. |
-| **Vulnerabilities** | The CVEs that an item of the last 7 days names, the one named last first, at most 100. Each shows how many items name it and the newest three of them. A CVE has a page of its own, with every item that names it, however old, and a link to its public record at cve.org. A CVE that no stored item names has no page. Cards will carry CVSS, EPSS, KEV status and date, and the affected profile products as each of these arrives. |
+| **Vulnerabilities** | The CVEs that an item of the last 7 days names, the one named last first, at most 100. Each shows how many items name it and the newest three of them. A CVE has a page of its own, with every item that names it, however old, and a link to its public record at cve.org. A CVE that no stored item names has no page. A CVE that is in the CISA KEV catalog shows the name CISA gives it, "Known exploited" with the day it was added, and whether ransomware campaigns are known to use it; nothing is said about a CVE that is not in the catalog, since the catalog may not have been read. Cards will carry CVSS, EPSS and the affected profile products as each of these arrives. |
 | **Sources** | Health: last successful poll, failure count, items in the last 7 days. |
 
-An item row shows title, source, age, category, reason chips, CVE chips. Activating it opens the original article in a new tab; the dashboard never embeds or proxies third-party content. The CVE chips are the first three CVEs the item names, in the order it names them, with a count of the rest; each leads to the page of its CVE.
+An item row shows title, source, age, category, reason chips, CVE chips. Activating it opens the original article in a new tab; the dashboard never embeds or proxies third-party content. The CVE chips are three of the CVEs the item names, with a count of the rest; each leads to the page of its CVE. The ones in the KEV catalog come first and are marked, so the one that matters most is never behind the count; the rest follow in the order the item names them.
 
 ### UI/UX rules
 
@@ -211,7 +213,7 @@ An item row shows title, source, age, category, reason chips, CVE chips. Activat
 - WCAG 2.2 AA: contrast, visible focus, semantic landmarks, full keyboard operation (`j`/`k` move, `o` open, `/` search), `prefers-reduced-motion` respected.
 - Works without JavaScript; scripts only enhance.
 - Filter state lives in the URL, so every view is linkable and the back button works.
-- Explicit states: empty ("nothing above threshold today"), no source read yet, and a stale-data banner when no source has been read for 24 hours. Every source is tried at least once a day, so that long without one success is an outage.
+- Explicit states: empty ("nothing above threshold today"), no feed read yet, and a stale-data banner when no feed has been read for 24 hours. Every source is tried at least once a day, so that long without one success is an outage. A catalog of vulnerability data that was read does not count: it says nothing about whether the news is fresh.
 - Budget: under 50 KB of compressed CSS and JavaScript.
 
 ### Access

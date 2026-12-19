@@ -313,3 +313,41 @@ kbd {
   display: inline-block;
   padding: 0.7rem 0;
 }
+
+/* What the sources of vulnerability data say about a CVE */
+
+.cve-name {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cve-kev {
+  margin: 0.125rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* Under the id at the top of a CVE's own page, where the heading leaves more room. */
+h1 + .cve-name,
+h1 + .cve-kev {
+  margin-top: -0.5rem;
+}
+
+main > .cve-kev {
+  margin-bottom: 1rem;
+}
+
+/* Said in words, and set apart by weight as well as by colour. */
+.kev,
+.chip-mark {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.chip-kev {
+  border-color: var(--warning);
+}
+
+.chip-mark {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}

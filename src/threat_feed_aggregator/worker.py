@@ -1,25 +1,28 @@
 """The worker role: polls every enabled source when it is due, for as long as it runs.
 
-One poll is fetch, read, clean and store. A source that fails waits longer before each further
-attempt and never holds up the others. The sources file is read again on every turn of the
-loop, so a source can be added or switched off without a restart.
+One poll is fetch, read, clean and store. A feed gives items, and a catalog of vulnerability
+data gives signals about CVEs: each is read by its adapter and stored in its own place. A
+source that fails waits longer before each further attempt and never holds up the others. The
+sources file is read again on every turn of the loop, so a source can be added or switched
+off without a restart.
 """
 
 import asyncio
 import signal
 import time
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import Engine
+from sqlalchemy import Connection, Engine
 
-from threat_feed_aggregator import rss
+from threat_feed_aggregator import kev, rss
 from threat_feed_aggregator.database import create_database_engine
 from threat_feed_aggregator.fetcher import FetchError, NotModified, fetch
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import normalise
 from threat_feed_aggregator.settings import Settings
+from threat_feed_aggregator.signals import Refused, replace_kev
 from threat_feed_aggregator.sources import Source, SourcesError, load_sources
 from threat_feed_aggregator.store import load_source_states, save_source_state, store_entries
 
@@ -38,7 +41,46 @@ HEARTBEAT_FILE = "worker.alive"
 HEARTBEAT_SECONDS = 15.0
 HEARTBEAT_MAX_AGE = 90
 
-ADAPTERS = {"rss": rss.parse}
+# What a source can do wrong without it being a fault of this program. Each says why in
+# words that are safe to log.
+SOURCE_ERRORS = (FetchError, rss.FeedError, kev.KevError, Refused)
+
+# What a reader hands back: the part of a poll that writes, to run inside the transaction
+# that also saves the state of the source. It returns the counts for the log line.
+type Save = Callable[[Connection], dict[str, int]]
+
+
+def _read_feed(body: bytes, source: Source, now: datetime) -> Save:
+    entries = rss.parse(body)
+    clean = [entry for raw in entries if (entry := normalise(raw, now=now)) is not None]
+
+    def save(connection: Connection) -> dict[str, int]:
+        new = store_entries(connection, source, clean, now=now)
+        return {"read": len(entries), "dropped": len(entries) - len(clean), "new": new}
+
+    return save
+
+
+def _read_kev(body: bytes, _source: Source, _now: datetime) -> Save:
+    catalog = kev.parse(body)
+
+    def save(connection: Connection) -> dict[str, int]:
+        change = replace_kev(connection, catalog.entries)
+        return {
+            "read": len(catalog.entries),
+            "skipped": catalog.skipped,
+            "added": change.added,
+            "removed": change.removed,
+        }
+
+    return save
+
+
+# Reading happens before the transaction opens, so nothing is held while a document is parsed.
+READERS: dict[str, Callable[[bytes, Source, datetime], Save]] = {
+    "rss": _read_feed,
+    "kev_json": _read_kev,
+}
 
 
 def run(settings: Settings, *, once: bool = False) -> None:
@@ -145,16 +187,15 @@ async def poll(engine: Engine, source: Source, state: SourceState | None, *, now
             str(source.url), etag=previous.etag, last_modified=previous.last_modified
         )
         if isinstance(fetched, NotModified):
-            entries = []
+            save: Save = _save_nothing
             etag, last_modified = previous.etag, previous.last_modified
         else:
-            entries = ADAPTERS[source.adapter](fetched.body)
+            save = READERS[source.adapter](fetched.body, source, now)
             etag, last_modified = fetched.etag, fetched.last_modified
-        clean = [entry for raw in entries if (entry := normalise(raw, now=now)) is not None]
-        # The items and what is remembered about the source are saved together, so a feed
-        # is never marked as read without its items, or the other way round.
+        # What was read and what is remembered about the source are saved together, so a
+        # source is never marked as read without what it gave, or the other way round.
         with engine.begin() as connection:
-            new = store_entries(connection, source, clean, now=now)
+            counts = save(connection)
             save_source_state(
                 connection,
                 SourceState(
@@ -164,9 +205,10 @@ async def poll(engine: Engine, source: Source, state: SourceState | None, *, now
                     last_success_at=now,
                     consecutive_failures=0,
                     next_poll_at=now + timedelta(minutes=source.poll_minutes),
+                    kind=source.kind,
                 ),
             )
-    except (FetchError, rss.FeedError) as error:
+    except SOURCE_ERRORS as error:
         _record_failure(engine, source, previous, str(error), now)
         return
     except Exception:
@@ -176,13 +218,13 @@ async def poll(engine: Engine, source: Source, state: SourceState | None, *, now
         return
     # The source is named by its id. Its address can carry a token, and is never logged.
     log.info(
-        "source polled",
-        source=source.id,
-        read=len(entries),
-        dropped=len(entries) - len(clean),
-        new=new,
-        not_modified=isinstance(fetched, NotModified),
+        "source polled", source=source.id, **counts, not_modified=isinstance(fetched, NotModified)
     )
+
+
+def _save_nothing(_connection: Connection) -> dict[str, int]:
+    """For a source that has not changed since it was last read: there is nothing to count."""
+    return {}
 
 
 def _record_failure(
@@ -200,6 +242,7 @@ def _record_failure(
                 last_success_at=previous.last_success_at,
                 consecutive_failures=failures,
                 next_poll_at=now + timedelta(minutes=wait),
+                kind=source.kind,
             ),
         )
     log.warning(

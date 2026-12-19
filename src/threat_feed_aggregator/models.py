@@ -104,3 +104,6 @@ class SourceState(Base):
     consecutive_failures: Mapped[int] = mapped_column(default=0)
     # Empty means due now.
     next_poll_at: Mapped[datetime | None]
+    # What the source gives, "items" or "signals". The sources file is the worker's alone, so
+    # this is how the dashboard tells a feed that was read from a catalog that was read.
+    kind: Mapped[str] = mapped_column(default="items")

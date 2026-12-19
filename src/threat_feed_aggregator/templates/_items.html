@@ -10,10 +10,19 @@
 {% if row.excerpt %}
 <p class="item-excerpt">{{ row.excerpt }}</p>
 {% endif %}
-{% if row.cves %}
-<p class="chips">{% for cve in row.cves %}{% if not loop.first %} {% endif %}<a class="chip" href="/vulnerabilities/{{ cve|urlencode }}">{{ cve }}</a>{% endfor %}{% if row.more_cves %} <span class="chips-more">+{{ row.more_cves }} more</span>{% endif %}</p>
+{% if row.chips %}
+<p class="chips">{% for chip in row.chips %}{% if not loop.first %} {% endif %}<a class="chip{% if chip.kev %} chip-kev{% endif %}" href="/vulnerabilities/{{ chip.cve_id|urlencode }}">{{ chip.cve_id }}{% if chip.kev %} <span class="chip-mark">KEV</span>{% endif %}</a>{% endfor %}{% if row.more_cves %} <span class="chips-more">+{{ row.more_cves }} more</span>{% endif %}</p>
 {% endif %}
 </li>
+{% endmacro %}
+{# What is known about a CVE beyond its id, under its heading. #}
+{% macro known(name, kev) %}
+{% if name %}
+<p class="cve-name">{{ name }}</p>
+{% endif %}
+{% if kev %}
+<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since <time datetime="{{ kev.since }}">{{ kev.since }}</time>{% if kev.ransomware %} · used in ransomware campaigns{% endif %}</p>
+{% endif %}
 {% endmacro %}
 {% macro keys() %}
 <p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open.</p>

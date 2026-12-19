@@ -1,4 +1,4 @@
-"""The source registry: the feeds the worker polls, read from sources.yaml.
+"""The source registry: the feeds and catalogs the worker polls, read from sources.yaml.
 
 The file is the operator's, so it is trusted. A mistake in it still has to stop the worker
 with a message that says where it is, instead of showing up later as a feed that is never
@@ -20,6 +20,8 @@ from pydantic import (
     TypeAdapter,
     UrlConstraints,
     ValidationError,
+    ValidationInfo,
+    field_validator,
 )
 from pydantic_core import PydanticCustomError
 
@@ -32,8 +34,15 @@ type SourceId = Annotated[
 
 # Only the adapters this release has. Any other name is rejected, so that a source cannot sit
 # in the file and never be polled.
-type Adapter = Literal["rss"]
+type Adapter = Literal["rss", "kev_json"]
 type Category = Literal["vuln-data", "gov", "news", "analysis", "postmortem", "vendor"]
+# What a source gives: items for the dashboard to list, or signals about CVEs.
+type Kind = Literal["items", "signals"]
+
+KINDS: dict[str, Kind] = {"rss": "items", "kev_json": "signals"}
+# The category of every source that gives signals, and of no source that gives items: an
+# item of this category would be an article filed under data.
+SIGNALS_CATEGORY = "vuln-data"
 
 
 def _without_credentials(url: AnyUrl) -> AnyUrl:
@@ -69,6 +78,30 @@ class Source(BaseModel):
     enabled: bool = True
     # The lower bound keeps a typing mistake from hammering someone's server.
     poll_minutes: Annotated[int, Field(ge=5, le=24 * 60)] = 60
+
+    @field_validator("category")
+    @classmethod
+    def _fits_the_adapter(cls, category: str, info: ValidationInfo) -> str:
+        # Missing when the adapter itself was rejected, which is reported on its own.
+        adapter = info.data.get("adapter")
+        if adapter is None or (KINDS[adapter] == "signals") == (category == SIGNALS_CATEGORY):
+            return category
+        if category == SIGNALS_CATEGORY:
+            raise PydanticCustomError(
+                "category_adapter",
+                "vuln-data is for the adapters that read vulnerability data, "
+                "and {adapter} is not one of them",
+                {"adapter": adapter},
+            )
+        raise PydanticCustomError(
+            "category_adapter",
+            "should be vuln-data for the {adapter} adapter",
+            {"adapter": adapter},
+        )
+
+    @property
+    def kind(self) -> Kind:
+        return KINDS[self.adapter]
 
 
 class SourcesError(Exception):
