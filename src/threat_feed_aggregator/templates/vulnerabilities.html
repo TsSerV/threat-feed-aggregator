@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% from "_items.html" import keys %}
+{% block title %}Vulnerabilities{% endblock %}
+{% block scripts %}
+<script src="/static/app.js" defer></script>
+{% endblock %}
+{% block main %}
+<h1>Vulnerabilities</h1>
+{% if notice %}
+<p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if cards %}
+<p class="summary">{{ summary }}</p>
+{{ keys() }}
+<ul class="items">
+{% for card in cards %}
+<li class="cve">
+<h2 class="cve-title"><a href="/vulnerabilities/{{ card.cve_id|urlencode }}">{{ card.cve_id }}</a></h2>
+<p class="item-meta">{{ card.count }} · last named <time datetime="{{ card.rows[0].published }}" title="{{ card.rows[0].published_title }}">{{ card.rows[0].age }}</time></p>
+<ul class="cve-items">
+{% for row in card.rows %}
+<li>{% if row.link %}<a href="{{ row.link }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a>{% else %}<span class="unlinked">{{ row.title }}</span>{% endif %}<span class="item-meta">{% if row.host %}{{ row.host }} · {% endif %}{{ row.age }}</span></li>
+{% endfor %}
+</ul>
+{% if card.more %}
+<p class="cve-more"><a href="/vulnerabilities/{{ card.cve_id|urlencode }}">All {{ card.count }}</a></p>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% elif never_read %}
+<p class="empty">No source has been read yet. The worker reads the sources soon after it starts.</p>
+{% else %}
+<p class="empty">No item of the last 7 days names a CVE.</p>
+{% endif %}
+{% endblock %}

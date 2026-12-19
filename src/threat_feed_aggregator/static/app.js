@@ -1,9 +1,9 @@
-// Keys for the list of items: j and k move through it, o opens the item in focus.
+// Keys for a list of items or of CVEs: j and k move through it, o opens the one in focus.
 // The page works the same without this file. It only moves the focus and clicks a link.
 (() => {
   "use strict";
 
-  const links = Array.from(document.querySelectorAll(".item-title a"));
+  const links = Array.from(document.querySelectorAll(".item-title a, .cve-title a"));
   if (links.length === 0) {
     return;
   }

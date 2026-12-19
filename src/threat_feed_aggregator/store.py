@@ -8,6 +8,7 @@ neither does a CVE that only the later copy names.
 
 import hashlib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import Connection, func, select
@@ -97,3 +98,81 @@ def load_items_since(
 def latest_success(connection: Connection) -> datetime | None:
     """When a source was last read without an error, or None if none ever was."""
     return connection.scalar(select(func.max(SourceState.last_success_at)))
+
+
+@dataclass(frozen=True)
+class NamedCve:
+    """A CVE and the stored items that name it."""
+
+    cve_id: str
+    # The newest of them, newest first.
+    items: list[Item]
+    # How many items name it in all.
+    total: int
+
+
+def load_cves_named_since(
+    connection: Connection, moment: datetime, *, limit: int, items_per_cve: int
+) -> tuple[list[NamedCve], int]:
+    """The CVEs that an item published after a moment names, and how many there are in all.
+
+    The CVE that was named last comes first. Each comes with the newest items that name it,
+    also the ones from before the moment.
+    """
+    last_named = func.max(Item.published_at)
+    lately = (
+        select(ItemCve.cve_id, func.count().label("total"))
+        .join(Item, Item.id == ItemCve.item_id)
+        .group_by(ItemCve.cve_id)
+        .having(last_named > moment)
+    )
+    count = connection.scalar(select(func.count()).select_from(lately.subquery())) or 0
+    # The id settles the order of CVEs that were last named at the same moment.
+    newest = connection.execute(lately.order_by(last_named.desc(), ItemCve.cve_id).limit(limit))
+    totals = {row.cve_id: row.total for row in newest}
+    if not totals:
+        return [], count
+
+    # Numbered within each CVE, newest first, so that one statement reads the top of each.
+    place = func.row_number().over(
+        partition_by=ItemCve.cve_id, order_by=(Item.published_at.desc(), Item.id)
+    )
+    numbered = (
+        select(ItemCve.cve_id, place.label("place"), *Item.__table__.columns)
+        .join(Item, Item.id == ItemCve.item_id)
+        .where(ItemCve.cve_id.in_(totals))
+        .subquery()
+    )
+    top = select(numbered).where(numbered.c.place <= items_per_cve).order_by(numbered.c.place)
+    items: dict[str, list[Item]] = {cve_id: [] for cve_id in totals}
+    for row in connection.execute(top):
+        fields = {column.name: row._mapping[column.name] for column in Item.__table__.columns}
+        items[row.cve_id].append(Item(**fields))
+    return [NamedCve(cve_id, items[cve_id], total) for cve_id, total in totals.items()], count
+
+
+def load_items_naming(connection: Connection, cve_id: str, *, limit: int) -> tuple[list[Item], int]:
+    """The newest items that name a CVE, newest first, and how many name it in all."""
+    naming = Item.id.in_(select(ItemCve.item_id).where(ItemCve.cve_id == cve_id))
+    total = connection.scalar(select(func.count()).select_from(Item).where(naming)) or 0
+    newest_first = select(Item).where(naming).order_by(Item.published_at.desc(), Item.id)
+    rows = connection.execute(newest_first.limit(limit))
+    return [Item(**row._mapping) for row in rows], total
+
+
+def load_cves_of(connection: Connection, item_ids: Sequence[str]) -> dict[str, list[str]]:
+    """The CVEs that each of the items names, in the order the item names them, by item id.
+
+    An item that names none is not in the answer.
+    """
+    cves: dict[str, list[str]] = {}
+    if not item_ids:
+        return cves
+    rows = connection.execute(
+        select(ItemCve.item_id, ItemCve.cve_id)
+        .where(ItemCve.item_id.in_(item_ids))
+        .order_by(ItemCve.item_id, ItemCve.position)
+    )
+    for row in rows:
+        cves.setdefault(row.item_id, []).append(row.cve_id)
+    return cves

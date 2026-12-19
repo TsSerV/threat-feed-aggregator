@@ -15,6 +15,9 @@ from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.store import (
     item_id,
     latest_success,
+    load_cves_named_since,
+    load_cves_of,
+    load_items_naming,
     load_items_since,
     load_source_states,
     save_source_state,
@@ -405,3 +408,156 @@ def test_the_latest_success_is_the_newest_of_all_sources(connection: Connection)
 
     assert latest_success(connection) == NOW
     assert latest_success(connection).tzinfo is UTC  # type: ignore[union-attr]
+
+
+# What the dashboard reads about CVEs
+
+
+def named(path: str, hours_ago: float, *cves: str) -> CleanEntry:
+    return entry(path, published_at=NOW - timedelta(hours=hours_ago), cves=cves)
+
+
+def paths(items: list[Item]) -> list[str]:
+    return [item.url.rpartition("/")[2] for item in items]
+
+
+def test_the_cves_named_lately_come_with_their_items_latest_first(connection: Connection) -> None:
+    batch = [
+        named("old", 300, "CVE-2026-1000", "CVE-2025-5000"),
+        named("edge", 168, "CVE-2026-3000"),
+        named("monday", 100, "CVE-2026-2000"),
+        named("today", 2, "CVE-2026-1000"),
+        named("plain", 1),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    cves, total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=10, items_per_cve=5
+    )
+
+    # The CVE that was named last comes first. One named only before the moment, or at the
+    # moment itself, is left out.
+    assert [cve.cve_id for cve in cves] == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert total == 2
+    # Every item that names it is there, also one from before the moment, newest first.
+    assert paths(cves[0].items) == ["today", "old"]
+    assert cves[0].total == 2
+    assert paths(cves[1].items) == ["monday"]
+    assert cves[0].items[0].published_at == NOW - timedelta(hours=2)
+    assert cves[0].items[0].published_at.tzinfo is UTC
+    assert (cves[0].items[0].title, cves[0].items[0].source_id) == ("Title", "cert-example")
+
+
+def test_only_the_cves_named_last_are_read_and_the_rest_are_counted(
+    connection: Connection,
+) -> None:
+    batch = [named(str(hour), hour, f"CVE-2026-{1000 + hour}") for hour in range(1, 31)]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    cves, total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=4, items_per_cve=5
+    )
+
+    assert [cve.cve_id for cve in cves] == [f"CVE-2026-{1000 + hour}" for hour in range(1, 5)]
+    assert total == 30
+
+
+def test_a_cve_comes_with_its_newest_items_and_a_count_of_all(connection: Connection) -> None:
+    batch = [named(str(hour), hour, "CVE-2026-1000") for hour in range(1, 13)]
+    batch.append(named("other", 6, "CVE-2026-2000"))
+    store_entries(connection, CERT, batch, now=NOW)
+
+    cves, _total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=10, items_per_cve=3
+    )
+
+    assert [(cve.cve_id, paths(cve.items), cve.total) for cve in cves] == [
+        ("CVE-2026-1000", ["1", "2", "3"], 12),
+        ("CVE-2026-2000", ["other"], 1),
+    ]
+
+
+def test_cves_named_at_the_same_moment_keep_one_order(connection: Connection) -> None:
+    together = named("roundup", 1, "CVE-2026-3000", "CVE-2025-1000", "CVE-2026-2000")
+    store_entries(connection, CERT, [together], now=NOW)
+
+    cves, total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=10, items_per_cve=5
+    )
+
+    assert [cve.cve_id for cve in cves] == ["CVE-2025-1000", "CVE-2026-2000", "CVE-2026-3000"]
+    assert total == 3
+
+
+def test_no_cve_named_is_an_empty_list(connection: Connection) -> None:
+    store_entries(connection, CERT, [named("plain", 1)], now=NOW)
+
+    assert load_cves_named_since(connection, EARLIER, limit=10, items_per_cve=5) == ([], 0)
+
+
+def test_the_items_that_name_a_cve_are_read_newest_first(connection: Connection) -> None:
+    batch = [
+        named("old", 300, "CVE-2026-1000"),
+        named("new", 1, "CVE-2025-5000", "CVE-2026-1000"),
+        named("longer-number", 2, "CVE-2026-10000"),
+        named("plain", 3),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    items, total = load_items_naming(connection, "CVE-2026-1000", limit=10)
+
+    assert paths(items) == ["new", "old"]
+    assert total == 2
+    assert items[0].published_at.tzinfo is UTC
+
+
+def test_only_the_newest_items_that_name_a_cve_are_read(connection: Connection) -> None:
+    batch = [named(str(hour), hour, "CVE-2026-1000") for hour in range(1, 21)]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    items, total = load_items_naming(connection, "CVE-2026-1000", limit=3)
+
+    assert paths(items) == ["1", "2", "3"]
+    assert total == 20
+
+
+@pytest.mark.parametrize("cve_id", ["CVE-2026-9999", "cve-2026-1000", "CVE-2026-100", "", "%"])
+def test_a_cve_that_no_item_names_has_no_items(connection: Connection, cve_id: str) -> None:
+    store_entries(connection, CERT, [named("a", 1, "CVE-2026-1000")], now=NOW)
+
+    assert load_items_naming(connection, cve_id, limit=10) == ([], 0)
+
+
+def test_the_cves_of_items_are_read_in_the_order_each_item_names_them(
+    connection: Connection,
+) -> None:
+    batch = [
+        named("a", 1, "CVE-2026-3000", "CVE-2025-1000", "CVE-2026-2000"),
+        named("b", 2, "CVE-2026-2000"),
+        named("plain", 3),
+        named("not-asked", 4, "CVE-2026-7000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+    ids = {name: item_id(f"https://example.com/{name}") for name in ("a", "b", "plain")}
+
+    cves = load_cves_of(connection, [*ids.values(), "no-such-item"])
+
+    # An item that names none is not in the answer.
+    assert cves == {
+        ids["a"]: ["CVE-2026-3000", "CVE-2025-1000", "CVE-2026-2000"],
+        ids["b"]: ["CVE-2026-2000"],
+    }
+
+
+def test_the_cves_of_no_items_are_none(connection: Connection) -> None:
+    store_entries(connection, CERT, [named("a", 1, "CVE-2026-1000")], now=NOW)
+
+    assert load_cves_of(connection, []) == {}
+
+
+def test_the_cves_of_a_whole_page_of_items_are_read_at_once(connection: Connection) -> None:
+    batch = [named(str(number), 1, f"CVE-2026-{number}") for number in range(1000, 1200)]
+    store_entries(connection, CERT, batch, now=NOW)
+    ids = [item_id(entry.url) for entry in batch]
+
+    assert len(load_cves_of(connection, ids)) == 200

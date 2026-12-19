@@ -29,6 +29,7 @@ What works today:
 - It reads the RSS and Atom feeds you list, a few at a time, each on its own schedule.
 - It stores every article once, as plain text with a clean link, whatever the feed sent.
 - The dashboard shows the last 24 hours, newest first, in a light or a dark theme.
+- It finds the CVEs that articles name, and shows which articles name each.
 
 What does not yet:
 

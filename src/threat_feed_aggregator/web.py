@@ -9,7 +9,7 @@ is loaded from another site, so the content security policy can refuse all of th
 
 import re
 import signal
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -33,7 +33,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from threat_feed_aggregator.database import create_database_engine
 from threat_feed_aggregator.models import Item
 from threat_feed_aggregator.settings import Settings
-from threat_feed_aggregator.store import latest_success, load_items_since
+from threat_feed_aggregator.store import (
+    NamedCve,
+    latest_success,
+    load_cves_named_since,
+    load_cves_of,
+    load_items_naming,
+    load_items_since,
+)
 
 log = structlog.stdlib.get_logger()
 
@@ -66,6 +73,13 @@ LOOPBACK_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IG
 TODAY = timedelta(hours=24)
 # More than anyone reads in a day. The page says so when it leaves items out.
 MAX_ITEMS = 200
+# The Vulnerabilities page: the CVEs that an item of the last week names.
+RECENT = timedelta(days=7)
+MAX_CVES = 100
+# A CVE in that list shows this many of its items. Its own page shows them all.
+ITEMS_PER_CVE = 3
+# An item shows this many of the CVEs it names, in the order it names them, and counts the rest.
+MAX_CHIPS = 3
 # Every source is tried at least once a day, so a day without one success is an outage.
 STALE_AFTER = timedelta(hours=24)
 
@@ -130,9 +144,24 @@ class Row:
     published: str
     published_title: str
     age: str
+    # The first of the CVEs it names, which a CVE's own page gives without that CVE.
+    cves: tuple[str, ...] = ()
+    more_cves: int = 0
 
 
-def _row(item: Item, now: datetime) -> Row:
+@dataclass(frozen=True)
+class Card:
+    """A CVE as the list of vulnerabilities shows it, with the newest items that name it."""
+
+    cve_id: str
+    # How many items name it, in words.
+    count: str
+    rows: list[Row]
+    # There are more items than the rows show.
+    more: bool
+
+
+def _row(item: Item, now: datetime, cves: Sequence[str] = ()) -> Row:
     address = urlsplit(item.url)
     is_https = address.scheme == "https"
     return Row(
@@ -146,7 +175,22 @@ def _row(item: Item, now: datetime) -> Row:
         published=item.published_at.isoformat(),
         published_title=f"{item.published_at:%Y-%m-%d %H:%M} UTC",
         age=_age(now - item.published_at),
+        cves=tuple(cves[:MAX_CHIPS]),
+        more_cves=max(len(cves) - MAX_CHIPS, 0),
     )
+
+
+def _card(cve: NamedCve, now: datetime) -> Card:
+    return Card(
+        cve_id=cve.cve_id,
+        count=_count(cve.total, "item"),
+        rows=[_row(item, now) for item in cve.items],
+        more=cve.total > len(cve.items),
+    )
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
 
 def _age(age: timedelta) -> str:
@@ -162,7 +206,19 @@ def _age(age: timedelta) -> str:
 def _summary(shown: int, total: int) -> str:
     if shown < total:
         return f"The newest {shown} of {total} items from the last 24 hours."
-    return f"{total} {'item' if total == 1 else 'items'} from the last 24 hours."
+    return f"{_count(total, 'item')} from the last 24 hours."
+
+
+def _cves_summary(shown: int, total: int) -> str:
+    if shown < total:
+        return f"The {shown} named last of {total} CVEs named in the last 7 days."
+    return f"{_count(total, 'CVE')} named in the last 7 days."
+
+
+def _cve_summary(shown: int, total: int) -> str:
+    if shown < total:
+        return f"The newest {shown} of {total} items that name it."
+    return f"{total} item names it." if total == 1 else f"{total} items name it."
 
 
 def _stale_notice(read_at: datetime | None, now: datetime) -> str | None:
@@ -217,14 +273,54 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         now = clock()
         with engine.connect() as connection:
             items, total = load_items_since(connection, now - TODAY, limit=MAX_ITEMS)
+            cves = load_cves_of(connection, [item.id for item in items])
             read_at = latest_success(connection)
         context = {
-            "rows": [_row(item, now) for item in items],
+            "view": "today",
+            "rows": [_row(item, now, cves.get(item.id, ())) for item in items],
             "summary": _summary(len(items), total),
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
         }
         return templates.TemplateResponse(request, "today.html", context)
+
+    @app.get("/vulnerabilities")
+    def vulnerabilities(request: Request) -> Response:
+        now = clock()
+        with engine.connect() as connection:
+            named, total = load_cves_named_since(
+                connection, now - RECENT, limit=MAX_CVES, items_per_cve=ITEMS_PER_CVE
+            )
+            read_at = latest_success(connection)
+        context = {
+            "view": "vulnerabilities",
+            "cards": [_card(cve, now) for cve in named],
+            "summary": _cves_summary(len(named), total),
+            "notice": _stale_notice(read_at, now),
+            "never_read": read_at is None,
+        }
+        return templates.TemplateResponse(request, "vulnerabilities.html", context)
+
+    @app.get("/vulnerabilities/{cve_id}")
+    def vulnerability(request: Request, cve_id: str) -> Response:
+        now = clock()
+        with engine.connect() as connection:
+            items, total = load_items_naming(connection, cve_id, limit=MAX_ITEMS)
+            cves = load_cves_of(connection, [item.id for item in items])
+        if not items:
+            # Only a CVE that a stored item names has a page. The id is then one that was
+            # read from the database, in the one form ids are stored in.
+            raise HTTPException(HTTPStatus.NOT_FOUND)
+        context = {
+            "view": "vulnerabilities",
+            "cve_id": cve_id,
+            "rows": [
+                _row(item, now, [other for other in cves.get(item.id, ()) if other != cve_id])
+                for item in items
+            ],
+            "summary": _cve_summary(len(items), total),
+        }
+        return templates.TemplateResponse(request, "cve.html", context)
 
     @app.get("/health")
     def health() -> Response:
@@ -238,7 +334,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
 
     def error_page(request: Request, status: int, title: str, message: str) -> Response:
         # The page never repeats the address that was asked for.
-        context = {"title": title, "message": message}
+        context = {"view": None, "title": title, "message": message}
         return templates.TemplateResponse(request, "error.html", context, status_code=status)
 
     @app.exception_handler(HTTPException)

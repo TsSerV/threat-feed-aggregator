@@ -49,7 +49,13 @@ main {
   padding: 0 1rem;
 }
 
+/* The name and the views side by side, or one under the other when the screen is narrow. */
 header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 1.5rem;
   border-bottom: 1px solid var(--line);
 }
 
@@ -79,6 +85,34 @@ a {
   padding: 0.75rem 0;
   color: inherit;
   text-decoration: none;
+}
+
+.views {
+  display: flex;
+  gap: 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.views a {
+  display: inline-block;
+  padding: 0.75rem 0;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.views a:hover {
+  text-decoration: underline;
+}
+
+/* The view the page belongs to: marked by more than its colour. */
+.views a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.4em;
 }
 
 .empty {
@@ -144,12 +178,14 @@ kbd {
   list-style: none;
 }
 
-.item {
+.item,
+.cve {
   padding: 0.25rem 0 1rem;
   border-top: 1px solid var(--line);
 }
 
-.item-title {
+.item-title,
+.cve-title {
   margin: 0;
   font-size: 1.0625rem;
   font-weight: 600;
@@ -157,22 +193,27 @@ kbd {
 }
 
 /* The whole title is the target, and tall enough to hit with a finger. */
-.item-title a {
+.item-title a,
+.cve-title a {
   display: block;
   padding: 0.65rem 0;
   text-decoration: none;
 }
 
 /* Drawn on the edge of the title, so it does not run into the line below. */
-.item-title a:focus-visible {
+.item-title a:focus-visible,
+.cve-title a:focus-visible {
   outline-offset: 0;
 }
 
-.item-title a:hover {
+.item-title a:hover,
+.cve-title a:hover,
+.cve-items a:hover {
   text-decoration: underline;
 }
 
-.item-title a:visited {
+.item-title a:visited,
+.cve-items a:visited {
   color: var(--visited);
 }
 
@@ -196,4 +237,79 @@ kbd {
   -webkit-line-clamp: 3;
   line-clamp: 3;
   overflow-wrap: anywhere;
+}
+
+/* The CVEs an item names */
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1.25rem 0.5rem;
+  margin: 0.75rem 0 0.25rem;
+  font-size: 0.8125rem;
+}
+
+.chip {
+  position: relative;
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+/* The pill stays small. The area that takes a tap is as tall as a finger needs. */
+.chip::after {
+  content: "";
+  position: absolute;
+  inset: -0.6rem 0;
+}
+
+.chip:hover {
+  border-color: var(--link);
+}
+
+.chips-more {
+  color: var(--muted);
+}
+
+/* The list of CVEs, and the page of one */
+
+.cve-title {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.cve-items {
+  margin: 0.25rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cve-items a,
+.cve-items .unlinked {
+  display: block;
+  padding: 0.6rem 0;
+  text-decoration: none;
+}
+
+/* The line under a title sits in the lower padding of its link: the link stays tall enough
+   to hit with a finger, and the list stays compact. A tap on the line goes to the link. */
+.cve-items .item-meta {
+  display: block;
+  margin: -0.5rem 0 0.25rem;
+  pointer-events: none;
+}
+
+.cve-more,
+.record {
+  margin: 0;
+  font-size: 0.875rem;
+}
+
+.cve-more a,
+.record a {
+  display: inline-block;
+  padding: 0.7rem 0;
 }

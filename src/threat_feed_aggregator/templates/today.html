@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_items.html" import item, keys %}
 {% block title %}Today{% endblock %}
 {% block scripts %}
 <script src="/static/app.js" defer></script>
@@ -10,20 +11,10 @@
 {% endif %}
 {% if rows %}
 <p class="summary">{{ summary }} Links open in a new tab.</p>
-<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open.</p>
+{{ keys() }}
 <ul class="items">
 {% for row in rows %}
-<li class="item">
-{% if row.link %}
-<h2 class="item-title"><a href="{{ row.link }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a></h2>
-{% else %}
-<h2 class="item-title">{{ row.title }}</h2>
-{% endif %}
-<p class="item-meta">{% if row.host %}<span class="item-host">{{ row.host }}</span> · {% endif %}{{ row.source }} · {{ row.category }} · <time datetime="{{ row.published }}" title="{{ row.published_title }}">{{ row.age }}</time></p>
-{% if row.excerpt %}
-<p class="item-excerpt">{{ row.excerpt }}</p>
-{% endif %}
-</li>
+{{ item(row) }}
 {% endfor %}
 </ul>
 {% elif never_read %}
