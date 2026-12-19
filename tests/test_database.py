@@ -70,7 +70,10 @@ def test_migrating_again_keeps_the_data(settings: Settings, engine: Engine) -> N
     migrate(settings)
     with engine.begin() as connection:
         connection.execute(
-            text("INSERT INTO source_state (source_id, consecutive_failures) VALUES ('a', 0)")
+            text(
+                "INSERT INTO source_state (source_id, consecutive_failures, kind)"
+                " VALUES ('a', 0, 'items')"
+            )
         )
 
     migrate(settings)
@@ -168,6 +171,41 @@ def test_an_id_that_was_cut_off_with_the_text_is_not_guessed(
         ("whole", "CVE-2026-1234"),
         ("whole", "CVE-2026-7777"),
     ]
+
+
+def test_sources_polled_before_there_were_kinds_are_feeds(
+    settings: Settings, engine: Engine
+) -> None:
+    # Until then the only adapter was rss.
+    migrate_to(engine, "0003")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO source_state (source_id, etag, consecutive_failures)"
+                " VALUES ('cert-ua', '\"abc\"', 2)"
+            )
+        )
+
+    migrate(settings)
+
+    with engine.connect() as connection:
+        row = connection.execute(text("SELECT * FROM source_state")).one()
+    assert (row.source_id, row.etag, row.consecutive_failures, row.kind) == (
+        "cert-ua",
+        '"abc"',
+        2,
+        "items",
+    )
+
+
+def test_a_source_state_has_to_say_its_kind(settings: Settings, engine: Engine) -> None:
+    # The filled-in value was for the rows that were there. A new row gets none by itself.
+    migrate(settings)
+
+    with pytest.raises(IntegrityError, match="kind"), engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO source_state (source_id, consecutive_failures) VALUES ('a', 0)")
+        )
 
 
 def test_an_item_takes_its_mentions_with_it(settings: Settings, engine: Engine) -> None:

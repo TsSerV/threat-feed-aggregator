@@ -281,6 +281,7 @@ def state(source_id: str = "cert-example", **fields: object) -> SourceState:
         "last_success_at": EARLIER,
         "consecutive_failures": 0,
         "next_poll_at": NOW,
+        "kind": "items",
     }
     return SourceState(source_id=source_id, **(values | fields))
 
@@ -306,6 +307,7 @@ def test_the_state_of_a_source_is_saved_and_read_back(connection: Connection) ->
         "last_success_at": EARLIER,
         "consecutive_failures": 0,
         "next_poll_at": NOW,
+        "kind": "items",
     }
 
 
@@ -396,18 +398,32 @@ def test_no_items_is_an_empty_list(connection: Connection) -> None:
     assert load_items_since(connection, EARLIER, limit=10) == ([], 0)
 
 
-def test_the_latest_success_is_the_newest_of_all_sources(connection: Connection) -> None:
-    assert latest_success(connection) is None
+def test_the_latest_success_is_the_newest_of_the_sources_of_one_kind(
+    connection: Connection,
+) -> None:
+    assert latest_success(connection, "items") is None
 
     save_source_state(connection, state("never", last_success_at=None))
-    assert latest_success(connection) is None
+    assert latest_success(connection, "items") is None
 
     save_source_state(connection, state("a", last_success_at=EARLIER))
-    save_source_state(connection, state("b", last_success_at=NOW))
+    save_source_state(connection, state("b", last_success_at=NOW - timedelta(hours=5)))
     save_source_state(connection, state("c", last_success_at=EARLIER - timedelta(days=3)))
+    # A catalog of vulnerability data that was read a moment ago says nothing about the feeds.
+    save_source_state(connection, state("kev", kind="signals", last_success_at=NOW))
 
-    assert latest_success(connection) == NOW
-    assert latest_success(connection).tzinfo is UTC  # type: ignore[union-attr]
+    assert latest_success(connection, "items") == NOW - timedelta(hours=5)
+    assert latest_success(connection, "signals") == NOW
+    assert latest_success(connection, "items").tzinfo is UTC  # type: ignore[union-attr]
+
+
+def test_the_kind_of_a_source_is_saved_with_its_state(connection: Connection) -> None:
+    save_source_state(connection, state("feed"))
+    save_source_state(connection, state("kev", kind="signals"))
+
+    saved = load_source_states(connection)
+
+    assert (saved["feed"].kind, saved["kev"].kind) == ("items", "signals")
 
 
 # What the dashboard reads about CVEs

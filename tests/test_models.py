@@ -26,6 +26,7 @@ def test_a_new_source_has_never_been_polled(engine: Engine) -> None:
         assert state.next_poll_at is None
         assert state.last_success_at is None
         assert state.consecutive_failures == 0
+        assert state.kind == "items"
 
 
 def test_times_are_stored_in_utc_and_come_back_with_a_time_zone(engine: Engine) -> None:

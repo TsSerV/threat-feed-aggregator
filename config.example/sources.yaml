@@ -3,11 +3,20 @@
 # While it runs it reads the file again every half a minute, so a change needs no restart.
 #
 #   id            your name for the source: lower-case letters, digits and hyphens. Unique.
-#   adapter       how the source is read. This release has rss, for RSS and Atom feeds.
+#   adapter       how the source is read. This release has rss, for RSS and Atom feeds, and
+#                 kev_json, for the CISA catalog of Known Exploited Vulnerabilities.
 #   url           an https address, without a user name or a password.
-#   category      vuln-data, gov, news, analysis, postmortem or vendor.
+#   category      gov, news, analysis, postmortem or vendor for a feed. vuln-data for a source
+#                 that gives no articles and says something about CVEs instead.
 #   enabled       false keeps the entry and stops polling it. Default: true.
 #   poll_minutes  minutes between polls, from 5 to 1440. Default: 60.
+- id: cisa-kev
+  adapter: kev_json
+  url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+  category: vuln-data
+  enabled: true
+  poll_minutes: 60
+
 - id: bleepingcomputer
   adapter: rss
   url: https://www.bleepingcomputer.com/feed/

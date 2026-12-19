@@ -1,9 +1,10 @@
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
 from threat_feed_aggregator.settings import load_settings
-from threat_feed_aggregator.sources import SourcesError, load_sources
+from threat_feed_aggregator.sources import KINDS, Adapter, SourcesError, load_sources
 
 CERT_UA = """\
 - id: cert-ua
@@ -68,6 +69,11 @@ def test_the_example_file_is_valid() -> None:
 
     assert sources
     assert any(source.enabled for source in sources)
+    [kev] = [source for source in sources if source.adapter == "kev_json"]
+    assert (kev.id, kev.category, kev.enabled) == ("cisa-kev", "vuln-data", True)
+    assert str(kev.url) == (
+        "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    )
 
 
 @pytest.mark.parametrize(
@@ -78,7 +84,10 @@ def test_the_example_file_is_valid() -> None:
         ("id: cert-ua", "id: no", "id"),  # YAML reads a bare no as false
         ("id: cert-ua", 'id: "cert-ua\\n"', "id"),
         ("id: cert-ua", f"id: {'a' * 65}", "id"),
-        ("adapter: rss", "adapter: kev_json", "adapter"),
+        ("adapter: rss", "adapter: nvd_api", "adapter"),
+        # An adapter and a category that do not go together.
+        ("adapter: rss", "adapter: kev_json", "category"),
+        ("category: gov", "category: vuln-data", "category"),
         ("category: gov", "category: blog", "category"),
         ("url: https://", "url: http://", "url"),
         ("url: https://", "url: file:///", "url"),
@@ -109,6 +118,44 @@ def test_an_unknown_adapter_is_answered_with_the_known_ones(tmp_path: Path) -> N
     error = rejection(tmp_path, CERT_UA.replace("adapter: rss", "adapter: atom"))
 
     assert "'rss'" in error.problems[0]
+    assert "'kev_json'" in error.problems[0]
+
+
+KEV = """\
+- id: cisa-kev
+  adapter: kev_json
+  url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+  category: vuln-data
+"""
+
+
+def test_a_source_of_vulnerability_data_gives_signals_and_a_feed_gives_items(
+    tmp_path: Path,
+) -> None:
+    kev, feed = load_sources(write(tmp_path, KEV + CERT_UA))
+
+    assert (kev.adapter, kev.category, kev.kind) == ("kev_json", "vuln-data", "signals")
+    assert (feed.adapter, feed.category, feed.kind) == ("rss", "gov", "items")
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        (
+            KEV.replace("vuln-data", "gov"),
+            "source 1 (cisa-kev) category: should be vuln-data for the kev_json adapter",
+        ),
+        (
+            CERT_UA.replace("category: gov", "category: vuln-data"),
+            "source 1 (cert-ua) category: vuln-data is for the adapters that read"
+            " vulnerability data, and rss is not one of them",
+        ),
+    ],
+)
+def test_the_category_has_to_fit_what_the_adapter_reads(
+    text: str, problem: str, tmp_path: Path
+) -> None:
+    assert rejection(tmp_path, text).problems == [problem]
 
 
 def test_every_problem_is_reported_with_its_entry(tmp_path: Path) -> None:
@@ -210,3 +257,8 @@ def test_a_file_that_is_not_text_is_rejected(tmp_path: Path) -> None:
         load_sources(tmp_path)
 
     assert error.value.problems == ["the file is not UTF-8 text"]
+
+
+def test_every_adapter_says_what_it_gives() -> None:
+    assert set(KINDS) == set(get_args(Adapter.__value__))
+    assert set(KINDS.values()) == {"items", "signals"}

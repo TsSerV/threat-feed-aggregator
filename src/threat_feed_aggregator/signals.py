@@ -4,7 +4,7 @@ A source writes to its table and to no other, so one source never overwrites wha
 said, and what a source no longer says is gone with its next read.
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, delete, insert, select
@@ -57,3 +57,11 @@ def replace_kev(connection: Connection, entries: Sequence[KnownExploited]) -> Re
         ]
         connection.execute(insert(KevEntry), rows)
     return Replaced(added=len(new.keys() - old), removed=len(removed))
+
+
+def load_kev(connection: Connection, cve_ids: Collection[str]) -> dict[str, KevEntry]:
+    """The catalog entries of the given CVEs, by CVE id. One that is not in it is left out."""
+    if not cve_ids:
+        return {}
+    rows = connection.execute(select(KevEntry).where(KevEntry.cve_id.in_(cve_ids)))
+    return {row.cve_id: KevEntry(**row._mapping) for row in rows}

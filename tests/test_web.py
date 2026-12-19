@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -20,9 +20,11 @@ from fastapi import FastAPI
 
 from threat_feed_aggregator import web
 from threat_feed_aggregator.database import migrate
+from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
+from threat_feed_aggregator.signals import replace_kev
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.store import save_source_state, store_entries
 
@@ -114,15 +116,38 @@ def add_items(app: FastAPI, *entries: CleanEntry, source: Source = CERT) -> None
         store_entries(connection, source, list(entries), now=NOW)
 
 
-def sources_read(app: FastAPI, *, hours_ago: float = 0.5) -> None:
+def sources_read(
+    app: FastAPI, *, hours_ago: float = 0.5, source: str = "cert-example", kind: str = "items"
+) -> None:
     """Record that the worker read a source without an error, that long ago."""
     state = SourceState(
-        source_id="cert-example",
+        source_id=source,
         consecutive_failures=0,
         last_success_at=NOW - timedelta(hours=hours_ago),
+        kind=kind,
     )
     with app.state.engine.begin() as connection:
         save_source_state(connection, state)
+
+
+def in_kev(
+    app: FastAPI,
+    number: int,
+    *,
+    name: str = "Example Server Code Injection Vulnerability",
+    ransomware: bool = False,
+    others: tuple[int, ...] = (),
+) -> None:
+    """Put CVE-2026-<number> into the stored KEV catalog, next to some others."""
+    entries = [
+        KnownExploited(f"CVE-2026-{number}", date(2026, 12, 1), name, ransomware),
+        *(
+            KnownExploited(f"CVE-2026-{other}", date(2026, 11, 5), "Another", False)
+            for other in others
+        ),
+    ]
+    with app.state.engine.begin() as connection:
+        replace_kev(connection, entries)
 
 
 class Markup(HTMLParser):
@@ -184,6 +209,7 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
         entry("a", cves=("CVE-2026-1000",)),
         entry("b", title="<style>p{}</style><script>alert(1)</script>"),
     )
+    in_kev(app, 1000, name="<style>p{}</style><script>alert(2)</script>", ransomware=True)
     sources_read(app, hours_ago=30)
     articles = ["https://news.example/a", "https://news.example/b"]
     record = "https://www.cve.org/CVERecord?id=CVE-2026-1000"
@@ -504,7 +530,155 @@ def test_an_item_that_names_many_cves_shows_the_first_and_counts_the_rest(
     ) in page
 
 
+def test_the_chip_of_a_cve_that_is_known_to_be_exploited_says_so(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-2000", "CVE-2026-1000")))
+    in_kev(app, 1000)
+
+    page = client.get("/").text
+
+    assert (
+        '<a class="chip chip-kev" href="/vulnerabilities/CVE-2026-1000">CVE-2026-1000 '
+        '<span class="chip-mark">KEV</span></a>'
+    ) in page
+    assert '<a class="chip" href="/vulnerabilities/CVE-2026-2000">CVE-2026-2000</a>' in page
+    assert page.count("chip-kev") == 1
+
+
+def test_the_cves_known_to_be_exploited_come_first_among_the_chips(
+    app: FastAPI, client: Browser
+) -> None:
+    # Otherwise the one that matters most could be behind "+2 more".
+    named = tuple(f"CVE-2026-{number}" for number in (1000, 2000, 3000, 4000, 5000))
+    add_items(app, entry(cves=named))
+    in_kev(app, 4000, others=(5000, 9999))
+
+    page = client.get("/").text
+
+    chips = [a["href"] for a in Markup(page).all("a") if "chip" in (a.get("class") or "")]
+    assert chips == [f"/vulnerabilities/CVE-2026-{number}" for number in (4000, 5000, 1000)]
+    assert '<span class="chips-more">+2 more</span>' in page
+
+
+def test_a_catalog_read_lately_does_not_hide_feeds_that_have_gone_stale(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    sources_read(app, hours_ago=30)
+    sources_read(app, hours_ago=0.1, source="cisa-kev", kind="signals")
+
+    for path in ("/", "/vulnerabilities"):
+        assert "No source has been read for 30 hours." in client.get(path).text
+
+
+def test_a_catalog_that_was_read_is_not_a_feed_that_was_read(app: FastAPI, client: Browser) -> None:
+    sources_read(app, hours_ago=0.1, source="cisa-kev", kind="signals")
+
+    for path in ("/", "/vulnerabilities"):
+        assert "No source has been read yet." in client.get(path).text
+
+
 # Vulnerabilities
+
+
+def test_a_cve_known_to_be_exploited_is_marked_in_the_list(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-2000",)))
+    in_kev(app, 1000)
+
+    page = client.get("/vulnerabilities").text
+
+    assert (
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-1000">CVE-2026-1000</a></h2>\n'
+        '<p class="cve-name">Example Server Code Injection Vulnerability</p>\n'
+        '<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since '
+        '<time datetime="2026-12-01">2026-12-01</time></p>\n'
+        '<p class="item-meta">1 item · last named '
+    ) in page
+    # The other CVE is not in the catalog, and nothing is said about it.
+    assert page.count('class="cve-kev"') == 1
+    assert page.count('class="cve-name"') == 1
+    assert (
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-2000">CVE-2026-2000</a></h2>\n'
+        '<p class="item-meta">1 item · last named '
+    ) in page
+
+
+def test_use_in_ransomware_is_said_where_the_catalog_knows_of_it(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    in_kev(app, 1000, ransomware=True)
+
+    for path in ("/vulnerabilities", "/vulnerabilities/CVE-2026-1000"):
+        assert (
+            '<time datetime="2026-12-01">2026-12-01</time> · used in ransomware campaigns</p>'
+        ) in client.get(path).text
+
+
+def test_the_page_of_a_cve_known_to_be_exploited_says_so_under_its_id(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000", "CVE-2026-2000", "CVE-2026-3000")))
+    in_kev(app, 1000, others=(3000,))
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        "<h1>CVE-2026-1000</h1>\n"
+        '<p class="cve-name">Example Server Code Injection Vulnerability</p>\n'
+        '<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since '
+        '<time datetime="2026-12-01">2026-12-01</time></p>\n'
+        '<p class="summary">1 item names it. Links open in a new tab.</p>'
+    ) in page
+    # The chips of the other CVEs the item names, the exploited one first.
+    assert (
+        '<p class="chips"><a class="chip chip-kev" href="/vulnerabilities/CVE-2026-3000">'
+        'CVE-2026-3000 <span class="chip-mark">KEV</span></a> '
+        '<a class="chip" href="/vulnerabilities/CVE-2026-2000">CVE-2026-2000</a></p>'
+    ) in page
+
+
+def test_the_page_of_a_cve_that_is_not_in_the_catalog_says_nothing_about_it(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-2000",)))
+    in_kev(app, 1000)
+
+    page = client.get("/vulnerabilities/CVE-2026-2000").text
+
+    assert '<h1>CVE-2026-2000</h1>\n<p class="summary">' in page
+    for absent in ("cve-kev", "cve-name", "Known exploited", "chip-kev"):
+        assert absent not in page
+
+
+def test_the_name_from_the_catalog_is_shown_as_text_and_left_out_when_empty(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-2000",)))
+    with app.state.engine.begin() as connection:
+        replace_kev(
+            connection,
+            [
+                KnownExploited("CVE-2026-1000", date(2026, 12, 1), '<b>bold</b> & "quoted"', False),
+                KnownExploited("CVE-2026-2000", date(2026, 12, 1), "", False),
+            ],
+        )
+
+    for path in ("/vulnerabilities", "/vulnerabilities/CVE-2026-1000"):
+        page = client.get(path).text
+        assert '<p class="cve-name">&lt;b&gt;bold&lt;/b&gt; &amp; &#34;quoted&#34;</p>' in page
+        assert page.count('class="cve-name"') == 1
+    assert 'class="cve-name"' not in client.get("/vulnerabilities/CVE-2026-2000").text
+    assert 'class="cve-kev"' in client.get("/vulnerabilities/CVE-2026-2000").text
+
+
+def test_a_cve_in_the_catalog_that_no_item_names_has_no_page(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-2000",)))
+    in_kev(app, 1000)
+
+    assert client.get("/vulnerabilities/CVE-2026-1000").status_code == 404
+    assert "CVE-2026-1000" not in client.get("/vulnerabilities").text
 
 
 def test_the_cves_named_in_the_last_week_are_listed_latest_first(

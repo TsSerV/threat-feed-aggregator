@@ -8,7 +8,7 @@ from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.models import KevEntry
 from threat_feed_aggregator.settings import load_settings
-from threat_feed_aggregator.signals import Refused, Replaced, replace_kev
+from threat_feed_aggregator.signals import Refused, Replaced, load_kev, replace_kev
 
 ADDED = date(2026, 12, 1)
 
@@ -192,3 +192,33 @@ def test_text_is_stored_as_data_whatever_it_says(connection: Connection, engine:
     replace_kev(connection, [listed(1000, name=hostile)])
 
     assert stored(connection)[0].name == hostile
+
+
+def test_the_entries_of_the_cves_asked_for_are_read(connection: Connection) -> None:
+    replace_kev(connection, [listed(1000, name="First", ransomware=True), *many(2000, 3000)])
+
+    found = load_kev(connection, ["CVE-2026-1000", "CVE-2026-3000", "CVE-2026-9999"])
+
+    # A CVE that is not in the catalog is not in the answer.
+    assert found.keys() == {"CVE-2026-1000", "CVE-2026-3000"}
+    first = found["CVE-2026-1000"]
+    assert (first.cve_id, first.date_added, first.name, first.ransomware) == (
+        "CVE-2026-1000",
+        ADDED,
+        "First",
+        True,
+    )
+
+
+def test_the_entries_of_no_cves_are_none(connection: Connection) -> None:
+    replace_kev(connection, many(1000))
+
+    assert load_kev(connection, []) == {}
+
+
+def test_the_entries_of_many_cves_are_read_at_once(connection: Connection) -> None:
+    replace_kev(connection, many(*range(1000, 3000)))
+
+    found = load_kev(connection, {f"CVE-2026-{number}" for number in range(500, 2500)})
+
+    assert len(found) == 1500

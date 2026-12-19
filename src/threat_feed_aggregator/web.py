@@ -9,7 +9,7 @@ is loaded from another site, so the content security policy can refuse all of th
 
 import re
 import signal
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -31,8 +31,9 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from threat_feed_aggregator.database import create_database_engine
-from threat_feed_aggregator.models import Item
+from threat_feed_aggregator.models import Item, KevEntry
 from threat_feed_aggregator.settings import Settings
+from threat_feed_aggregator.signals import load_kev
 from threat_feed_aggregator.store import (
     NamedCve,
     latest_success,
@@ -78,7 +79,8 @@ RECENT = timedelta(days=7)
 MAX_CVES = 100
 # A CVE in that list shows this many of its items. Its own page shows them all.
 ITEMS_PER_CVE = 3
-# An item shows this many of the CVEs it names, in the order it names them, and counts the rest.
+# An item shows this many of the CVEs it names and counts the rest. The ones known to be
+# exploited come first, then the order in which the item names them.
 MAX_CHIPS = 3
 # Every source is tried at least once a day, so a day without one success is an outage.
 STALE_AFTER = timedelta(hours=24)
@@ -131,6 +133,24 @@ def _add_headers(headers: MutableHeaders, path: str, status: int) -> None:
 
 
 @dataclass(frozen=True)
+class Chip:
+    """A CVE that an item names, as a link to the page of that CVE."""
+
+    cve_id: str
+    # It is in the CISA catalog of Known Exploited Vulnerabilities.
+    kev: bool
+
+
+@dataclass(frozen=True)
+class KevMark:
+    """What the KEV catalog says about a CVE, as a page shows it."""
+
+    # The day CISA put it into the catalog, as 2026-12-18.
+    since: str
+    ransomware: bool
+
+
+@dataclass(frozen=True)
 class Row:
     """An item as the list shows it. Every string is text from a feed: templates escape it."""
 
@@ -144,8 +164,8 @@ class Row:
     published: str
     published_title: str
     age: str
-    # The first of the CVEs it names, which a CVE's own page gives without that CVE.
-    cves: tuple[str, ...] = ()
+    # Some of the CVEs it names, which a CVE's own page gives without that CVE.
+    chips: tuple[Chip, ...] = ()
     more_cves: int = 0
 
 
@@ -154,6 +174,11 @@ class Card:
     """A CVE as the list of vulnerabilities shows it, with the newest items that name it."""
 
     cve_id: str
+    # What the vulnerability is called, when a source of vulnerability data says. Text from
+    # that source: templates escape it.
+    name: str
+    # Missing unless the CVE is in the stored KEV catalog.
+    kev: KevMark | None
     # How many items name it, in words.
     count: str
     rows: list[Row]
@@ -161,8 +186,12 @@ class Card:
     more: bool
 
 
-def _row(item: Item, now: datetime, cves: Sequence[str] = ()) -> Row:
+def _row(
+    item: Item, now: datetime, cves: Sequence[str] = (), exploited: Collection[str] = ()
+) -> Row:
     address = urlsplit(item.url)
+    # A stable sort: within each group the order of the item is kept.
+    ordered = sorted(cves, key=lambda cve_id: cve_id not in exploited)
     is_https = address.scheme == "https"
     return Row(
         title=item.title,
@@ -175,14 +204,22 @@ def _row(item: Item, now: datetime, cves: Sequence[str] = ()) -> Row:
         published=item.published_at.isoformat(),
         published_title=f"{item.published_at:%Y-%m-%d %H:%M} UTC",
         age=_age(now - item.published_at),
-        cves=tuple(cves[:MAX_CHIPS]),
+        chips=tuple(Chip(cve_id, cve_id in exploited) for cve_id in ordered[:MAX_CHIPS]),
         more_cves=max(len(cves) - MAX_CHIPS, 0),
     )
 
 
-def _card(cve: NamedCve, now: datetime) -> Card:
+def _kev_mark(entry: KevEntry | None) -> KevMark | None:
+    if entry is None:
+        return None
+    return KevMark(since=entry.date_added.isoformat(), ransomware=entry.ransomware)
+
+
+def _card(cve: NamedCve, now: datetime, entry: KevEntry | None) -> Card:
     return Card(
         cve_id=cve.cve_id,
+        name=entry.name if entry else "",
+        kev=_kev_mark(entry),
         count=_count(cve.total, "item"),
         rows=[_row(item, now) for item in cve.items],
         more=cve.total > len(cve.items),
@@ -274,10 +311,11 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         with engine.connect() as connection:
             items, total = load_items_since(connection, now - TODAY, limit=MAX_ITEMS)
             cves = load_cves_of(connection, [item.id for item in items])
-            read_at = latest_success(connection)
+            exploited = load_kev(connection, {cve for named in cves.values() for cve in named})
+            read_at = latest_success(connection, "items")
         context = {
             "view": "today",
-            "rows": [_row(item, now, cves.get(item.id, ())) for item in items],
+            "rows": [_row(item, now, cves.get(item.id, ()), exploited) for item in items],
             "summary": _summary(len(items), total),
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
@@ -291,10 +329,11 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             named, total = load_cves_named_since(
                 connection, now - RECENT, limit=MAX_CVES, items_per_cve=ITEMS_PER_CVE
             )
-            read_at = latest_success(connection)
+            exploited = load_kev(connection, [cve.cve_id for cve in named])
+            read_at = latest_success(connection, "items")
         context = {
             "view": "vulnerabilities",
-            "cards": [_card(cve, now) for cve in named],
+            "cards": [_card(cve, now, exploited.get(cve.cve_id)) for cve in named],
             "summary": _cves_summary(len(named), total),
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
@@ -307,15 +346,26 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         with engine.connect() as connection:
             items, total = load_items_naming(connection, cve_id, limit=MAX_ITEMS)
             cves = load_cves_of(connection, [item.id for item in items])
+            exploited = load_kev(
+                connection, {cve_id, *(cve for named in cves.values() for cve in named)}
+            )
         if not items:
             # Only a CVE that a stored item names has a page. The id is then one that was
             # read from the database, in the one form ids are stored in.
             raise HTTPException(HTTPStatus.NOT_FOUND)
+        entry = exploited.get(cve_id)
         context = {
             "view": "vulnerabilities",
             "cve_id": cve_id,
+            "name": entry.name if entry else "",
+            "kev": _kev_mark(entry),
             "rows": [
-                _row(item, now, [other for other in cves.get(item.id, ()) if other != cve_id])
+                _row(
+                    item,
+                    now,
+                    [other for other in cves.get(item.id, ()) if other != cve_id],
+                    exploited,
+                )
                 for item in items
             ],
             "summary": _cve_summary(len(items), total),
