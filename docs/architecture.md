@@ -99,7 +99,7 @@ Sources are data, not code. A registry entry selects an adapter and can be switc
 | Adapter | Covers | Availability |
 |---|---|---|
 | `rss` (RSS and Atom) | News, blogs, CERT feeds, AWS bulletins, MSRC feed, Chrome Releases | First release |
-| `kev_json` | CISA Known Exploited Vulnerabilities catalog | First release |
+| `kev_json` | CISA Known Exploited Vulnerabilities catalog: one JSON document with every entry | First release |
 | `nvd_api` | NVD CVE API 2.0, incremental by last-modified window | First release |
 | `epss_csv` | FIRST EPSS daily scores (enrichment only) | First release |
 | `msrc_cvrf` | Microsoft per-release detail | Later |
@@ -127,7 +127,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | Table | Key columns |
 |---|---|
 | `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` |
-| `cves` | `cve_id`, `cvss`, `epss`, `kev_added_at`, `cpe_products`, `first_seen_at` |
+| `kev_entries` | `cve_id`, `date_added`, `name`, `ransomware` - the CISA catalog of Known Exploited Vulnerabilities as the last read gave it. The table is the catalog: a new one takes its place whole, in one transaction, so an entry that CISA takes out is gone. |
 | `item_cves` | `item_id`, `cve_id`, `position` - which item names which CVE, for the per-CVE view and for re-scoring. `position` is the order in which the item names them, the title first: the whole text is not stored, so the order could not be worked out later. Rows go when their item goes. |
 | `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at` |
 | `users` | `id`, `username`, `password_hash` (single row) |
@@ -137,7 +137,8 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 - Indexes on `items(published_at)`, `items(score)`, `items(cluster_id)`.
 - Times are stored in UTC. `published_at` falls back to `first_seen_at` when a source gives no usable date, or one in the future, so every item has a place in the order and none can hold the top by its date.
 - `tfa migrate` applies all pending migrations in one transaction, so a failed upgrade leaves the database as it was. There are no downgrades: to go back, restore the backup taken before the upgrade.
-- Retention: `worker` deletes items older than 180 days (bookmarked items are kept); CVE records are kept.
+- What is known about a CVE comes from several sources, and each source has a table of its own, keyed by `cve_id` (ADR-002). `kev_entries` is the first; the tables for EPSS scores and NVD records arrive with their adapters. No table lists "all CVEs": a view joins the mentions of a CVE with whatever each source says about it.
+- Retention: `worker` deletes items older than 180 days (bookmarked items are kept); the tables of vulnerability data are kept.
 - Only title, link and a short excerpt are stored. Full article text is never stored or redistributed. Raw feed payloads are not kept.
 
 ---
@@ -282,8 +283,9 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 
 ### ADR-002 - Two record kinds joined by CVE ID
 
-- **Decision.** `items` (anything with a URL) and `cves` (enrichment). Articles reference CVEs; structured feeds update CVE records.
-- **Consequences.** A KEV addition re-ranks every article that mentioned that CVE. Items without a CVE rely on alias matching only.
+- **Decision.** `items` (anything with a URL) and vulnerability data (enrichment), joined by CVE id. Articles name CVEs, and `item_cves` records which. Each source of vulnerability data (KEV, EPSS, NVD) writes to a table of its own and to no other.
+- **Why one table per source, and not one `cves` table with a column per signal.** A source then replaces or updates its own rows without knowing about the others, and none can overwrite what another said. What a source no longer says disappears with its next read: an entry taken out of KEV loses its mark without anyone having to clear a column. And a CVE needs no row of its own before a source can say something about it.
+- **Consequences.** A KEV addition re-ranks every article that mentioned that CVE. Items without a CVE rely on alias matching only. A view that shows a CVE reads from several tables.
 
 ### ADR-003 - Sources and profile are mounted configuration
 
@@ -344,6 +346,7 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | SSRF, including into the operator's own network | Fetch only registry URLs; `https` only, with the certificate verified. The fetcher resolves the host itself, refuses it if any of its addresses is private, loopback, link-local, multicast or otherwise not public (cloud metadata addresses included), and connects to an address that passed, so a second DNS answer cannot send it elsewhere. Redirects are followed by hand and checked the same way: `https` only, to the same host or a parent or sub-domain of it, at most 3. A host on a private network cannot be allowed yet. Proxy settings from the environment are ignored, and no cookie is kept or sent. Article links found inside feeds are never fetched. |
 | Oversized or slow responses | 5 MB cap on the body, which also holds for a compressed body after decompression; 5 s to connect and 20 s for the whole fetch, name lookup included; max 200 entries per poll, bounded concurrency. |
 | XML attacks (XXE, entity expansion) | One parser for all XML. It refuses any document with a DOCTYPE, so no entity can be declared, expanded or fetched, and it caps the depth and the size of the tree it builds. |
+| A broken or forged file of vulnerability data | A file is checked before any of it is stored: the KEV catalog must hold as many entries as it says, at most a tenth of them may be unreadable, and each entry needs a CVE id in the stored form and a date. A catalog that lost more than a tenth of the stored entries is refused and the stored one stays, because storing it would take the mark from vulnerabilities that are still exploited. Names are stored as plain text. Nesting too deep for the JSON reader is an error of that source, not a crash. |
 | Poisoned content steering ranking | Source tiers; muted keywords; reasons shown for every item. |
 | A failing source blocking others | Per-source timeout and failure counter. The wait before the next attempt doubles with each failure in a row, up to a day. At most 4 sources are fetched at once, and an error in one never stops the others. |
 

@@ -1,4 +1,4 @@
-"""CVE ids: finding them in text.
+"""CVE ids: finding them in text, and telling whether a text is one.
 
 An id is "CVE", the year it was assigned in, and a number of four digits or more. The list
 started in 1999. A number of five digits or more never starts with a zero, so each
@@ -20,6 +20,11 @@ _ID = re.compile(
     f"{_DASH}(1999|2[0-9]{{3}})"
     f"{_DASH}([0-9]{{4}}|[1-9][0-9]{{4,18}})(?![0-9])"
 )
+
+
+def is_id(text: str) -> bool:
+    """Whether a text is one CVE id, in the form ids are stored in, and nothing else."""
+    return find(text) == (text,)
 
 
 def find(text: str) -> tuple[str, ...]:
