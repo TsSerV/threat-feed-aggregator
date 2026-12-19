@@ -13,6 +13,7 @@ from threat_feed_aggregator.normalise import (
     canonical_url,
     normalise,
     plain_text,
+    tidy_text,
 )
 from threat_feed_aggregator.rss import Entry
 
@@ -246,6 +247,36 @@ def test_the_excerpt_and_the_title_have_their_limits() -> None:
     assert len(result.excerpt) <= MAX_EXCERPT == 500
     assert result.title.endswith("…")
     assert result.excerpt.endswith("…")
+
+
+# Text that is not markup
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Veeam Backup & Replication", "Veeam Backup & Replication"),
+        ("AT&T and &copy; and &amp; and &#60;", "AT&T and &copy; and &amp; and &#60;"),
+        ("a <b>bold</b> claim", "a <b>bold</b> claim"),
+        ("<script>alert(1)</script>", "<script>alert(1)</script>"),
+        ("  two  spaces\tand\na line  ", "two spaces and a line"),
+        ("Adobe Commerce and\u202fMagento", "Adobe Commerce and Magento"),
+        ("bell\x07 escape\x1b[31m null\x00", "bell escape[31m null"),
+        ("right\u202eto left", "rightto left"),
+        ("zero\u200bwidth", "zerowidth"),
+        ("e\u0301", "\u00e9"),
+        ("", ""),
+    ],
+)
+def test_text_that_is_not_markup_is_tidied_and_nothing_is_read_into_it(
+    raw: str, expected: str
+) -> None:
+    assert tidy_text(raw, limit=MAX_EXCERPT) == expected
+
+
+def test_text_that_is_not_markup_is_cut_like_any_other() -> None:
+    assert tidy_text("word " * 100, limit=50) == plain_text("word " * 100, limit=50)
+    assert len(tidy_text("x" * 100_000, limit=300)) == 300
 
 
 # Titles

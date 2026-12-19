@@ -3,7 +3,7 @@
 A column or table is added, with its migration, together with the code that uses it.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, ClassVar
 
 from sqlalchemy import DateTime, Dialect, ForeignKey, MetaData, String, TypeDecorator
@@ -72,6 +72,23 @@ class ItemCve(Base):
     # Its place among the CVEs of the item, from 0, in the order the item names them: the
     # title first. The whole text is not stored, so this order cannot be worked out later.
     position: Mapped[int]
+
+
+class KevEntry(Base):
+    """A CVE in the CISA catalog of Known Exploited Vulnerabilities, as the last read gave it.
+
+    The table is the catalog: an entry that CISA takes out is gone after the next read.
+    """
+
+    __tablename__ = "kev_entries"
+
+    cve_id: Mapped[str] = mapped_column(String(28), primary_key=True)
+    # The day CISA put it into the catalog.
+    date_added: Mapped[date]
+    # CISA's name for the vulnerability, as plain text. Empty when the catalog gives none.
+    name: Mapped[str]
+    # CISA knows of ransomware campaigns that use it.
+    ransomware: Mapped[bool]
 
 
 class SourceState(Base):

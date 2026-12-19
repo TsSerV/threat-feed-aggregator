@@ -96,11 +96,24 @@ def plain_text(raw: str, *, limit: int) -> str:
     return _truncate(_clean(raw), limit)
 
 
+def tidy_text(text: str, *, limit: int) -> str:
+    """Text that is not markup as one line of plain text, at most `limit` characters long.
+
+    For a field that a source defines as text. Nothing in it is read as a tag or an escape,
+    so "A & B" and "<b>" come out as they went in.
+    """
+    return _truncate(_tidy(text[:MAX_RAW]), limit)
+
+
 def _clean(raw: str) -> str:
     extractor = _TextExtractor()
     extractor.feed(raw[:MAX_RAW])
     extractor.close()
-    text = unicodedata.normalize("NFC", "".join(extractor.parts))
+    return _tidy("".join(extractor.parts))
+
+
+def _tidy(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
     text = "".join(char for char in text if _is_shown(char))
     return " ".join(text.split())
 

@@ -50,7 +50,9 @@ def test_creating_a_table_is_rolled_back_with_its_transaction(engine: Engine) ->
 def test_migrations_build_what_the_models_describe(settings: Settings, engine: Engine) -> None:
     migrate(settings)
 
-    assert {"items", "item_cves", "source_state"} <= set(inspect(engine).get_table_names())
+    assert {"items", "item_cves", "kev_entries", "source_state"} <= set(
+        inspect(engine).get_table_names()
+    )
     with engine.connect() as connection:
         assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
     # The comparison above does not look at names, and a later migration finds a constraint
@@ -58,6 +60,10 @@ def test_migrations_build_what_the_models_describe(settings: Settings, engine: E
     for table in Base.metadata.tables.values():
         built = {key["name"] for key in inspect(engine).get_foreign_keys(table.name)}
         assert built == {key.name for key in table.foreign_key_constraints}
+        # Nor does it notice a table that was built without its primary key.
+        primary = inspect(engine).get_pk_constraint(table.name)
+        assert primary["name"] == table.primary_key.name
+        assert primary["constrained_columns"] == [column.name for column in table.primary_key]
 
 
 def test_migrating_again_keeps_the_data(settings: Settings, engine: Engine) -> None:

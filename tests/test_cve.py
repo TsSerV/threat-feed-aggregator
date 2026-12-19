@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from threat_feed_aggregator.cve import MAX_PER_TEXT, find
+from threat_feed_aggregator.cve import MAX_PER_TEXT, find, is_id
 
 
 def test_an_id_is_found_in_a_sentence() -> None:
@@ -124,3 +124,33 @@ def test_a_long_hostile_text_is_read_quickly(text: str) -> None:
     assert find(text) == ()
 
     assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize(
+    "text", ["CVE-2026-1234", "CVE-1999-0001", "CVE-2026-123456", "CVE-2026-1234567890123456789"]
+)
+def test_an_id_in_the_form_it_is_stored_in_is_an_id(text: str) -> None:
+    assert is_id(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "CVE",
+        "cve-2026-1234",
+        "CVE\u20132026\u20131234",
+        " CVE-2026-1234",
+        "CVE-2026-1234 ",
+        "CVE-2026-1234\n",
+        "CVE-2026-1234 CVE-2026-1234",
+        "CVE-2026-1234, CVE-2026-1235",
+        "CVE-2026-1234-poc",
+        "CVE-2026-123",
+        "CVE-2026-01234",
+        "CVE-1998-1234",
+        "See CVE-2026-1234",
+    ],
+)
+def test_anything_else_is_not_an_id(text: str) -> None:
+    assert not is_id(text)
