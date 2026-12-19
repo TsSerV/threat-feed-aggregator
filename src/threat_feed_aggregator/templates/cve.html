@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% from "_items.html" import item, keys %}
+{% block title %}{{ cve_id }}{% endblock %}
+{% block scripts %}
+<script src="/static/app.js" defer></script>
+{% endblock %}
+{% block main %}
+<h1>{{ cve_id }}</h1>
+<p class="summary">{{ summary }} Links open in a new tab.</p>
+{{ keys() }}
+<p class="record"><a href="https://www.cve.org/CVERecord?id={{ cve_id|urlencode }}" target="_blank" rel="noopener noreferrer">Record at cve.org</a></p>
+<ul class="items">
+{% for row in rows %}
+{{ item(row) }}
+{% endfor %}
+</ul>
+{% endblock %}

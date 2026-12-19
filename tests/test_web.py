@@ -98,12 +98,14 @@ def entry(
     excerpt: str = "Excerpt",
     minutes_ago: float = 60,
     url: str | None = None,
+    cves: tuple[str, ...] = (),
 ) -> CleanEntry:
     return CleanEntry(
         title=title,
         url=url or f"https://news.example/{path}",
         excerpt=excerpt,
         published_at=NOW - timedelta(minutes=minutes_ago),
+        cves=cves,
     )
 
 
@@ -177,16 +179,28 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
     app: FastAPI, client: Browser
 ) -> None:
     # The content security policy would block it, and something blocked is something broken.
-    add_items(app, entry("a"), entry("b", title="<style>p{}</style><script>alert(1)</script>"))
+    add_items(
+        app,
+        entry("a", cves=("CVE-2026-1000",)),
+        entry("b", title="<style>p{}</style><script>alert(1)</script>"),
+    )
     sources_read(app, hours_ago=30)
+    articles = ["https://news.example/a", "https://news.example/b"]
+    record = "https://www.cve.org/CVERecord?id=CVE-2026-1000"
+    pages = {
+        "/": (True, articles),
+        "/vulnerabilities": (True, articles[:1]),
+        "/vulnerabilities/CVE-2026-1000": (True, [*articles[:1], record]),
+        "/no-such-page": (False, []),
+    }
 
-    for path in ("/", "/no-such-page"):
+    for path, (has_script, elsewhere) in pages.items():
         markup = Markup(client.get(path).text)
 
         assert markup.all("style") == []
         assert markup.inline == []
         assert [script["src"] for script in markup.all("script")] == (
-            ["/static/app.js"] if path == "/" else []
+            ["/static/app.js"] if has_script else []
         )
         assert [link["href"] for link in markup.all("link")] == ["/static/app.css"]
         assert markup.all("img") == []
@@ -198,13 +212,16 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
                 assert (attributes.get(name) or "/").startswith(
                     "/static/"
                 ) or name not in attributes
-        # The only addresses on another site are the links to the articles.
-        elsewhere = [
+        # The only addresses on another site are the links to the articles, and the link to
+        # the public record of a CVE.
+        found = [
             href for a in markup.all("a") if not (href := a["href"] or "").startswith(("/", "#"))
         ]
-        assert sorted(elsewhere) == (
-            ["https://news.example/a", "https://news.example/b"] if path == "/" else []
-        )
+        assert sorted(found) == sorted(elsewhere)
+        # Each of them opens in a new tab and takes nothing of this page with it.
+        for a in markup.all("a"):
+            if not (a["href"] or "").startswith(("/", "#")):
+                assert (a["target"], a["rel"]) == ("_blank", "noopener noreferrer")
 
 
 def test_a_private_dashboard_asks_not_to_be_indexed(client: Browser) -> None:
@@ -322,7 +339,7 @@ def test_only_an_https_address_becomes_a_link(app: FastAPI, client: Browser) -> 
 
     page = client.get("/").text
 
-    assert [a["href"] for a in Markup(page).all("a")] == ["#main", "/"]
+    assert [a["href"] for a in Markup(page).all("a")] == ["#main", "/", "/", "/vulnerabilities"]
     for title in ("Script", "Plain", "Data"):
         assert f'<h2 class="item-title">{title}</h2>' in page
     # Nothing of such an address is shown, not even as the name of a site.
@@ -354,7 +371,7 @@ def test_a_day_without_news_says_so(app: FastAPI, client: Browser) -> None:
     page = client.get("/").text
 
     assert '<p class="empty">Nothing new in the last 24 hours.</p>' in page
-    assert "<ul" not in page
+    assert "<ul" not in page.partition("<main")[2]
     assert "summary" not in page
     assert "notice" not in page
 
@@ -426,6 +443,334 @@ def test_the_real_clock_is_used_unless_another_is_given(settings: Settings) -> N
     assert ">just now</time>" in page
 
 
+# Navigation
+
+
+@pytest.mark.parametrize(
+    ("path", "current"),
+    [
+        ("/", "/"),
+        ("/vulnerabilities", "/vulnerabilities"),
+        ("/vulnerabilities/CVE-2026-1000", "/vulnerabilities"),
+        ("/no-such-page", None),
+    ],
+)
+def test_every_page_leads_to_both_views_and_marks_the_one_it_belongs_to(
+    path: str, current: str | None, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    page = client.get(path).text
+
+    assert '<nav aria-label="Views">' in page
+    today = '<li><a href="/"{}>Today</a></li>'
+    vulnerabilities = '<li><a href="/vulnerabilities"{}>Vulnerabilities</a></li>'
+    mark = ' aria-current="page"'
+    assert today.format(mark if current == "/" else "") in page
+    assert vulnerabilities.format(mark if current == "/vulnerabilities" else "") in page
+    assert page.count("aria-current") == (0 if current is None else 1)
+
+
+# CVEs on an item
+
+
+def test_an_item_shows_the_cves_it_names_as_links_to_their_pages(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-2000", "CVE-2025-1000")), entry("b"))
+
+    page = client.get("/").text
+
+    assert page.count('<p class="chips">') == 1
+    assert (
+        '<p class="chips">'
+        '<a class="chip" href="/vulnerabilities/CVE-2026-2000">CVE-2026-2000</a> '
+        '<a class="chip" href="/vulnerabilities/CVE-2025-1000">CVE-2025-1000</a></p>'
+    ) in page
+
+
+def test_an_item_that_names_many_cves_shows_the_first_and_counts_the_rest(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=tuple(f"CVE-2026-{number}" for number in range(1000, 1008))))
+
+    page = client.get("/").text
+
+    chips = [a["href"] for a in Markup(page).all("a") if a.get("class") == "chip"]
+    assert chips == [f"/vulnerabilities/CVE-2026-{number}" for number in (1000, 1001, 1002)]
+    assert (
+        '<a class="chip" href="/vulnerabilities/CVE-2026-1002">CVE-2026-1002</a> '
+        '<span class="chips-more">+5 more</span></p>'
+    ) in page
+
+
+# Vulnerabilities
+
+
+def test_the_cves_named_in_the_last_week_are_listed_latest_first(
+    app: FastAPI, client: Browser
+) -> None:
+    week = 7 * 24 * 60
+    add_items(
+        app,
+        entry("old", minutes_ago=week + 600, cves=("CVE-2026-1000", "CVE-2025-5000")),
+        entry("edge", minutes_ago=week, cves=("CVE-2026-3000",)),
+        entry("monday", minutes_ago=week - 1, cves=("CVE-2026-2000",)),
+        entry("today", minutes_ago=120, cves=("CVE-2026-1000",)),
+        entry("plain", minutes_ago=5),
+    )
+    sources_read(app)
+
+    response = client.get("/vulnerabilities")
+    page = response.text
+
+    assert response.status_code == 200
+    assert "<title>Vulnerabilities - Threat Feed Aggregator</title>" in page
+    assert "<h1>Vulnerabilities</h1>" in page
+    titles = [a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("/vuln")]
+    assert titles == [
+        "/vulnerabilities",
+        "/vulnerabilities/CVE-2026-1000",
+        "/vulnerabilities/CVE-2026-2000",
+    ]
+    assert '<p class="summary">2 CVEs named in the last 7 days.</p>' in page
+
+
+def test_a_cve_shows_how_often_it_is_named_and_by_what(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry(
+            "advisory", title="A flaw in Example Server", minutes_ago=120, cves=("CVE-2026-1000",)
+        ),
+        entry("older", title="Earlier report", minutes_ago=9000, cves=("CVE-2026-1000",)),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    assert (
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-1000">CVE-2026-1000</a></h2>'
+    ) in page
+    assert (
+        '<p class="item-meta">2 items · last named <time datetime="2026-12-18T10:00:00+00:00" '
+        'title="2026-12-18 10:00 UTC">2 h ago</time></p>'
+    ) in page
+    assert (
+        '<li><a href="https://news.example/advisory" target="_blank" rel="noopener noreferrer">'
+        'A flaw in Example Server</a><span class="item-meta">news.example · 2 h ago</span></li>'
+    ) in page
+    assert page.index("A flaw in Example Server") < page.index("Earlier report")
+    assert '<p class="summary">1 CVE named in the last 7 days.</p>' in page
+    # Everything that names it is on the page already.
+    assert "All 2 items" not in page
+
+
+def test_a_cve_named_often_shows_its_newest_items_and_leads_to_the_rest(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        *(
+            entry(str(n), title=f"Story {n}", minutes_ago=n, cves=("CVE-2026-1000",))
+            for n in range(1, 6)
+        ),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    stories = [a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("https")]
+    assert stories == [f"https://news.example/{n}" for n in (1, 2, 3)]
+    assert '<p class="item-meta">5 items · last named ' in page
+    assert (
+        '<p class="cve-more"><a href="/vulnerabilities/CVE-2026-1000">All 5 items</a></p>' in page
+    )
+
+
+def test_a_very_long_week_is_cut_to_the_cves_named_last(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        *(entry(str(n), minutes_ago=n, cves=(f"CVE-2026-{1000 + n}",)) for n in range(1, 121)),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    assert page.count('<h2 class="cve-title">') == 100
+    assert "CVE-2026-1100" in page
+    assert "CVE-2026-1101" not in page
+    assert '<p class="summary">The 100 named last of 120 CVEs named in the last 7 days.</p>' in page
+
+
+def test_a_week_without_a_cve_says_so(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("plain"), entry("old", minutes_ago=8 * 24 * 60, cves=("CVE-2026-1000",)))
+    sources_read(app)
+
+    page = client.get("/vulnerabilities").text
+
+    assert '<p class="empty">No item of the last 7 days names a CVE.</p>' in page
+    assert "<ul" not in page.partition("<main")[2]
+    assert 'class="summary"' not in page
+    assert 'class="notice"' not in page
+
+
+def test_before_the_first_poll_the_vulnerabilities_page_says_what_to_expect(
+    client: Browser,
+) -> None:
+    page = client.get("/vulnerabilities").text
+
+    assert (
+        '<p class="empty">No source has been read yet. '
+        "The worker reads the sources soon after it starts.</p>"
+    ) in page
+
+
+def test_stale_data_is_pointed_out_on_the_vulnerabilities_page_too(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    sources_read(app, hours_ago=30)
+
+    page = client.get("/vulnerabilities").text
+
+    assert (
+        '<p class="notice" role="status">No source has been read for 30 hours. '
+        "Check that the worker is running.</p>"
+    ) in page
+    assert "CVE-2026-1000" in page
+
+
+def test_what_a_feed_wrote_is_shown_as_text_on_the_vulnerabilities_page(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        entry(
+            title='<script>alert(1)</script> & "quotes"',
+            url='https://news.example/a?x="><script>alert(3)</script>',
+            cves=("CVE-2026-1000",),
+        ),
+        entry(title="Plain", url="http://news.example/plain", cves=("CVE-2026-1000",)),
+    )
+
+    page = client.get("/vulnerabilities").text
+    markup = Markup(page)
+
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &#34;quotes&#34;" in page
+    assert markup.all("script") == [{"src": "/static/app.js", "defer": None}]
+    # An address that is not https is not a link here either.
+    assert '<li><span class="unlinked">Plain</span><span class="item-meta">' in page
+    [link] = [a for a in markup.all("a") if (a["href"] or "").startswith("https://")]
+    assert link["href"] == 'https://news.example/a?x="><script>alert(3)</script>'
+
+
+# One CVE
+
+
+def test_a_cve_has_a_page_with_every_item_that_names_it(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry(
+            "new",
+            title="A flaw in Example Server",
+            excerpt="Patch now.",
+            minutes_ago=120,
+            cves=("CVE-2026-1000", "CVE-2025-5000"),
+        ),
+        entry("old", title="Earlier report", minutes_ago=60 * 24 * 40, cves=("CVE-2026-1000",)),
+        entry("other", title="Another flaw", cves=("CVE-2026-10000",)),
+    )
+
+    response = client.get("/vulnerabilities/CVE-2026-1000")
+    page = response.text
+
+    assert response.status_code == 200
+    assert "<title>CVE-2026-1000 - Threat Feed Aggregator</title>" in page
+    assert "<h1>CVE-2026-1000</h1>" in page
+    assert '<p class="summary">2 items name it. Links open in a new tab.</p>' in page
+    # Whole rows, as on the front page, newest first and however old.
+    assert (
+        '<h2 class="item-title"><a href="https://news.example/new" target="_blank" '
+        'rel="noopener noreferrer">A flaw in Example Server</a></h2>'
+    ) in page
+    assert '<p class="item-excerpt">Patch now.</p>' in page
+    assert page.index("A flaw in Example Server") < page.index("Earlier report")
+    assert "40 d ago</time>" in page
+    assert "Another flaw" not in page
+
+
+def test_the_page_of_a_cve_leads_to_its_public_record(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        '<p class="record"><a href="https://www.cve.org/CVERecord?id=CVE-2026-1000" '
+        'target="_blank" rel="noopener noreferrer">Record at cve.org</a></p>'
+    ) in page
+
+
+def test_on_the_page_of_a_cve_an_item_shows_the_other_cves_it_names(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        entry("a", cves=("CVE-2026-1000", "CVE-2025-5000", "CVE-2025-6000")),
+        entry("b", cves=("CVE-2026-1000",)),
+    )
+
+    page = client.get("/vulnerabilities/CVE-2025-5000").text
+
+    chips = [a["href"] for a in Markup(page).all("a") if a.get("class") == "chip"]
+    assert chips == ["/vulnerabilities/CVE-2026-1000", "/vulnerabilities/CVE-2025-6000"]
+    assert '<p class="summary">1 item names it. Links open in a new tab.</p>' in page
+
+
+def test_a_cve_named_very_often_shows_its_newest_items(app: FastAPI, client: Browser) -> None:
+    add_items(app, *(entry(str(n), minutes_ago=n, cves=("CVE-2026-1000",)) for n in range(1, 206)))
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert page.count('<li class="item">') == 200
+    assert "https://news.example/200" in page
+    assert "https://news.example/201" not in page
+    assert (
+        '<p class="summary">The newest 200 of 205 items that name it. Links open in a new tab.</p>'
+    ) in page
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/vulnerabilities/CVE-2026-9999",  # an id that no item names
+        "/vulnerabilities/cve-2026-1000",
+        "/vulnerabilities/CVE-2026-100",
+        "/vulnerabilities/CVE-2026-1000/",
+        "/vulnerabilities/CVE-2026-1000/extra",
+        "/vulnerabilities/",
+        "/vulnerabilities/%25",
+        "/vulnerabilities/' OR '1'='1",
+        "/vulnerabilities/<script>alert(1)</script>",
+    ],
+)
+def test_a_cve_that_no_item_names_has_no_page(path: str, app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    response = client.get(path)
+
+    assert response.status_code == 404
+    assert "<title>Not found - Threat Feed Aggregator</title>" in response.text
+    assert "alert" not in response.text
+    assert "CVE-2026" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/vulnerabilities", "/vulnerabilities/CVE-2026-1000"])
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_the_pages_about_cves_are_only_read(
+    method: str, path: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    assert client.request(method, path).status_code == 405
+
+
 # Keyboard
 
 
@@ -442,6 +787,25 @@ def test_the_page_offers_keys_that_only_the_script_switches_on(
         "<kbd>o</kbd> open.</p>"
     ) in page
     assert '<script src="/static/app.js" defer></script>' in page
+
+
+@pytest.mark.parametrize("path", ["/vulnerabilities", "/vulnerabilities/CVE-2026-1000"])
+def test_the_pages_about_cves_offer_the_same_keys(path: str, app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    page = client.get(path).text
+
+    assert (
+        '<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, '
+        "<kbd>o</kbd> open.</p>"
+    ) in page
+    assert '<script src="/static/app.js" defer></script>' in page
+
+
+def test_the_keys_move_through_items_and_through_cves(client: Browser) -> None:
+    script = client.get("/static/app.js").text
+
+    assert '".item-title a, .cve-title a"' in script
 
 
 def test_the_script_is_small_and_only_moves_the_focus(client: Browser) -> None:
@@ -472,9 +836,24 @@ def test_styles_and_scripts_stay_within_the_budget() -> None:
 
 
 @pytest.mark.parametrize(
-    "path", ["/", "/health", "/static/app.css", "/no-such-page", "/static/no-such-file", "/docs"]
+    "path",
+    [
+        "/",
+        "/vulnerabilities",
+        "/vulnerabilities/CVE-2026-1000",
+        "/vulnerabilities/CVE-2026-9999",
+        "/health",
+        "/static/app.css",
+        "/no-such-page",
+        "/static/no-such-file",
+        "/docs",
+    ],
 )
-def test_every_response_carries_the_security_headers(path: str, client: Browser) -> None:
+def test_every_response_carries_the_security_headers(
+    path: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
     response = client.get(path)
 
     assert {name: response.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
@@ -488,10 +867,15 @@ def test_a_refused_request_carries_the_security_headers_too(client: Browser) -> 
         assert {name: response.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
 
 
-@pytest.mark.parametrize("path", ["/", "/health", "/no-such-page"])
+@pytest.mark.parametrize(
+    "path",
+    ["/", "/vulnerabilities", "/vulnerabilities/CVE-2026-1000", "/health", "/no-such-page"],
+)
 def test_pages_are_not_kept_by_the_browser_or_anything_in_between(
-    path: str, client: Browser
+    path: str, app: FastAPI, client: Browser
 ) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
     assert client.get(path).headers["cache-control"] == "no-store"
 
 

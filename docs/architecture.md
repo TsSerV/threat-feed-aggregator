@@ -197,10 +197,10 @@ Changing the profile re-scores stored items on the next worker cycle.
 |---|---|
 | **Today** (default) | Priority group first, then the feed of the last 24 hours, newest first, clusters collapsed into one row with "+N sources". The last 24 hours and not the calendar day: in the morning that is everything since yesterday morning, wherever the reader is. At most 200 items; the page says so when it leaves some out. |
 | **Feed** | Any day or range. Filters: category, source, tag, "matches my stack", unread, bookmarked, text search over titles and excerpts. |
-| **Vulnerabilities** | CVE cards: CVSS, EPSS, KEV status and date, affected profile products, every article that mentions the CVE. |
+| **Vulnerabilities** | The CVEs that an item of the last 7 days names, the one named last first, at most 100. Each shows how many items name it and the newest three of them. A CVE has a page of its own, with every item that names it, however old, and a link to its public record at cve.org. A CVE that no stored item names has no page. Cards will carry CVSS, EPSS, KEV status and date, and the affected profile products as each of these arrives. |
 | **Sources** | Health: last successful poll, failure count, items in the last 7 days. |
 
-An item row shows title, source, age, category, reason chips, CVE chips. Activating it opens the original article in a new tab; the dashboard never embeds or proxies third-party content.
+An item row shows title, source, age, category, reason chips, CVE chips. Activating it opens the original article in a new tab; the dashboard never embeds or proxies third-party content. The CVE chips are the first three CVEs the item names, in the order it names them, with a count of the rest; each leads to the page of its CVE.
 
 ### UI/UX rules
 

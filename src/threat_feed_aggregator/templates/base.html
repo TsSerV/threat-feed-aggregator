@@ -13,6 +13,12 @@
 <a class="skip" href="#main">Skip to content</a>
 <header>
 <p class="brand"><a href="/">Threat Feed Aggregator</a></p>
+<nav aria-label="Views">
+<ul class="views">
+<li><a href="/"{% if view == "today" %} aria-current="page"{% endif %}>Today</a></li>
+<li><a href="/vulnerabilities"{% if view == "vulnerabilities" %} aria-current="page"{% endif %}>Vulnerabilities</a></li>
+</ul>
+</nav>
 </header>
 <main id="main">
 {% block main %}{% endblock %}
