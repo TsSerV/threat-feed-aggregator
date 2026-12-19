@@ -351,3 +351,30 @@ main > .cve-kev {
 .chip-mark {
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
+
+.cve-epss {
+  margin: 0.125rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+h1 + .cve-epss {
+  margin-top: -0.5rem;
+}
+
+main > .cve-epss {
+  margin-bottom: 1rem;
+}
+
+/* On a CVE's own page the lines under its id stand together, with room after the last. */
+main > .cve-kev:has(+ .cve-epss) {
+  margin-bottom: 0;
+}
+
+.credit {
+  margin: 2rem 0 0;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.8125rem;
+}

@@ -4,11 +4,19 @@ from datetime import date
 import pytest
 from sqlalchemy import Connection, Engine, func, select
 
+from threat_feed_aggregator import epss
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import KevEntry
+from threat_feed_aggregator.models import EpssScore, KevEntry
 from threat_feed_aggregator.settings import load_settings
-from threat_feed_aggregator.signals import Refused, Replaced, load_kev, replace_kev
+from threat_feed_aggregator.signals import (
+    Refused,
+    Replaced,
+    load_epss,
+    load_kev,
+    replace_epss,
+    replace_kev,
+)
 
 ADDED = date(2026, 12, 1)
 
@@ -222,3 +230,141 @@ def test_the_entries_of_many_cves_are_read_at_once(connection: Connection) -> No
     found = load_kev(connection, {f"CVE-2026-{number}" for number in range(500, 2500)})
 
     assert len(found) == 1500
+
+
+# EPSS scores
+
+
+def scores(*rows: tuple[int, float, float]) -> epss.Scores:
+    """A checked file that scores CVE-2026-<number> for each row."""
+    lines = [f"CVE-2026-{number},{score},{percentile}" for number, score, percentile in rows]
+    return epss.parse(("cve,epss,percentile\n" + "\n".join(lines) + "\n").encode())
+
+
+def scored(*numbers: int) -> epss.Scores:
+    return scores(*((number, 0.5, 0.5) for number in numbers))
+
+
+def stored_scores(connection: Connection) -> list[tuple[str, float, float]]:
+    rows = connection.execute(select(EpssScore).order_by(EpssScore.cve_id))
+    return [(row.cve_id, row.epss, row.percentile) for row in rows]
+
+
+def test_the_scores_are_stored_as_they_were_read(connection: Connection) -> None:
+    replace_epss(
+        connection, scores((1000, 0.04753, 0.92303), (2000, 0.99999, 1.0), (3000, 0, 4e-05))
+    )
+
+    assert stored_scores(connection) == [
+        ("CVE-2026-1000", 0.04753, 0.92303),
+        ("CVE-2026-2000", 0.99999, 1.0),
+        ("CVE-2026-3000", 0.0, 0.00004),
+    ]
+
+
+def test_a_new_file_takes_the_place_of_the_old_scores(connection: Connection) -> None:
+    replace_epss(connection, scored(*range(1000, 1020)))
+
+    # One CVE lost its score, one score changed and two CVEs are new.
+    new = [
+        (1001, 0.9, 0.99),
+        *((n, 0.5, 0.5) for n in range(1002, 1020)),
+        (2000, 0.1, 0.2),
+        (2001, 0.1, 0.2),
+    ]
+    replace_epss(connection, scores(*new))
+
+    found = dict(
+        (cve_id, (score, percentile)) for cve_id, score, percentile in stored_scores(connection)
+    )
+    assert len(found) == 21
+    assert "CVE-2026-1000" not in found
+    assert found["CVE-2026-1001"] == (0.9, 0.99)
+    assert found["CVE-2026-1002"] == (0.5, 0.5)
+    assert found["CVE-2026-2001"] == (0.1, 0.2)
+
+
+def test_a_cve_scored_twice_in_one_file_keeps_its_first_score(connection: Connection) -> None:
+    replace_epss(connection, scores((1000, 0.1, 0.2), (2000, 0.5, 0.5), (1000, 0.9, 0.99)))
+
+    assert stored_scores(connection) == [("CVE-2026-1000", 0.1, 0.2), ("CVE-2026-2000", 0.5, 0.5)]
+
+
+def test_a_file_that_is_a_tenth_shorter_than_what_is_stored_is_stored(
+    connection: Connection,
+) -> None:
+    replace_epss(connection, scored(*range(1000, 1100)))
+
+    replace_epss(connection, scored(*range(1010, 1100)))
+
+    assert len(stored_scores(connection)) == 90
+
+
+def test_a_file_that_is_more_than_a_tenth_shorter_is_refused(connection: Connection) -> None:
+    # The number of scored CVEs only grows. A file this much shorter was cut off, and
+    # storing it would take the score from every CVE that is missing.
+    replace_epss(connection, scored(*range(1000, 1100)))
+
+    with pytest.raises(Refused) as refused:
+        replace_epss(connection, scored(*range(1000, 1089)))
+
+    assert str(refused.value) == "the file has 89 scores where 100 are stored"
+    assert len(stored_scores(connection)) == 100
+
+
+def test_the_first_file_is_stored_whatever_its_size(connection: Connection) -> None:
+    replace_epss(connection, scored(1000))
+
+    assert stored_scores(connection) == [("CVE-2026-1000", 0.5, 0.5)]
+
+
+def test_a_file_of_many_scores_is_stored_whole(connection: Connection) -> None:
+    # More than one batch, and a last batch that is not full.
+    replace_epss(connection, scored(*range(10_000, 55_001)))
+
+    assert connection.scalar(select(func.count()).select_from(EpssScore)) == 45_001
+    assert connection.scalar(select(func.min(EpssScore.cve_id))) == "CVE-2026-10000"
+    assert connection.scalar(select(func.max(EpssScore.cve_id))) == "CVE-2026-55000"
+
+
+def test_replacing_the_scores_is_part_of_the_callers_transaction(engine: Engine) -> None:
+    with engine.begin() as connection:
+        replace_epss(connection, scored(*range(1000, 1020)))
+
+    with engine.connect() as connection:
+        replace_epss(connection, scored(*range(1001, 1025)))
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert [row[0] for row in stored_scores(connection)] == [
+            f"CVE-2026-{number}" for number in range(1000, 1020)
+        ]
+
+
+def test_a_reader_never_sees_the_scores_half_replaced(engine: Engine) -> None:
+    with engine.begin() as connection:
+        replace_epss(connection, scored(*range(1000, 1100)))
+
+    with engine.connect() as writer, engine.connect() as reader:
+        replace_epss(writer, scored(*range(1005, 1110)))
+        assert len(stored_scores(reader)) == 100
+        reader.rollback()
+        writer.commit()
+        assert len(stored_scores(reader)) == 105
+
+
+def test_the_scores_of_the_cves_asked_for_are_read(connection: Connection) -> None:
+    replace_epss(connection, scores((1000, 0.04753, 0.92303), (2000, 0.5, 0.5), (3000, 0.9, 0.99)))
+
+    found = load_epss(connection, ["CVE-2026-1000", "CVE-2026-3000", "CVE-2026-9999"])
+
+    # A CVE without a score is not in the answer.
+    assert found.keys() == {"CVE-2026-1000", "CVE-2026-3000"}
+    first = found["CVE-2026-1000"]
+    assert (first.cve_id, first.epss, first.percentile) == ("CVE-2026-1000", 0.04753, 0.92303)
+
+
+def test_the_scores_of_no_cves_are_none(connection: Connection) -> None:
+    replace_epss(connection, scored(1000))
+
+    assert load_epss(connection, []) == {}

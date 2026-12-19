@@ -3,8 +3,9 @@
 # While it runs it reads the file again every half a minute, so a change needs no restart.
 #
 #   id            your name for the source: lower-case letters, digits and hyphens. Unique.
-#   adapter       how the source is read. This release has rss, for RSS and Atom feeds, and
-#                 kev_json, for the CISA catalog of Known Exploited Vulnerabilities.
+#   adapter       how the source is read. This release has rss, for RSS and Atom feeds,
+#                 kev_json, for the CISA catalog of Known Exploited Vulnerabilities, and
+#                 epss_csv, for the daily file of EPSS scores from FIRST.
 #   url           an https address, without a user name or a password.
 #   category      gov, news, analysis, postmortem or vendor for a feed. vuln-data for a source
 #                 that gives no articles and says something about CVEs instead.
@@ -16,6 +17,15 @@
   category: vuln-data
   enabled: true
   poll_minutes: 60
+
+# FIRST publishes one file a day, at about 13:30 UTC. A poll that finds the same file again
+# costs two short requests.
+- id: first-epss
+  adapter: epss_csv
+  url: https://epss.empiricalsecurity.com/epss_scores-current.csv.gz
+  category: vuln-data
+  enabled: true
+  poll_minutes: 120
 
 - id: bleepingcomputer
   adapter: rss

@@ -34,12 +34,12 @@ type SourceId = Annotated[
 
 # Only the adapters this release has. Any other name is rejected, so that a source cannot sit
 # in the file and never be polled.
-type Adapter = Literal["rss", "kev_json"]
+type Adapter = Literal["rss", "kev_json", "epss_csv"]
 type Category = Literal["vuln-data", "gov", "news", "analysis", "postmortem", "vendor"]
 # What a source gives: items for the dashboard to list, or signals about CVEs.
 type Kind = Literal["items", "signals"]
 
-KINDS: dict[str, Kind] = {"rss": "items", "kev_json": "signals"}
+KINDS: dict[str, Kind] = {"rss": "items", "kev_json": "signals", "epss_csv": "signals"}
 # The category of every source that gives signals, and of no source that gives items: an
 # item of this category would be an article filed under data.
 SIGNALS_CATEGORY = "vuln-data"

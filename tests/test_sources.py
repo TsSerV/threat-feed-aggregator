@@ -69,6 +69,16 @@ def test_the_example_file_is_valid() -> None:
 
     assert sources
     assert any(source.enabled for source in sources)
+    [scores] = [source for source in sources if source.adapter == "epss_csv"]
+    assert (scores.id, scores.category, scores.enabled, scores.kind) == (
+        "first-epss",
+        "vuln-data",
+        True,
+        "signals",
+    )
+    # The address the file is at since 2025. The older one redirects to another site, which
+    # the fetcher refuses.
+    assert str(scores.url) == "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
     [kev] = [source for source in sources if source.adapter == "kev_json"]
     assert (kev.id, kev.category, kev.enabled) == ("cisa-kev", "vuln-data", True)
     assert str(kev.url) == (
@@ -87,6 +97,7 @@ def test_the_example_file_is_valid() -> None:
         ("adapter: rss", "adapter: nvd_api", "adapter"),
         # An adapter and a category that do not go together.
         ("adapter: rss", "adapter: kev_json", "category"),
+        ("adapter: rss", "adapter: epss_csv", "category"),
         ("category: gov", "category: vuln-data", "category"),
         ("category: gov", "category: blog", "category"),
         ("url: https://", "url: http://", "url"),
@@ -119,6 +130,7 @@ def test_an_unknown_adapter_is_answered_with_the_known_ones(tmp_path: Path) -> N
 
     assert "'rss'" in error.problems[0]
     assert "'kev_json'" in error.problems[0]
+    assert "'epss_csv'" in error.problems[0]
 
 
 KEV = """\

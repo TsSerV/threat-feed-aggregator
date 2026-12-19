@@ -103,7 +103,7 @@ A source gives one of two things. A feed gives items, which the dashboard lists.
 | `rss` (RSS and Atom) | News, blogs, CERT feeds, AWS bulletins, MSRC feed, Chrome Releases | First release |
 | `kev_json` | CISA Known Exploited Vulnerabilities catalog: one JSON document with every entry | First release |
 | `nvd_api` | NVD CVE API 2.0, incremental by last-modified window | First release |
-| `epss_csv` | FIRST EPSS daily scores (enrichment only) | First release |
+| `epss_csv` | FIRST EPSS daily scores: one CSV file packed with gzip, with a score for every CVE that has one, more than 400,000 | First release |
 | `msrc_cvrf` | Microsoft per-release detail | Later |
 | `html_list` | Pages without a feed, such as Apple security releases | Later |
 
@@ -113,7 +113,7 @@ The catalog ships in `config.example/sources.yaml`. Every entry can be switched 
 
 | Category | Sources | Notes |
 |---|---|---|
-| `vuln-data` | CISA KEV, NVD, EPSS | NVD works without a key at 5 requests per 30 seconds; a free key raises the limit to 50. EPSS is read from the daily file. |
+| `vuln-data` | CISA KEV, NVD, EPSS | NVD works without a key at 5 requests per 30 seconds; a free key raises the limit to 50. EPSS is read from the daily file, which FIRST publishes at about 13:30 UTC; a poll that finds the same file again costs two short requests. |
 | `gov` | CERT-UA, NCSC UK | |
 | `news` | BleepingComputer, The Record, SecurityWeek, KrebsOnSecurity | |
 | `analysis` | Vendor and research blogs, for example Google Project Zero, Cisco Talos, Unit 42, The DFIR Report | Opt-in |
@@ -130,6 +130,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 |---|---|
 | `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` |
 | `kev_entries` | `cve_id`, `date_added`, `name`, `ransomware` - the CISA catalog of Known Exploited Vulnerabilities as the last read gave it. The table is the catalog: a new one takes its place whole, in one transaction, so an entry that CISA takes out is gone. |
+| `epss_scores` | `cve_id`, `epss`, `percentile` - the EPSS score of every CVE that has one, as the last file of FIRST gave it, whether an item names the CVE or not: a CVE named for the first time has its score at once, and not after the next daily file. A new file takes the place of the stored scores whole, in one transaction. The table has no row id of its own (`WITHOUT ROWID`), which keeps its 430,000 rows in 17 MB where they would take 27. |
 | `item_cves` | `item_id`, `cve_id`, `position` - which item names which CVE, for the per-CVE view and for re-scoring. `position` is the order in which the item names them, the title first: the whole text is not stored, so the order could not be worked out later. Rows go when their item goes. |
 | `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at`, `kind` - `kind` is what the source gives, `items` or `signals`. The sources file is the worker's alone, so this is how the dashboard tells a feed that was read from a catalog that was read. |
 | `users` | `id`, `username`, `password_hash` (single row) |
@@ -139,8 +140,9 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 - Indexes on `items(published_at)`, `items(score)`, `items(cluster_id)`.
 - Times are stored in UTC. `published_at` falls back to `first_seen_at` when a source gives no usable date, or one in the future, so every item has a place in the order and none can hold the top by its date.
 - `tfa migrate` applies all pending migrations in one transaction, so a failed upgrade leaves the database as it was. There are no downgrades: to go back, restore the backup taken before the upgrade.
-- What is known about a CVE comes from several sources, and each source has a table of its own, keyed by `cve_id` (ADR-002). `kev_entries` is the first; the tables for EPSS scores and NVD records arrive with their adapters. No table lists "all CVEs": a view joins the mentions of a CVE with whatever each source says about it.
+- What is known about a CVE comes from several sources, and each source has a table of its own, keyed by `cve_id` (ADR-002). `kev_entries` and `epss_scores` are there; the table for NVD records arrives with its adapter. No table lists "all CVEs": a view joins the mentions of a CVE with whatever each source says about it.
 - Retention: `worker` deletes items older than 180 days (bookmarked items are kept); the tables of vulnerability data are kept.
+- Size: the EPSS scores are most of the database, about 17 MB, and SQLite's write-ahead log grows to the same size while a new file replaces them. Count on 35 MB for them in the data volume.
 - Only title, link and a short excerpt are stored. Full article text is never stored or redistributed. Raw feed payloads are not kept.
 
 ---
@@ -200,7 +202,7 @@ Changing the profile re-scores stored items on the next worker cycle.
 |---|---|
 | **Today** (default) | Priority group first, then the feed of the last 24 hours, newest first, clusters collapsed into one row with "+N sources". The last 24 hours and not the calendar day: in the morning that is everything since yesterday morning, wherever the reader is. At most 200 items; the page says so when it leaves some out. |
 | **Feed** | Any day or range. Filters: category, source, tag, "matches my stack", unread, bookmarked, text search over titles and excerpts. |
-| **Vulnerabilities** | The CVEs that an item of the last 7 days names, the one named last first, at most 100. Each shows how many items name it and the newest three of them. A CVE has a page of its own, with every item that names it, however old, and a link to its public record at cve.org. A CVE that no stored item names has no page. A CVE that is in the CISA KEV catalog shows the name CISA gives it, "Known exploited" with the day it was added, and whether ransomware campaigns are known to use it; nothing is said about a CVE that is not in the catalog, since the catalog may not have been read. Cards will carry CVSS, EPSS and the affected profile products as each of these arrives. |
+| **Vulnerabilities** | The CVEs that an item of the last 7 days names, the one named last first, at most 100. Each shows how many items name it and the newest three of them. A CVE has a page of its own, with every item that names it, however old, and a link to its public record at cve.org. A CVE that no stored item names has no page. A CVE that is in the CISA KEV catalog shows the name CISA gives it, "Known exploited" with the day it was added, and whether ransomware campaigns are known to use it; nothing is said about a CVE that is not in the catalog, since the catalog may not have been read. A CVE that has an EPSS score shows it as the estimated chance of exploitation in the next 30 days, in per cent, cut and not rounded, with its percentile among all scored CVEs. The pages about CVEs end with a line that says where this data comes from and links to FIRST, which asks for that. Cards will carry CVSS and the affected profile products as each of these arrives. |
 | **Sources** | Health: last successful poll, failure count, items in the last 7 days. |
 
 An item row shows title, source, age, category, reason chips, CVE chips. Activating it opens the original article in a new tab; the dashboard never embeds or proxies third-party content. The CVE chips are three of the CVEs the item names, with a count of the rest; each leads to the page of its CVE. The ones in the KEV catalog come first and are marked, so the one that matters most is never behind the count; the rest follow in the order the item names them.
@@ -346,11 +348,12 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | Threat | Control |
 |---|---|
 | SSRF, including into the operator's own network | Fetch only registry URLs; `https` only, with the certificate verified. The fetcher resolves the host itself, refuses it if any of its addresses is private, loopback, link-local, multicast or otherwise not public (cloud metadata addresses included), and connects to an address that passed, so a second DNS answer cannot send it elsewhere. Redirects are followed by hand and checked the same way: `https` only, to the same host or a parent or sub-domain of it, at most 3. A host on a private network cannot be allowed yet. Proxy settings from the environment are ignored, and no cookie is kept or sent. Article links found inside feeds are never fetched. |
-| Oversized or slow responses | 5 MB cap on the body, which also holds for a compressed body after decompression; 5 s to connect and 20 s for the whole fetch, name lookup included; max 200 entries per poll, bounded concurrency. |
+| Oversized or slow responses | 5 MB cap on the body, which also holds for a compressed body after decompression; 5 s to connect and 20 s for the whole fetch, name lookup included; max 200 entries per poll, bounded concurrency. One adapter has limits of its own, set in the code and not in the sources file: the file of EPSS scores may be 32 MB and take 60 s, because it is 3 MB packed and 13 MB when a server has it unpacked on the way. |
+| A small file that unpacks into a very large one | The EPSS file is a gzip file, and the adapter unpacks it itself. Unpacking stops at 64 MB, five times the real file, however much the file claims to hold; a file that is cut short, damaged, or followed by more data is refused. At most 20 lines may stand before the names of the columns and 2,000,000 after them, empty lines included, so a file of millions of short lines is not read to its end. |
 | XML attacks (XXE, entity expansion) | One parser for all XML. It refuses any document with a DOCTYPE, so no entity can be declared, expanded or fetched, and it caps the depth and the size of the tree it builds. |
-| A broken or forged file of vulnerability data | A file is checked before any of it is stored: the KEV catalog must hold as many entries as it says, at most a tenth of them may be unreadable, and each entry needs a CVE id in the stored form and a date. A catalog that lost more than a tenth of the stored entries is refused and the stored one stays, because storing it would take the mark from vulnerabilities that are still exploited. Names are stored as plain text. Nesting too deep for the JSON reader is an error of that source, not a crash. |
+| A broken or forged file of vulnerability data | A file is checked before any of it is stored: the KEV catalog must hold as many entries as it says, at most a tenth of them may be unreadable, and each entry needs a CVE id in the stored form and a date. A catalog that lost more than a tenth of the stored entries is refused and the stored one stays, because storing it would take the mark from vulnerabilities that are still exploited. Names are stored as plain text. Nesting too deep for the JSON reader is an error of that source, not a crash. The EPSS file must name its three columns, at most one row in a hundred may be unreadable, and a number must be written as a plain decimal from 0 to 1; a file with more than a tenth fewer scores than are stored is refused. |
 | Poisoned content steering ranking | Source tiers; muted keywords; reasons shown for every item. |
-| A failing source blocking others | Per-source timeout and failure counter. The wait before the next attempt doubles with each failure in a row, up to a day. At most 4 sources are fetched at once, and an error in one never stops the others. |
+| A failing source blocking others | Per-source timeout and failure counter. The wait before the next attempt doubles with each failure in a row, up to a day. At most 4 sources are fetched at once, and an error in one never stops the others. Checking and storing the EPSS file takes the worker about 3 s, during which it does nothing else, so that source is polled when the other polls of the cycle are over: no fetch is in flight that could run into its time limit meanwhile. |
 
 ### Dashboard (`web`)
 

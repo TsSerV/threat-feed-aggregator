@@ -75,7 +75,7 @@ def test_an_entry_goes_from_the_feed_to_the_page(
     asked: list[str | None] = []
 
     async def fetch(
-        url: str, *, etag: str | None = None, last_modified: str | None = None
+        url: str, *, etag: str | None = None, last_modified: str | None = None, **_limits: object
     ) -> Fetched | NotModified:
         assert url == "https://news.example/feed"
         asked.append(etag)

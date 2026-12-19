@@ -16,13 +16,13 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from sqlalchemy import Connection, Engine
 
-from threat_feed_aggregator import kev, rss
+from threat_feed_aggregator import epss, kev, rss
 from threat_feed_aggregator.database import create_database_engine
-from threat_feed_aggregator.fetcher import FetchError, NotModified, fetch
+from threat_feed_aggregator.fetcher import DEFAULT_LIMITS, FetchError, Limits, NotModified, fetch
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import normalise
 from threat_feed_aggregator.settings import Settings
-from threat_feed_aggregator.signals import Refused, replace_kev
+from threat_feed_aggregator.signals import Refused, replace_epss, replace_kev
 from threat_feed_aggregator.sources import Source, SourcesError, load_sources
 from threat_feed_aggregator.store import load_source_states, save_source_state, store_entries
 
@@ -43,18 +43,18 @@ HEARTBEAT_MAX_AGE = 90
 
 # What a source can do wrong without it being a fault of this program. Each says why in
 # words that are safe to log.
-SOURCE_ERRORS = (FetchError, rss.FeedError, kev.KevError, Refused)
+SOURCE_ERRORS = (FetchError, rss.FeedError, kev.KevError, epss.EpssError, Refused)
 
 # What a reader hands back: the part of a poll that writes, to run inside the transaction
 # that also saves the state of the source. It returns the counts for the log line.
-type Save = Callable[[Connection], dict[str, int]]
+type Save = Callable[[Connection], dict[str, int | str]]
 
 
 def _read_feed(body: bytes, source: Source, now: datetime) -> Save:
     entries = rss.parse(body)
     clean = [entry for raw in entries if (entry := normalise(raw, now=now)) is not None]
 
-    def save(connection: Connection) -> dict[str, int]:
+    def save(connection: Connection) -> dict[str, int | str]:
         new = store_entries(connection, source, clean, now=now)
         return {"read": len(entries), "dropped": len(entries) - len(clean), "new": new}
 
@@ -64,7 +64,7 @@ def _read_feed(body: bytes, source: Source, now: datetime) -> Save:
 def _read_kev(body: bytes, _source: Source, _now: datetime) -> Save:
     catalog = kev.parse(body)
 
-    def save(connection: Connection) -> dict[str, int]:
+    def save(connection: Connection) -> dict[str, int | str]:
         change = replace_kev(connection, catalog.entries)
         return {
             "read": len(catalog.entries),
@@ -76,10 +76,36 @@ def _read_kev(body: bytes, _source: Source, _now: datetime) -> Save:
     return save
 
 
+def _read_epss(body: bytes, _source: Source, _now: datetime) -> Save:
+    scores = epss.parse(body)
+
+    def save(connection: Connection) -> dict[str, int | str]:
+        replace_epss(connection, scores)
+        counts: dict[str, int | str] = {"read": scores.count, "skipped": scores.skipped}
+        if scores.score_date is not None:
+            counts["score_date"] = scores.score_date.isoformat()
+        return counts
+
+    return save
+
+
 # Reading happens before the transaction opens, so nothing is held while a document is parsed.
 READERS: dict[str, Callable[[bytes, Source, datetime], Save]] = {
     "rss": _read_feed,
     "kev_json": _read_kev,
+    "epss_csv": _read_epss,
+}
+
+# The adapters whose document takes seconds to check and store. That work holds the loop, and
+# a fetch that is in flight meanwhile would run into its time limit, so a source of this
+# kind is polled when the other polls of the cycle are over, and one at a time.
+POLLED_ALONE = frozenset({"epss_csv"})
+
+# What a fetch may take, for the adapters whose document is larger than a feed may be. The
+# file of EPSS scores is 3 MB packed in 2026, and 13 MB when a server has it unpacked on the
+# way, where the limit holds for what comes out.
+LIMITS: dict[str, Limits] = {
+    "epss_csv": Limits(max_bytes=32 * 1024 * 1024, total_seconds=60.0),
 }
 
 
@@ -162,7 +188,10 @@ def _count(sources: Sequence[Source]) -> dict[str, int]:
 
 
 async def run_cycle(engine: Engine, sources: Sequence[Source], *, now: datetime) -> None:
-    """Poll every enabled source that is due at `now`, a few at a time."""
+    """Poll every enabled source that is due at `now`, a few at a time.
+
+    The sources whose document is large come last, one by one: see POLLED_ALONE.
+    """
     with engine.connect() as connection:
         states = load_source_states(connection)
     limit = asyncio.Semaphore(MAX_CONCURRENT)
@@ -172,7 +201,12 @@ async def run_cycle(engine: Engine, sources: Sequence[Source], *, now: datetime)
             await poll(engine, source, states.get(source.id), now=now)
 
     due = [source for source in sources if source.enabled and _is_due(states.get(source.id), now)]
-    await asyncio.gather(*map(poll_in_turn, due))
+    await asyncio.gather(
+        *(poll_in_turn(source) for source in due if source.adapter not in POLLED_ALONE)
+    )
+    for source in due:
+        if source.adapter in POLLED_ALONE:
+            await poll(engine, source, states.get(source.id), now=now)
 
 
 def _is_due(state: SourceState | None, now: datetime) -> bool:
@@ -184,7 +218,10 @@ async def poll(engine: Engine, source: Source, state: SourceState | None, *, now
     previous = state or SourceState(source_id=source.id, consecutive_failures=0)
     try:
         fetched = await fetch(
-            str(source.url), etag=previous.etag, last_modified=previous.last_modified
+            str(source.url),
+            etag=previous.etag,
+            last_modified=previous.last_modified,
+            limits=LIMITS.get(source.adapter, DEFAULT_LIMITS),
         )
         if isinstance(fetched, NotModified):
             save: Save = _save_nothing
@@ -222,7 +259,7 @@ async def poll(engine: Engine, source: Source, state: SourceState | None, *, now
     )
 
 
-def _save_nothing(_connection: Connection) -> dict[str, int]:
+def _save_nothing(_connection: Connection) -> dict[str, int | str]:
     """For a source that has not changed since it was last read: there is nothing to count."""
     return {}
 
