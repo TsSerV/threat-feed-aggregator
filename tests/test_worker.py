@@ -16,7 +16,7 @@ from sqlalchemy import Engine, select
 from threat_feed_aggregator import worker
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.fetcher import Fetched, FetchError, NotModified
-from threat_feed_aggregator.models import Item, SourceState
+from threat_feed_aggregator.models import Item, ItemCve, SourceState
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.sources import Source, SourcesError
 from threat_feed_aggregator.store import load_source_states, save_source_state
@@ -133,6 +133,24 @@ def remember(engine: Engine, name: str = "alpha", **fields: object) -> None:
 def links(engine: Engine) -> list[str]:
     with engine.connect() as connection:
         return list(connection.scalars(select(Item.url).order_by(Item.url)))
+
+
+def mentions(engine: Engine) -> list[tuple[str, str]]:
+    """Each mention as the item's address and the CVE, in the order an item names them."""
+    query = (
+        select(Item.url, ItemCve.cve_id)
+        .join(ItemCve, ItemCve.item_id == Item.id)
+        .order_by(Item.url, ItemCve.position)
+    )
+    with engine.connect() as connection:
+        return [(row.url, row.cve_id) for row in connection.execute(query)]
+
+
+CVE_FEED = b"""<rss><channel>
+<item><title>Patch for CVE-2026-2000 is out</title><link>https://example.com/patch</link>
+<description>&lt;p&gt;It also fixes &lt;b&gt;cve-2026-1000&lt;/b&gt;.&lt;/p&gt;</description></item>
+<item><title>A quiet week</title><link>https://example.com/quiet</link></item>
+</channel></rss>"""
 
 
 def events(logs: Logs, name: str) -> Logs:
@@ -430,9 +448,24 @@ def test_an_unexpected_error_is_a_failure_of_that_source_with_a_traceback(
     assert failed["reason"] == "unexpected error"
 
 
+def test_the_cves_that_an_entry_names_are_stored_with_its_item(
+    engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["alpha"] = CVE_FEED
+
+    cycle(engine, source())
+
+    assert links(engine) == ["https://example.com/patch", "https://example.com/quiet"]
+    assert mentions(engine) == [
+        ("https://example.com/patch", "CVE-2026-2000"),
+        ("https://example.com/patch", "CVE-2026-1000"),
+    ]
+
+
 def test_items_and_state_are_saved_together_or_not_at_all(
     engine: Engine, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    feeds.answers["alpha"] = CVE_FEED
     saved: list[SourceState] = []
 
     def fail_once(connection: Any, state: SourceState) -> None:
@@ -446,6 +479,7 @@ def test_items_and_state_are_saved_together_or_not_at_all(
     cycle(engine, source())
 
     assert links(engine) == []
+    assert mentions(engine) == []
     assert states(engine)["alpha"].consecutive_failures == 1
 
 

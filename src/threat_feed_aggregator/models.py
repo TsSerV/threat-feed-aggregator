@@ -6,7 +6,7 @@ A column or table is added, with its migration, together with the code that uses
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 
-from sqlalchemy import DateTime, Dialect, MetaData, String, TypeDecorator
+from sqlalchemy import DateTime, Dialect, ForeignKey, MetaData, String, TypeDecorator
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -56,6 +56,22 @@ class Item(Base):
     # When the source gives no usable date, the time the item was first seen.
     published_at: Mapped[datetime] = mapped_column(index=True)
     first_seen_at: Mapped[datetime]
+
+
+class ItemCve(Base):
+    """An item names a CVE in its title or its text. One row for each pair."""
+
+    __tablename__ = "item_cves"
+
+    # The mentions go when their item goes.
+    item_id: Mapped[str] = mapped_column(
+        ForeignKey("items.id", ondelete="CASCADE"), primary_key=True
+    )
+    # In the one form that cve.find gives. Indexed, for the items that name one CVE.
+    cve_id: Mapped[str] = mapped_column(String(28), primary_key=True, index=True)
+    # Its place among the CVEs of the item, from 0, in the order the item names them: the
+    # title first. The whole text is not stored, so this order cannot be worked out later.
+    position: Mapped[int]
 
 
 class SourceState(Base):

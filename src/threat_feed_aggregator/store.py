@@ -2,7 +2,8 @@
 
 An item's id is the SHA-256 of its canonical link, and the id is the primary key. So an entry
 that is already there, from this source or from another, conflicts with the stored one and is
-left out. The first copy stays as it was: a later edit of the title does not reach it.
+left out. The first copy stays as it was: a later edit of the title does not reach it, and
+neither does a CVE that only the later copy names.
 """
 
 import hashlib
@@ -12,7 +13,7 @@ from datetime import datetime
 from sqlalchemy import Connection, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from threat_feed_aggregator.models import Item, SourceState
+from threat_feed_aggregator.models import Item, ItemCve, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.sources import Source
 
@@ -25,7 +26,8 @@ def item_id(url: str) -> str:
 def store_entries(
     connection: Connection, source: Source, entries: Sequence[CleanEntry], *, now: datetime
 ) -> int:
-    """Store the entries that are not stored yet, and return how many those were.
+    """Store the entries that are not stored yet, with the CVEs they name, and return how many
+    those were.
 
     Nothing is committed here: the caller decides what else belongs to the same transaction.
     """
@@ -47,7 +49,21 @@ def store_entries(
     # One statement decides what is new, also among the entries of this batch, so no other
     # writer can slip in between a check and an insert.
     statement = insert(Item).on_conflict_do_nothing(index_elements=[Item.id]).returning(Item.id)
-    return len(connection.execute(statement, rows).all())
+    new = connection.scalars(statement, rows).all()
+
+    # Of two copies in one batch the first was stored, so the first gives the mentions.
+    named: dict[str, tuple[str, ...]] = {}
+    for entry in entries:
+        named.setdefault(item_id(entry.url), entry.cves)
+    mentions = [
+        {"item_id": new_id, "cve_id": cve_id, "position": position}
+        # A dict keeps each id once, in the order the entry names them.
+        for new_id in new
+        for position, cve_id in enumerate(dict.fromkeys(named[new_id]))
+    ]
+    if mentions:
+        connection.execute(insert(ItemCve), mentions)
+    return len(new)
 
 
 def load_source_states(connection: Connection) -> dict[str, SourceState]:

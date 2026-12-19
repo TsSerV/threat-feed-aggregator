@@ -6,7 +6,8 @@ Everything in an entry comes from a server that is not trusted. After this step:
   characters and nothing invisible that changes how the text reads;
 - the link is an https address of a public site, in one canonical form, so that the same
   article is recognised when it comes back with another tracking tag;
-- the date is present and not in the future.
+- the date is present and not in the future;
+- the CVE ids that the title and the text name are listed, each in one form.
 
 Nothing here makes a string safe to put into HTML as it is: templates still escape it.
 """
@@ -20,13 +21,14 @@ from urllib.parse import unquote_plus
 
 from pydantic_core import Url
 
+from threat_feed_aggregator import cve
 from threat_feed_aggregator.rss import Entry
 
 MAX_TITLE = 300
 MAX_EXCERPT = 500
 MAX_URL = 2000
-# How much of a raw text is looked at. A summary can be a whole article with its markup, and
-# the excerpt needs only the start of it.
+# How much of a raw text is looked at. A summary can be a whole article with its markup. The
+# excerpt needs only the start of it, and CVE ids are looked for in this much and no further.
 MAX_RAW = 20_000
 
 # Elements that do not end a word: "CVE-<b>2026</b>-1234" is one word. Any other element
@@ -62,6 +64,8 @@ class CleanEntry:
     url: str
     excerpt: str
     published_at: datetime
+    # The CVE ids that the title and the text name, in the order they first appear.
+    cves: tuple[str, ...] = ()
 
 
 def normalise(entry: Entry, *, now: datetime) -> CleanEntry | None:
@@ -71,26 +75,34 @@ def normalise(entry: Entry, *, now: datetime) -> CleanEntry | None:
     url = canonical_url(entry.url)
     if url is None:
         return None
-    excerpt = plain_text(entry.summary, limit=MAX_EXCERPT)
+    whole_title, whole_text = _clean(entry.title), _clean(entry.summary)
+    excerpt = _truncate(whole_text, MAX_EXCERPT)
     title = (
-        plain_text(entry.title, limit=MAX_TITLE)
+        _truncate(whole_title, MAX_TITLE)
         or plain_text(excerpt, limit=MAX_TITLE)
         # Nothing to read at all: the address without the scheme and the query.
         or plain_text(url.removeprefix("https://").partition("?")[0], limit=MAX_TITLE)
     )
     # A date in the future would keep an entry above newer ones for as long as the feed likes.
     published_at = min(entry.published_at or now, now).astimezone(UTC)
-    return CleanEntry(title=title, url=url, excerpt=excerpt, published_at=published_at)
+    # From the text before it was cut, so an id named late in a long summary is not lost. The
+    # line break keeps the end of the title and the start of the text from reading as one id.
+    cves = cve.find(f"{whole_title}\n{whole_text}")
+    return CleanEntry(title=title, url=url, excerpt=excerpt, published_at=published_at, cves=cves)
 
 
 def plain_text(raw: str, *, limit: int) -> str:
     """Text or HTML as one line of plain text, at most `limit` characters long."""
+    return _truncate(_clean(raw), limit)
+
+
+def _clean(raw: str) -> str:
     extractor = _TextExtractor()
     extractor.feed(raw[:MAX_RAW])
     extractor.close()
     text = unicodedata.normalize("NFC", "".join(extractor.parts))
     text = "".join(char for char in text if _is_shown(char))
-    return _truncate(" ".join(text.split()), limit)
+    return " ".join(text.split())
 
 
 class _TextExtractor(HTMLParser):
