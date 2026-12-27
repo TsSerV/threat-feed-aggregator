@@ -69,6 +69,9 @@ def test_the_example_file_is_valid() -> None:
 
     assert sources
     assert any(source.enabled for source in sources)
+    [nvd] = [source for source in sources if source.adapter == "nvd_api"]
+    assert (nvd.id, nvd.category, nvd.enabled, nvd.kind) == ("nvd", "vuln-data", True, "signals")
+    assert str(nvd.url) == "https://services.nvd.nist.gov/rest/json/cves/2.0"
     [scores] = [source for source in sources if source.adapter == "epss_csv"]
     assert (scores.id, scores.category, scores.enabled, scores.kind) == (
         "first-epss",
@@ -94,7 +97,8 @@ def test_the_example_file_is_valid() -> None:
         ("id: cert-ua", "id: no", "id"),  # YAML reads a bare no as false
         ("id: cert-ua", 'id: "cert-ua\\n"', "id"),
         ("id: cert-ua", f"id: {'a' * 65}", "id"),
-        ("adapter: rss", "adapter: nvd_api", "adapter"),
+        ("adapter: rss", "adapter: msrc_cvrf", "adapter"),
+        ("adapter: rss", "adapter: nvd_api", "category"),
         # An adapter and a category that do not go together.
         ("adapter: rss", "adapter: kev_json", "category"),
         ("adapter: rss", "adapter: epss_csv", "category"),
@@ -131,6 +135,7 @@ def test_an_unknown_adapter_is_answered_with_the_known_ones(tmp_path: Path) -> N
     assert "'rss'" in error.problems[0]
     assert "'kev_json'" in error.problems[0]
     assert "'epss_csv'" in error.problems[0]
+    assert "'nvd_api'" in error.problems[0]
 
 
 KEV = """\
@@ -274,3 +279,33 @@ def test_a_file_that_is_not_text_is_rejected(tmp_path: Path) -> None:
 def test_every_adapter_says_what_it_gives() -> None:
     assert set(KINDS) == set(get_args(Adapter.__value__))
     assert set(KINDS.values()) == {"items", "signals"}
+
+
+NVD = """\
+- id: nvd
+  adapter: nvd_api
+  url: https://services.nvd.nist.gov/rest/json/cves/2.0
+  category: vuln-data
+"""
+
+
+def test_nvd_is_asked_through_one_source(tmp_path: Path) -> None:
+    # Two would ask twice as often as NVD allows one program to.
+    text = (
+        NVD + CERT_UA + NVD.replace("id: nvd", "id: second") + NVD.replace("id: nvd", "id: third")
+    )
+
+    error = rejection(tmp_path, text)
+
+    # Each names the first, which is the one that would be used.
+    assert error.problems == [
+        "source 3 (second) adapter: nvd_api is already the adapter of source 1",
+        "source 4 (third) adapter: nvd_api is already the adapter of source 1",
+    ]
+
+
+def test_one_nvd_source_is_accepted(tmp_path: Path) -> None:
+    nvd, feed = load_sources(write(tmp_path, NVD + CERT_UA))
+
+    assert (nvd.adapter, nvd.kind, nvd.poll_minutes) == ("nvd_api", "signals", 60)
+    assert feed.adapter == "rss"

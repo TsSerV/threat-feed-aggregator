@@ -50,7 +50,15 @@ def test_creating_a_table_is_rolled_back_with_its_transaction(engine: Engine) ->
 def test_migrations_build_what_the_models_describe(settings: Settings, engine: Engine) -> None:
     migrate(settings)
 
-    tables = {"epss_scores", "items", "item_cves", "kev_entries", "nvd_records", "source_state"}
+    tables = {
+        "epss_scores",
+        "items",
+        "item_cves",
+        "kev_entries",
+        "nvd_lookups",
+        "nvd_records",
+        "source_state",
+    }
     assert tables <= set(inspect(engine).get_table_names())
     with engine.connect() as connection:
         assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []

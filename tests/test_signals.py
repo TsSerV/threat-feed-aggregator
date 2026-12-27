@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import Connection, Engine, func, select
@@ -7,18 +7,24 @@ from sqlalchemy import Connection, Engine, func, select
 from threat_feed_aggregator import epss, nvd
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import EpssScore, KevEntry, NvdRecord
+from threat_feed_aggregator.models import EpssScore, KevEntry, NvdLookup, NvdRecord
+from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.signals import (
+    Due,
     Refused,
     Replaced,
+    due_nvd_lookups,
     load_epss,
     load_kev,
     load_nvd,
     replace_epss,
     replace_kev,
     save_nvd,
+    save_nvd_lookup,
 )
+from threat_feed_aggregator.sources import Source
+from threat_feed_aggregator.store import store_entries
 
 ADDED = date(2026, 12, 1)
 
@@ -564,3 +570,183 @@ def test_the_records_of_no_cves_are_none(connection: Connection) -> None:
     save_nvd(connection, record())
 
     assert load_nvd(connection, []) == {}
+
+
+# Which CVEs NVD is asked about, and when
+
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+MONTH_AGO = NOW - timedelta(days=30)
+NEWS = Source.model_validate(
+    {"id": "news", "adapter": "rss", "url": "https://news.example/rss", "category": "news"}
+)
+
+
+def named(connection: Connection, path: str, days_ago: float, *numbers: int) -> None:
+    """Store an item, published that long ago, that names CVE-2026-<number> for each number."""
+    entry = CleanEntry(
+        title="Title",
+        url=f"https://news.example/{path}",
+        excerpt="",
+        published_at=NOW - timedelta(days=days_ago),
+        cves=tuple(f"CVE-2026-{number}" for number in numbers),
+    )
+    store_entries(connection, NEWS, [entry], now=NOW)
+
+
+def asked(connection: Connection, number: int, *, days_ago: float, again_in_days: float) -> None:
+    """Record that NVD was asked about a CVE that long ago, and is to be asked again."""
+    then = NOW - timedelta(days=days_ago)
+    save_nvd_lookup(
+        connection, f"CVE-2026-{number}", now=then, next_ask_at=NOW + timedelta(days=again_in_days)
+    )
+
+
+def due(connection: Connection, limit: int = 10) -> tuple[list[str], int]:
+    found, total = due_nvd_lookups(connection, now=NOW, active_since=MONTH_AGO, limit=limit)
+    return [one.cve_id for one in found], total
+
+
+def test_a_cve_that_an_item_names_and_nvd_was_never_asked_about_is_due(
+    connection: Connection,
+) -> None:
+    named(connection, "a", 1, 1000)
+
+    found, total = due_nvd_lookups(connection, now=NOW, active_since=MONTH_AGO, limit=10)
+
+    assert found == [Due(cve_id="CVE-2026-1000", first_asked_at=None)]
+    assert total == 1
+
+
+def test_nothing_is_due_when_no_item_names_a_cve(connection: Connection) -> None:
+    named(connection, "plain", 1)
+    # A record of a CVE that no item names, and a lookup that is long overdue.
+    save_nvd(connection, record(5000))
+    asked(connection, 5000, days_ago=90, again_in_days=-60)
+
+    assert due(connection) == ([], 0)
+
+
+def test_the_cve_that_was_named_last_is_asked_about_first(connection: Connection) -> None:
+    named(connection, "old", 20, 1000, 2000)
+    named(connection, "new", 1, 3000)
+    named(connection, "middle", 5, 2000, 4000)
+
+    # CVE-2026-2000 counts by the newest item that names it.
+    assert due(connection) == (
+        ["CVE-2026-3000", "CVE-2026-2000", "CVE-2026-4000", "CVE-2026-1000"],
+        4,
+    )
+
+
+def test_a_cve_is_not_asked_about_again_before_its_time(connection: Connection) -> None:
+    named(connection, "a", 1, 1000, 2000, 3000)
+    asked(connection, 1000, days_ago=1, again_in_days=0.5)
+    asked(connection, 2000, days_ago=1, again_in_days=0)
+    asked(connection, 3000, days_ago=1, again_in_days=-0.5)
+
+    # At its time and after it, not before.
+    assert due(connection) == (["CVE-2026-3000", "CVE-2026-2000"], 2)
+
+
+def test_a_cve_that_was_never_asked_about_comes_before_one_that_is_asked_again(
+    connection: Connection,
+) -> None:
+    named(connection, "a", 1, 1000, 2000, 3000, 4000)
+    asked(connection, 1000, days_ago=9, again_in_days=-3)
+    asked(connection, 3000, days_ago=9, again_in_days=-7)
+
+    # Then the one that has waited longest past its time.
+    assert due(connection) == (
+        ["CVE-2026-2000", "CVE-2026-4000", "CVE-2026-3000", "CVE-2026-1000"],
+        4,
+    )
+
+
+def test_a_cve_that_no_item_has_named_for_a_month_is_not_asked_about_again(
+    connection: Connection,
+) -> None:
+    named(connection, "old", 31, 1000)
+    named(connection, "edge", 30, 2000)
+    named(connection, "recent", 29, 3000)
+    named(connection, "old-and-new", 200, 4000)
+    named(connection, "new", 2, 4000)
+    for number in (1000, 2000, 3000, 4000):
+        asked(connection, number, days_ago=40, again_in_days=-1)
+
+    assert sorted(due(connection)[0]) == ["CVE-2026-3000", "CVE-2026-4000"]
+
+
+def test_a_cve_named_only_long_ago_is_still_asked_about_once(connection: Connection) -> None:
+    # The items were stored while nothing asked NVD, or before this release.
+    named(connection, "old", 100, 1000)
+
+    assert due(connection) == (["CVE-2026-1000"], 1)
+
+
+def test_only_as_many_as_asked_for_are_given_and_all_are_counted(connection: Connection) -> None:
+    named(connection, "a", 1, *range(1000, 1012))
+    named(connection, "b", 2, *range(2000, 2008))
+    for number in range(2000, 2008):
+        asked(connection, number, days_ago=3, again_in_days=-1)
+
+    found, total = due(connection, limit=14)
+
+    assert total == 20
+    assert len(found) == 14
+    # The twelve that were never asked about, then two of the eight that are due again.
+    assert sorted(found[:12]) == [f"CVE-2026-{number}" for number in range(1000, 1012)]
+    assert all(cve_id.startswith("CVE-2026-20") for cve_id in found[12:])
+    assert due(connection, limit=3)[1] == 20
+
+
+def test_a_cve_that_is_due_again_says_when_it_was_first_asked_about(
+    connection: Connection,
+) -> None:
+    named(connection, "a", 1, 1000)
+    asked(connection, 1000, days_ago=9, again_in_days=-3)
+    asked(connection, 1000, days_ago=4, again_in_days=-1)
+
+    [found], _total = due_nvd_lookups(connection, now=NOW, active_since=MONTH_AGO, limit=10)
+
+    # The first time, however often it was asked about since.
+    assert found == Due(cve_id="CVE-2026-1000", first_asked_at=NOW - timedelta(days=9))
+    assert found.first_asked_at is not None
+    assert found.first_asked_at.tzinfo is UTC
+
+
+def test_a_lookup_is_stored_with_the_time_of_the_next_one(connection: Connection) -> None:
+    save_nvd_lookup(connection, "CVE-2026-1000", now=NOW, next_ask_at=NOW + timedelta(hours=6))
+    later = NOW + timedelta(hours=7)
+    save_nvd_lookup(connection, "CVE-2026-1000", now=later, next_ask_at=later + timedelta(days=2))
+    save_nvd_lookup(connection, "CVE-2026-2000", now=later, next_ask_at=later + timedelta(hours=6))
+
+    rows = connection.execute(select(NvdLookup).order_by(NvdLookup.cve_id)).all()
+
+    assert [(row.cve_id, row.first_asked_at, row.next_ask_at) for row in rows] == [
+        ("CVE-2026-1000", NOW, later + timedelta(days=2)),
+        ("CVE-2026-2000", later, later + timedelta(hours=6)),
+    ]
+
+
+def test_saving_a_lookup_is_part_of_the_callers_transaction(engine: Engine) -> None:
+    with engine.connect() as connection:
+        named(connection, "a", 1, 1000)
+        connection.commit()
+        save_nvd_lookup(connection, "CVE-2026-1000", now=NOW, next_ask_at=NOW + timedelta(days=1))
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert due(connection) == (["CVE-2026-1000"], 1)
+
+
+def test_many_cves_are_looked_through_quickly(connection: Connection) -> None:
+    for batch in range(40):
+        named(
+            connection, f"item{batch}", batch % 28, *range(10_000 + batch * 50, 10_050 + batch * 50)
+        )
+    for number in range(10_000, 11_000):
+        asked(connection, number, days_ago=5, again_in_days=1)
+
+    found, total = due(connection, limit=50)
+
+    assert (len(found), total) == (50, 1000)

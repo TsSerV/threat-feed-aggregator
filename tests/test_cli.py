@@ -50,7 +50,9 @@ def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> Non
     assert loaded["event"] == "sources loaded"
     assert loaded["role"] == "worker"
     # conftest.py switches the network off, and a source that fails is not a role that fails.
-    assert len(failed) == loaded["enabled"] > 0
+    # All but NVD fail: with no item stored, there is no CVE to ask it about.
+    assert len(failed) == loaded["enabled"] - 1 > 0
+    assert "nvd" not in {line["source"] for line in failed}
     assert {line["event"] for line in failed} == {"source failed"}
     assert {line["reason"] for line in failed} == {"the network is off in tests"}
 

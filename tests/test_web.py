@@ -12,19 +12,20 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
 
-from threat_feed_aggregator import epss, web
+from threat_feed_aggregator import epss, nvd, web
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
-from threat_feed_aggregator.signals import replace_epss, replace_kev
+from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.store import save_source_state, store_entries
 
@@ -158,6 +159,28 @@ def with_epss(app: FastAPI, *rows: tuple[int, float, float]) -> None:
         replace_epss(connection, scores)
 
 
+VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+
+def with_nvd(
+    app: FastAPI,
+    number: int,
+    *,
+    score: float | None = 9.8,
+    version: str = "3.1",
+    whose: str = "nvd",
+    vector: str = VECTOR,
+    status: str = "Analyzed",
+    description: str = "A flaw in Example Server.",
+    published: datetime | None = datetime(2026, 12, 16, 21, 22, tzinfo=UTC),
+) -> None:
+    """Store what NVD says about CVE-2026-<number>."""
+    cvss = None if score is None else nvd.Cvss(score, version, vector, whose)
+    record = nvd.Record(f"CVE-2026-{number}", status, published, description, cvss, ())
+    with app.state.engine.begin() as connection:
+        save_nvd(connection, record)
+
+
 FIRST = "https://www.first.org/epss/"
 
 
@@ -222,6 +245,9 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
     )
     in_kev(app, 1000, name="<style>p{}</style><script>alert(2)</script>", ransomware=True)
     with_epss(app, (1000, 0.9, 0.99))
+    with_nvd(
+        app, 1000, description="<style>p{}</style><script>alert(3)</script>", status="Rejected"
+    )
     sources_read(app, hours_ago=30)
     articles = ["https://news.example/a", "https://news.example/b"]
     record = "https://www.cve.org/CVERecord?id=CVE-2026-1000"
@@ -780,8 +806,12 @@ def test_the_pages_about_cves_say_where_the_data_comes_from(
     assert (
         '<p class="credit">Known exploited: the CISA KEV catalog. EPSS: the estimated chance '
         'of exploitation in the next 30 days, from <a href="https://www.first.org/epss/" '
-        'target="_blank" rel="noopener noreferrer">FIRST</a>.</p>'
+        'target="_blank" rel="noopener noreferrer">FIRST</a>. CVSS scores and descriptions: '
+        "the NVD, which also passes on the scores of others. This product uses the NVD API "
+        "but is not endorsed or certified by the NVD.</p>"
     ) in page
+    # The notice NVD asks for, word for word.
+    assert "This product uses the NVD API but is not endorsed or certified by the NVD." in page
 
 
 def test_a_list_without_cves_credits_nobody(app: FastAPI, client: Browser) -> None:
@@ -789,6 +819,193 @@ def test_a_list_without_cves_credits_nobody(app: FastAPI, client: Browser) -> No
 
     assert 'class="credit"' not in client.get("/vulnerabilities").text
     assert 'class="credit"' not in client.get("/").text
+
+
+# What NVD says
+
+
+def test_the_cvss_score_of_a_cve_is_shown_in_the_list(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("a", cves=("CVE-2026-1000",)),
+        entry("b", cves=("CVE-2026-2000",)),
+        entry("c", cves=("CVE-2026-3000",)),
+    )
+    in_kev(app, 1000)
+    with_epss(app, (1000, 0.5, 0.5))
+    with_nvd(app, 1000)
+    # A record without a score, such as one that NVD rejected.
+    with_nvd(app, 2000, score=None, status="Rejected")
+    with_nvd(app, 9999)
+
+    page = client.get("/vulnerabilities").text
+
+    # Last of the lines under the id.
+    assert (
+        '<time datetime="2026-12-01">2026-12-01</time></p>\n'
+        '<p class="cve-epss">EPSS 50.0% · 50th percentile</p>\n'
+        '<p class="cve-cvss">CVSS 9.8 critical · v3.1 · NVD</p>\n'
+        '<p class="item-meta">1 item · last named '
+    ) in page
+    assert page.count('class="cve-cvss"') == 1
+    # The description belongs to the page of the CVE, not to the list.
+    assert "A flaw in Example Server." not in page
+
+
+@pytest.mark.parametrize(
+    ("whose", "said"),
+    [("nvd", "NVD"), ("cna", "CNA"), ("other", "another source")],
+)
+def test_a_score_says_whose_it_is(whose: str, said: str, app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    with_nvd(app, 1000, score=7.5, version="4.0", whose=whose)
+
+    for path in ("/vulnerabilities", "/vulnerabilities/CVE-2026-1000"):
+        assert f'<p class="cve-cvss">CVSS 7.5 high · v4.0 · {said}</p>' in client.get(path).text
+
+
+@pytest.mark.parametrize(
+    ("score", "version", "shown"),
+    [
+        (10.0, "3.1", "10.0 critical"),
+        (9.0, "3.1", "9.0 critical"),
+        (8.9, "3.1", "8.9 high"),
+        (7.0, "3.0", "7.0 high"),
+        (6.9, "3.1", "6.9 medium"),
+        (4.0, "4.0", "4.0 medium"),
+        (3.9, "3.1", "3.9 low"),
+        (0.1, "4.0", "0.1 low"),
+        (0.0, "3.1", "0.0 none"),
+        # The first standard has three bands, and no critical one.
+        (10.0, "2.0", "10.0 high"),
+        (7.0, "2.0", "7.0 high"),
+        (6.9, "2.0", "6.9 medium"),
+        (4.0, "2.0", "4.0 medium"),
+        (3.9, "2.0", "3.9 low"),
+        (0.0, "2.0", "0.0 low"),
+    ],
+)
+def test_a_score_is_shown_with_the_band_its_standard_puts_it_in(
+    score: float, version: str, shown: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    with_nvd(app, 1000, score=score, version=version)
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert f'<p class="cve-cvss">CVSS {shown} · v{version} · NVD</p>' in page
+
+
+def test_the_page_of_a_cve_says_what_nvd_knows_about_it(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000", "CVE-2026-2000")))
+    in_kev(app, 1000)
+    with_epss(app, (1000, 0.5, 0.5))
+    with_nvd(app, 1000)
+    with_nvd(app, 10000, description="About another CVE.")
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        "<h1>CVE-2026-1000</h1>\n"
+        '<p class="cve-name">Example Server Code Injection Vulnerability</p>\n'
+        '<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since '
+        '<time datetime="2026-12-01">2026-12-01</time></p>\n'
+        '<p class="cve-epss">EPSS 50.0% · 50th percentile</p>\n'
+        '<p class="cve-cvss">CVSS 9.8 critical · v3.1 · NVD</p>\n'
+        '<p class="cve-description">A flaw in Example Server.</p>\n'
+        '<p class="cve-facts">Published <time datetime="2026-12-16">2026-12-16</time> · '
+        f'<span class="cve-vector">{VECTOR}</span></p>\n'
+        '<p class="summary">1 item names it. Links open in a new tab.</p>'
+    ) in page
+    assert "About another CVE." not in page
+    # The other CVE of the item has no record, and its page says nothing of NVD.
+    other = client.get("/vulnerabilities/CVE-2026-2000").text
+    assert '<h1>CVE-2026-2000</h1>\n<p class="summary">' in other
+    for absent in ("cve-cvss", "cve-description", "cve-facts", "cve-vector"):
+        assert absent not in other
+
+
+@pytest.mark.parametrize(
+    ("fields", "facts"),
+    [
+        ({"vector": ""}, 'Published <time datetime="2026-12-16">2026-12-16</time>'),
+        ({"published": None}, f'<span class="cve-vector">{VECTOR}</span>'),
+        ({"score": None}, 'Published <time datetime="2026-12-16">2026-12-16</time>'),
+        ({"published": None, "vector": ""}, None),
+        ({"published": None, "score": None}, None),
+    ],
+)
+def test_the_page_of_a_cve_leaves_out_what_nvd_does_not_say(
+    fields: dict[str, Any], facts: str | None, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    with_nvd(app, 1000, description="", **fields)
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert "cve-description" not in page
+    if facts is None:
+        assert "cve-facts" not in page
+    else:
+        assert f'<p class="cve-facts">{facts}</p>' in page
+    assert ("cve-cvss" in page) == (fields.get("score", 9.8) is not None)
+
+
+def test_a_cve_that_nvd_rejected_says_so_on_its_page(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-2000",)))
+    with_nvd(
+        app,
+        1000,
+        score=None,
+        status="Rejected",
+        description="Rejected reason: This CVE ID has been rejected by its CVE Numbering "
+        "Authority.",
+    )
+    with_nvd(app, 2000, status="Awaiting Analysis")
+
+    rejected = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        "<h1>CVE-2026-1000</h1>\n"
+        '<p class="notice" role="status">NVD lists this CVE as rejected.</p>\n'
+        '<p class="cve-description">Rejected reason: This CVE ID has been rejected by its CVE '
+        "Numbering Authority.</p>\n"
+    ) in rejected
+    # No other status is a notice.
+    assert 'class="notice"' not in client.get("/vulnerabilities/CVE-2026-2000").text
+
+
+def test_what_nvd_wrote_is_shown_as_text(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    with_nvd(
+        app,
+        1000,
+        description='<script>alert(1)</script> & "quotes" {{ 7 * 7 }}',
+        vector='"><img src=x onerror=alert(2)>',
+        version="<b>3.1</b>",
+    )
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+    markup = Markup(page)
+
+    assert (
+        '<p class="cve-description">&lt;script&gt;alert(1)&lt;/script&gt; &amp; '
+        "&#34;quotes&#34; {{ 7 * 7 }}</p>"
+    ) in page
+    assert '<span class="cve-vector">&#34;&gt;&lt;img src=x onerror=alert(2)&gt;</span>' in page
+    assert "v&lt;b&gt;3.1&lt;/b&gt;" in page
+    assert markup.all("script") == [{"src": "/static/app.js", "defer": None}]
+    assert markup.all("img") == []
+
+
+def test_a_record_of_a_cve_that_no_item_names_gives_it_no_page(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-2000",)))
+    with_nvd(app, 1000)
+
+    assert client.get("/vulnerabilities/CVE-2026-1000").status_code == 404
+    assert "CVE-2026-1000" not in client.get("/vulnerabilities").text
 
 
 def test_a_cve_in_the_catalog_that_no_item_names_has_no_page(app: FastAPI, client: Browser) -> None:

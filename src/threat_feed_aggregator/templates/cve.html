@@ -6,7 +6,16 @@
 {% endblock %}
 {% block main %}
 <h1>{{ cve_id }}</h1>
-{{ known(name, kev, epss) -}}
+{{ known(name, kev, epss, cvss) -}}
+{% if rejected %}
+<p class="notice" role="status">NVD lists this CVE as rejected.</p>
+{% endif %}
+{% if description %}
+<p class="cve-description">{{ description }}</p>
+{% endif %}
+{% if published or vector %}
+<p class="cve-facts">{% if published %}Published <time datetime="{{ published }}">{{ published }}</time>{% endif %}{% if published and vector %} · {% endif %}{% if vector %}<span class="cve-vector">{{ vector }}</span>{% endif %}</p>
+{% endif %}
 <p class="summary">{{ summary }} Links open in a new tab.</p>
 {{ keys() }}
 <p class="record"><a href="https://www.cve.org/CVERecord?id={{ cve_id|urlencode }}" target="_blank" rel="noopener noreferrer">Record at cve.org</a></p>

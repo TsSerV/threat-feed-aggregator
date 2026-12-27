@@ -134,7 +134,10 @@ def test_the_http_library_does_not_log_the_addresses_it_fetches(
     async def get() -> None:
         transport = httpx.MockTransport(lambda _request: httpx.Response(304))
         await fetch(
-            "https://feeds.example.com/feed?key=hunter2", resolve=no_dns, transport=transport
+            "https://feeds.example.com/feed?key=hunter2",
+            headers={"apiKey": "correct-horse"},
+            resolve=no_dns,
+            transport=transport,
         )
         logging.getLogger("httpx").warning("something worth knowing")
 
@@ -145,4 +148,6 @@ def test_the_http_library_does_not_log_the_addresses_it_fetches(
         "something worth knowing"
     ]
     assert "hunter2" not in repr(lines)
+    # Nor a key that is sent in a header.
+    assert "correct-horse" not in repr(lines)
     assert not [line for line in lines if line["logger"].startswith("httpcore")]

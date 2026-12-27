@@ -34,12 +34,20 @@ type SourceId = Annotated[
 
 # Only the adapters this release has. Any other name is rejected, so that a source cannot sit
 # in the file and never be polled.
-type Adapter = Literal["rss", "kev_json", "epss_csv"]
+type Adapter = Literal["rss", "kev_json", "epss_csv", "nvd_api"]
 type Category = Literal["vuln-data", "gov", "news", "analysis", "postmortem", "vendor"]
 # What a source gives: items for the dashboard to list, or signals about CVEs.
 type Kind = Literal["items", "signals"]
 
-KINDS: dict[str, Kind] = {"rss": "items", "kev_json": "signals", "epss_csv": "signals"}
+KINDS: dict[str, Kind] = {
+    "rss": "items",
+    "kev_json": "signals",
+    "epss_csv": "signals",
+    "nvd_api": "signals",
+}
+# The adapter that is not polled as a whole: its source is asked about one CVE at a time,
+# and the limit on how often is for everything a program asks. So one source may use it.
+LOOKUP_ADAPTER = "nvd_api"
 # The category of every source that gives signals, and of no source that gives items: an
 # item of this category would be an article filed under data.
 SIGNALS_CATEGORY = "vuln-data"
@@ -135,12 +143,20 @@ def load_sources(config_dir: Path) -> tuple[Source, ...]:
 
     problems = []
     first_use: dict[str, int] = {}
+    asks_one_by_one: int | None = None
     for number, source in enumerate(sources, start=1):
         if source.id in first_use:
             problems.append(
                 f"source {number} ({source.id}) id: already used by source {first_use[source.id]}"
             )
         first_use.setdefault(source.id, number)
+        if source.adapter == LOOKUP_ADAPTER:
+            if asks_one_by_one is not None:
+                problems.append(
+                    f"source {number} ({source.id}) adapter: {LOOKUP_ADAPTER} is already the "
+                    f"adapter of source {asks_one_by_one}"
+                )
+            asks_one_by_one = asks_one_by_one or number
     if problems:
         raise SourcesError(path, problems)
     return tuple(sources)

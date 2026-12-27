@@ -6,15 +6,16 @@ said, and what a source no longer says is gone with its next read.
 
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import batched
 
-from sqlalchemy import Connection, delete, func, insert, select
+from sqlalchemy import Connection, and_, delete, func, insert, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from threat_feed_aggregator import nvd
 from threat_feed_aggregator.epss import Scores
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import EpssScore, KevEntry, NvdRecord
+from threat_feed_aggregator.models import EpssScore, Item, ItemCve, KevEntry, NvdLookup, NvdRecord
 
 # CISA takes an entry out of its catalog now and then, never many at once. A catalog that
 # lost more than this share of the stored one is a broken file, and it is not stored.
@@ -137,3 +138,63 @@ def load_nvd(connection: Connection, cve_ids: Collection[str]) -> dict[str, NvdR
         return {}
     rows = connection.execute(select(NvdRecord).where(NvdRecord.cve_id.in_(cve_ids)))
     return {row.cve_id: NvdRecord(**row._mapping) for row in rows}
+
+
+@dataclass(frozen=True)
+class Due:
+    """A CVE that NVD is to be asked about now."""
+
+    cve_id: str
+    # Missing when NVD was never asked about it.
+    first_asked_at: datetime | None
+
+
+def due_nvd_lookups(
+    connection: Connection, *, now: datetime, active_since: datetime, limit: int
+) -> tuple[list[Due], int]:
+    """The CVEs that NVD is to be asked about at `now`, the most pressing first, and how many
+    there are in all.
+
+    Due is a CVE that an item names and NVD was never asked about, and one whose time to be
+    asked again has come, as long as an item published after `active_since` names it. The
+    first kind comes first, the CVE that was named last at its head: news is read while it is
+    new. Then the others, the one that has waited longest past its time first.
+    """
+    last_named = func.max(Item.published_at).label("last_named")
+    named = (
+        select(ItemCve.cve_id, last_named)
+        .join(Item, Item.id == ItemCve.item_id)
+        .group_by(ItemCve.cve_id)
+        .subquery()
+    )
+    never_asked = NvdLookup.cve_id.is_(None)
+    asked_again = and_(NvdLookup.next_ask_at <= now, named.c.last_named > active_since)
+    due = (
+        select(named.c.cve_id, NvdLookup.first_asked_at)
+        .select_from(named)
+        .outerjoin(NvdLookup, NvdLookup.cve_id == named.c.cve_id)
+        .where(or_(never_asked, asked_again))
+    )
+    total = connection.scalar(select(func.count()).select_from(due.subquery())) or 0
+    # For a CVE that was never asked about there is no time to be asked again, so within
+    # that kind the second key is the same for all and the third decides.
+    most_pressing = due.order_by(
+        never_asked.desc(), NvdLookup.next_ask_at, named.c.last_named.desc(), named.c.cve_id
+    )
+    rows = connection.execute(most_pressing.limit(limit))
+    return [Due(row.cve_id, row.first_asked_at) for row in rows], total
+
+
+def save_nvd_lookup(
+    connection: Connection, cve_id: str, *, now: datetime, next_ask_at: datetime
+) -> None:
+    """Remember that NVD was asked about a CVE at `now`, and when it is to be asked again.
+
+    Nothing is committed here: the caller decides what else belongs to the same transaction.
+    """
+    connection.execute(
+        sqlite_insert(NvdLookup)
+        .values(cve_id=cve_id, first_asked_at=now, next_ask_at=next_ask_at)
+        # The time it was first asked about stays.
+        .on_conflict_do_update(index_elements=[NvdLookup.cve_id], set_={"next_ask_at": next_ask_at})
+    )

@@ -139,6 +139,19 @@ class NvdRecord(Base):
     products: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
 
 
+class NvdLookup(Base):
+    """That NVD was asked about a CVE, and when it is to be asked again. There is a row whether
+    NVD had a record or not: a CVE it does not know yet is not asked about on every turn.
+    """
+
+    __tablename__ = "nvd_lookups"
+
+    cve_id: Mapped[str] = mapped_column(String(28), primary_key=True)
+    # From when the age of a CVE is counted that NVD gives no date for.
+    first_asked_at: Mapped[datetime]
+    next_ask_at: Mapped[datetime]
+
+
 class SourceState(Base):
     """What the worker remembers between polls. The source itself is configuration."""
 

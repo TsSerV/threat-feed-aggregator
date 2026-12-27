@@ -33,11 +33,13 @@ What works today:
 - It marks the CVEs that are known to be exploited, from the CISA KEV catalog, and shows
   their [EPSS](https://www.first.org/epss/) score from FIRST: the estimated chance of
   exploitation in the next 30 days.
+- It asks the [NVD](https://nvd.nist.gov/) about each of those CVEs, and shows the CVSS
+  score and the description. This product uses the NVD API but is not endorsed or certified
+  by the NVD.
 
 What does not yet:
 
-- CVSS scores, and ranking against your stack. The points under "Why" describe where this
-  is going.
+- Ranking against your stack. The points under "Why" describe where this is going.
 - Read state, search and older days.
 - A login. Until there is one, the dashboard is for your own machine only.
 
@@ -61,8 +63,12 @@ on your own machine only.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. The file is git-ignored, and the worker picks up a change
-within half a minute. `config/profile.yaml` will describe the products you run, once
+within a minute or so. `config/profile.yaml` will describe the products you run, once
 ranking is there.
+
+The NVD answers 5 requests in 30 seconds, so the scores of the first CVEs arrive over a few
+minutes. A free [API key](https://nvd.nist.gov/developers/request-an-api-key) in `.env`
+makes that ten times faster.
 
 - `docker compose logs worker` shows what was read, and why a feed failed if one did.
 - `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the

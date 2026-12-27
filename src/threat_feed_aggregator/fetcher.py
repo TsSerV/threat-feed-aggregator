@@ -9,6 +9,8 @@ A feed server is not trusted, and neither is DNS. So a fetch:
 - resolves the host itself, refuses it if any of its addresses is not public, and connects to
   an address that passed, so the name cannot point somewhere else on a second lookup;
 - follows redirects by hand, each one checked the same way and only within the same site;
+- sends a header of the caller's, such as an API key, to the registry address alone and
+  never on after a redirect;
 - stops reading at a size limit, which also holds for a compressed body after decompression;
 - gives up after a time limit that covers everything from the name lookup to the last byte.
 
@@ -17,10 +19,11 @@ docs/architecture.md, section 9, has the threats these rules answer.
 
 import asyncio
 import ipaddress
+import re
 import socket
 import ssl
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -36,6 +39,26 @@ USER_AGENT = (
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 # An ETag or a date longer than this is not one. It would be stored and sent back.
 MAX_VALIDATOR_LENGTH = 1024
+# What the fetcher sets itself, and what says how a request is framed. A caller adds none
+# of these.
+RESERVED_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "connection",
+        "content-length",
+        "cookie",
+        "host",
+        "if-modified-since",
+        "if-none-match",
+        "transfer-encoding",
+        "user-agent",
+    }
+)
+# The characters a header name is written in, and one word of visible ASCII for its value:
+# enough for a key, and nothing that could start a second header.
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_HEADER_VALUE = re.compile(r"[!-~]{1,1000}")
 # The prefix that carries an IPv4 address inside an IPv6 one for a NAT64 gateway.
 NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 
@@ -98,15 +121,29 @@ async def fetch(
     *,
     etag: str | None = None,
     last_modified: str | None = None,
+    headers: Mapping[str, str] | None = None,
     limits: Limits = DEFAULT_LIMITS,
     resolve: Resolver = resolve_host,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> Fetched | NotModified:
-    """Fetch a registry address. `resolve` and `transport` exist for tests."""
+    """Fetch a registry address. `resolve` and `transport` exist for tests.
+
+    `headers` go to that address with the first request and to no other: a redirect, even
+    one within the same host, is followed without them.
+    """
+    extra = dict(headers or {})
+    for name, value in extra.items():
+        if (
+            name.lower() in RESERVED_HEADERS
+            or not _HEADER_NAME.fullmatch(name)
+            or not _HEADER_VALUE.fullmatch(value)
+        ):
+            # The value is not repeated: it can be a key.
+            raise ValueError("not a header a caller can add")
     # from None throughout: the original errors can quote the address.
     try:
         async with asyncio.timeout(limits.total_seconds):
-            return await _fetch(url, etag, last_modified, limits, resolve, transport)
+            return await _fetch(url, etag, last_modified, extra, limits, resolve, transport)
     except TimeoutError, httpx.TimeoutException:
         raise FetchError("timed out") from None
     except httpx.HTTPError:
@@ -117,6 +154,7 @@ async def _fetch(
     url: str,
     etag: str | None,
     last_modified: str | None,
+    extra: dict[str, str],
     limits: Limits,
     resolve: Resolver,
     transport: httpx.AsyncBaseTransport | None,
@@ -137,8 +175,14 @@ async def _fetch(
         # No proxy and no credentials from the environment or from ~/.netrc.
         trust_env=False,
     ) as client:
-        for _request in range(limits.max_redirects + 1):
-            response = await _send(client, current, await _public_addresses(current, resolve))
+        for request in range(limits.max_redirects + 1):
+            response = await _send(
+                client,
+                current,
+                await _public_addresses(current, resolve),
+                # To the registry address alone. What follows a redirect gets none of them.
+                extra if request == 0 else {},
+            )
             try:
                 # Within a fetch too: a cookie set by one response must not reach the next.
                 client.cookies.clear()
@@ -196,7 +240,7 @@ async def _public_addresses(url: httpx.URL, resolve: Resolver) -> list[Address]:
 
 
 async def _send(
-    client: httpx.AsyncClient, url: httpx.URL, addresses: list[Address]
+    client: httpx.AsyncClient, url: httpx.URL, addresses: list[Address], extra: dict[str, str]
 ) -> httpx.Response:
     """Send the request to the first address that accepts a connection."""
     host = _host(url)
@@ -207,7 +251,7 @@ async def _send(
         request = client.build_request(
             "GET",
             url.copy_with(host=str(address)),
-            headers={"Host": url.netloc.decode("ascii")},
+            headers={"Host": url.netloc.decode("ascii"), **extra},
             extensions=extensions,
         )
         try:
