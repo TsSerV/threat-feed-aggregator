@@ -32,9 +32,9 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from threat_feed_aggregator.database import create_database_engine
-from threat_feed_aggregator.models import EpssScore, Item, KevEntry
+from threat_feed_aggregator.models import EpssScore, Item, KevEntry, NvdRecord
 from threat_feed_aggregator.settings import Settings
-from threat_feed_aggregator.signals import load_epss, load_kev
+from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
 from threat_feed_aggregator.store import (
     NamedCve,
     latest_success,
@@ -162,6 +162,22 @@ class EpssMark:
 
 
 @dataclass(frozen=True)
+class CvssMark:
+    """The CVSS score of a CVE, as a page shows it. The version comes from NVD's record:
+    templates escape it.
+    """
+
+    # From 0.0 to 10.0, with one decimal.
+    score: str
+    # The band the standard puts the score in: none, low, medium, high or critical.
+    severity: str
+    # The version of the standard, such as 3.1.
+    version: str
+    # Whose score it is, in words.
+    source: str
+
+
+@dataclass(frozen=True)
 class Row:
     """An item as the list shows it. Every string is text from a feed: templates escape it."""
 
@@ -192,6 +208,8 @@ class Card:
     kev: KevMark | None
     # Missing unless the stored file of scores has one for the CVE.
     epss: EpssMark | None
+    # Missing unless NVD has a record of the CVE with a score in it.
+    cvss: CvssMark | None
     # How many items name it, in words.
     count: str
     rows: list[Row]
@@ -249,12 +267,39 @@ def _ordinal(number: int) -> str:
     return f"{number}{ending}"
 
 
-def _card(cve: NamedCve, now: datetime, entry: KevEntry | None, score: EpssScore | None) -> Card:
+# Whose score a record keeps, in the words a page uses. A CNA is the vendor or the body that
+# assigned the CVE; anyone else is, for the most part, CISA.
+SCORED_BY = {"nvd": "NVD", "cna": "CNA", "other": "another source"}
+# The bands of CVSS 3 and 4, by their lowest score, and those of CVSS 2, which has three.
+SEVERITY = ((9.0, "critical"), (7.0, "high"), (4.0, "medium"), (0.1, "low"), (0.0, "none"))
+SEVERITY_V2 = ((7.0, "high"), (4.0, "medium"), (0.0, "low"))
+
+
+def _cvss_mark(record: NvdRecord | None) -> CvssMark | None:
+    if record is None or record.cvss_score is None:
+        return None
+    bands = SEVERITY_V2 if record.cvss_version == "2.0" else SEVERITY
+    return CvssMark(
+        score=f"{record.cvss_score:.1f}",
+        severity=next(name for lowest, name in bands if record.cvss_score >= lowest),
+        version=record.cvss_version or "",
+        source=SCORED_BY.get(record.cvss_source or "", SCORED_BY["other"]),
+    )
+
+
+def _card(
+    cve: NamedCve,
+    now: datetime,
+    entry: KevEntry | None,
+    score: EpssScore | None,
+    record: NvdRecord | None,
+) -> Card:
     return Card(
         cve_id=cve.cve_id,
         name=entry.name if entry else "",
         kev=_kev_mark(entry),
         epss=_epss_mark(score),
+        cvss=_cvss_mark(record),
         count=_count(cve.total, "item"),
         rows=[_row(item, now) for item in cve.items],
         more=cve.total > len(cve.items),
@@ -366,11 +411,19 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             )
             listed = [cve.cve_id for cve in named]
             exploited, scores = load_kev(connection, listed), load_epss(connection, listed)
+            records = load_nvd(connection, listed)
             read_at = latest_success(connection, "items")
         context = {
             "view": "vulnerabilities",
             "cards": [
-                _card(cve, now, exploited.get(cve.cve_id), scores.get(cve.cve_id)) for cve in named
+                _card(
+                    cve,
+                    now,
+                    exploited.get(cve.cve_id),
+                    scores.get(cve.cve_id),
+                    records.get(cve.cve_id),
+                )
+                for cve in named
             ],
             "summary": _cves_summary(len(named), total),
             "notice": _stale_notice(read_at, now),
@@ -388,6 +441,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
                 connection, {cve_id, *(cve for named in cves.values() for cve in named)}
             )
             score = load_epss(connection, [cve_id]).get(cve_id)
+            record = load_nvd(connection, [cve_id]).get(cve_id)
         if not items:
             # Only a CVE that a stored item names has a page. The id is then one that was
             # read from the database, in the one form ids are stored in.
@@ -399,6 +453,14 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             "name": entry.name if entry else "",
             "kev": _kev_mark(entry),
             "epss": _epss_mark(score),
+            "cvss": _cvss_mark(record),
+            # What NVD says beyond the score. Text from its record: templates escape it.
+            "rejected": record is not None and record.status == "Rejected",
+            "description": record.description if record else "",
+            "published": (
+                record.published_at.date().isoformat() if record and record.published_at else ""
+            ),
+            "vector": (record.cvss_vector or "") if record else "",
             "rows": [
                 _row(
                     item,

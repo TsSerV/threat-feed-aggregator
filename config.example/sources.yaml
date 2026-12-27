@@ -1,16 +1,18 @@
 # Sources the worker polls. Copy this folder to config/ (git-ignored) and edit the copy.
 # The worker checks the file when it starts, and stops with a message if an entry is wrong.
-# While it runs it reads the file again every half a minute, so a change needs no restart.
+# While it runs it reads the file again every minute or so, and a change needs no restart.
 #
 #   id            your name for the source: lower-case letters, digits and hyphens. Unique.
 #   adapter       how the source is read. This release has rss, for RSS and Atom feeds,
 #                 kev_json, for the CISA catalog of Known Exploited Vulnerabilities, and
-#                 epss_csv, for the daily file of EPSS scores from FIRST.
+#                 epss_csv, for the daily file of EPSS scores from FIRST, and nvd_api, for
+#                 the NVD API, which is asked about one CVE at a time.
 #   url           an https address, without a user name or a password.
 #   category      gov, news, analysis, postmortem or vendor for a feed. vuln-data for a source
 #                 that gives no articles and says something about CVEs instead.
 #   enabled       false keeps the entry and stops polling it. Default: true.
-#   poll_minutes  minutes between polls, from 5 to 1440. Default: 60.
+#   poll_minutes  minutes between polls, from 5 to 1440. Default: 60. For nvd_api: how soon
+#                 NVD is asked about the same CVE again, at the earliest.
 - id: cisa-kev
   adapter: kev_json
   url: https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
@@ -26,6 +28,16 @@
   category: vuln-data
   enabled: true
   poll_minutes: 120
+
+# NVD is asked about the CVEs that articles name, a few each minute: 5 requests in 30 seconds
+# are allowed without a key and 50 with one (TFA_NVD_API_KEY in .env). A CVE is asked about
+# again after half its age, between this interval and thirty days.
+- id: nvd
+  adapter: nvd_api
+  url: https://services.nvd.nist.gov/rest/json/cves/2.0
+  category: vuln-data
+  enabled: true
+  poll_minutes: 360
 
 - id: bleepingcomputer
   adapter: rss

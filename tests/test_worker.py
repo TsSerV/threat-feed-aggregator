@@ -1,6 +1,8 @@
 import asyncio
 import gzip
+import itertools
 import json
+import math
 import os
 import signal
 import subprocess
@@ -10,6 +12,7 @@ from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import structlog
@@ -18,15 +21,25 @@ from sqlalchemy import Engine, select
 from threat_feed_aggregator import worker
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.fetcher import DEFAULT_LIMITS, Fetched, FetchError, Limits, NotModified
-from threat_feed_aggregator.models import EpssScore, Item, ItemCve, KevEntry, SourceState
+from threat_feed_aggregator.models import (
+    EpssScore,
+    Item,
+    ItemCve,
+    KevEntry,
+    NvdLookup,
+    NvdRecord,
+    SourceState,
+)
+from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
+from threat_feed_aggregator.signals import save_nvd_lookup
 from threat_feed_aggregator.sources import Source, SourcesError
-from threat_feed_aggregator.store import load_source_states, save_source_state
+from threat_feed_aggregator.store import load_source_states, save_source_state, store_entries
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 PRIVATE_VALUE = "hunter2"
 
-type Answer = bytes | Fetched | NotModified | Exception
+type Answer = bytes | Fetched | NotModified | Exception | Callable[[str], Any]
 type Logs = list[MutableMapping[str, Any]]
 
 
@@ -53,6 +66,8 @@ class Feeds:
         self.answers: dict[str, Answer] = {}
         self.calls: list[tuple[str, str | None, str | None]] = []
         self.limits: dict[str, Limits] = {}
+        # Every request with its address, its own headers and the moment it was made.
+        self.sent: list[tuple[str, dict[str, str], float]] = []
         self.seconds = 0.0
         self.in_flight = 0
         self.most_in_flight = 0
@@ -68,11 +83,13 @@ class Feeds:
         *,
         etag: str | None = None,
         last_modified: str | None = None,
+        headers: dict[str, str] | None = None,
         limits: Limits = DEFAULT_LIMITS,
     ) -> Fetched | NotModified:
         name = url.removeprefix("https://").partition(".")[0]
         self.calls.append((name, etag, last_modified))
         self.limits[name] = limits
+        self.sent.append((url, dict(headers or {}), time.monotonic()))
         self.on_call(name)
         self.in_flight += 1
         self.most_in_flight = max(self.most_in_flight, self.in_flight)
@@ -81,6 +98,9 @@ class Feeds:
         finally:
             self.in_flight -= 1
         answer = self.answers.get(name, feed(name))
+        if callable(answer):
+            # A stand-in for an API: it answers by what the address asks for.
+            answer = answer(url)
         if isinstance(answer, Exception):
             raise answer
         if isinstance(answer, bytes):
@@ -118,8 +138,99 @@ def logs() -> Iterator[Logs]:
         yield captured
 
 
-def cycle(engine: Engine, *sources: Source, now: datetime = NOW) -> None:
-    asyncio.run(worker.run_cycle(engine, list(sources), now=now))
+def cycle(
+    engine: Engine,
+    *sources: Source,
+    now: datetime = NOW,
+    lookups: worker.NvdLookups | None = None,
+) -> None:
+    asyncio.run(worker.run_cycle(engine, list(sources), now=now, lookups=lookups or quickly()))
+
+
+def quickly(key: str | None = None, per_cycle: int = 5, spacing: float = 0.0) -> worker.NvdLookups:
+    """Lookups that do not wait between requests: a test has no rate limit to keep."""
+    return worker.NvdLookups(key=key, per_cycle=per_cycle, spacing=spacing)
+
+
+# The shape of a key of NVD, and plain enough that no scanner for secrets takes it for one.
+NVD_KEY = "11111111-2222-4333-8444-555555555555"
+# A sources file with NVD and nothing else.
+NVD_ALONE = "- {id: nvd, adapter: nvd_api, url: 'https://nvd.example/cves', category: vuln-data}\n"
+NO_RECORD = json.dumps({"resultsPerPage": 0, "totalResults": 0, "vulnerabilities": []}).encode()
+
+
+def nvd_source(**fields: object) -> Source:
+    address = f"https://nvd.example/rest/json/cves/2.0?token={PRIVATE_VALUE}"
+    values = {"id": "nvd", "adapter": "nvd_api", "url": address, "category": "vuln-data"}
+    return Source.model_validate(values | fields)
+
+
+def nvd_record(
+    cve_id: str, *, score: float = 9.8, status: str = "Analyzed", published: str | None = None
+) -> bytes:
+    """An answer of the NVD API with the record of one CVE."""
+    record = {
+        "id": cve_id,
+        "sourceIdentifier": "cna@example.com",
+        "published": published or "2026-12-17T12:00:00.000",
+        "vulnStatus": status,
+        "descriptions": [{"lang": "en", "value": f"A flaw known as {cve_id}."}],
+        "metrics": {
+            "cvssMetricV31": [
+                {"source": "nvd@nist.gov", "cvssData": {"version": "3.1", "baseScore": score}}
+            ]
+        },
+    }
+    return json.dumps({"totalResults": 1, "vulnerabilities": [{"cve": record}]}).encode()
+
+
+class Nvd:
+    """Stands in for the NVD API: answers by the CVE an address asks about."""
+
+    def __init__(self) -> None:
+        self.answers: dict[str, bytes | Exception] = {}
+        self.asked: list[str] = []
+
+    def __call__(self, url: str) -> bytes | Exception:
+        query = dict(parse_qsl(urlsplit(url).query))
+        self.asked.append(query["cveId"])
+        return self.answers.get(query["cveId"], nvd_record(query["cveId"]))
+
+
+@pytest.fixture
+def nvd(feeds: Feeds) -> Nvd:
+    api = Nvd()
+    feeds.answers["nvd"] = api
+    return api
+
+
+def name_cves(
+    engine: Engine, path: str, hours_ago: float, *numbers: int, now: datetime = NOW
+) -> None:
+    """Store an item, published that long before `now`, that names CVE-2026-<number> each."""
+    entry = CleanEntry(
+        title="Title",
+        url=f"https://news.example/{path}",
+        excerpt="",
+        published_at=now - timedelta(hours=hours_ago),
+        cves=tuple(f"CVE-2026-{number}" for number in numbers),
+    )
+    with engine.begin() as connection:
+        store_entries(connection, source("news"), [entry], now=now)
+
+
+def records(engine: Engine) -> dict[str, float | None]:
+    """The CVSS score of every stored NVD record, by CVE."""
+    with engine.connect() as connection:
+        rows = connection.execute(select(NvdRecord).order_by(NvdRecord.cve_id))
+        return {row.cve_id: row.cvss_score for row in rows}
+
+
+def lookups_of(engine: Engine) -> dict[str, datetime]:
+    """When each CVE that NVD was asked about is to be asked about again."""
+    with engine.connect() as connection:
+        rows = connection.execute(select(NvdLookup).order_by(NvdLookup.cve_id))
+        return {row.cve_id: row.next_ask_at for row in rows}
 
 
 def states(engine: Engine) -> dict[str, SourceState]:
@@ -690,6 +801,596 @@ def test_the_three_kinds_of_source_do_not_touch_each_others_data(
         "kev": "signals",
         "epss": "signals",
     }
+
+
+# Asking NVD
+
+
+def test_nvd_is_asked_about_the_cves_that_items_name(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 2, 1000, 2000)
+    nvd.answers["CVE-2026-2000"] = nvd_record(
+        "CVE-2026-2000", score=5.4, status="Awaiting Analysis"
+    )
+
+    cycle(engine, nvd_source())
+
+    assert sorted(nvd.asked) == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert records(engine) == {"CVE-2026-1000": 9.8, "CVE-2026-2000": 5.4}
+    with engine.connect() as connection:
+        row = connection.execute(select(NvdRecord).where(NvdRecord.cve_id == "CVE-2026-2000")).one()
+    assert (row.status, row.description, row.cvss_source) == (
+        "Awaiting Analysis",
+        "A flaw known as CVE-2026-2000.",
+        "nvd",
+    )
+    # NVD is a source like the others in what is remembered about it, and stores no items.
+    state = states(engine)["nvd"]
+    assert (state.kind, state.consecutive_failures, state.last_success_at) == ("signals", 0, NOW)
+    assert (state.etag, state.last_modified) == (None, None)
+    assert links(engine) == ["https://news.example/a"]
+
+
+def test_a_cve_named_by_an_item_of_this_very_cycle_is_asked_about_in_it(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    feeds.answers["alpha"] = CVE_FEED
+
+    cycle(engine, nvd_source(), source("alpha"), kev_source(), epss_source())
+
+    # After every other source, although it is listed first: only then are the items there.
+    assert feeds.polled[-2:] == ["nvd", "nvd"]
+    assert sorted(nvd.asked) == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert sorted(records(engine)) == ["CVE-2026-1000", "CVE-2026-2000"]
+
+
+def test_a_lookup_asks_the_registry_address_for_one_cve(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 2, 1000)
+    later = NOW + timedelta(hours=13)
+
+    cycle(engine, nvd_source())
+    # The record is a day old, so it is asked about again after half a day.
+    cycle(engine, nvd_source(url="https://nvd.example/rest/json/cves/2.0"), now=later)
+    name_cves(engine, "b", 1, 3000, now=later)
+    cycle(engine, nvd_source(url="https://nvd.example/cves/2.0/#top"), now=later)
+
+    assert [url for url, _headers, _moment in feeds.sent] == [
+        # What the address already asks for stays, and the CVE is added to it.
+        f"https://nvd.example/rest/json/cves/2.0?token={PRIVATE_VALUE}&cveId=CVE-2026-1000",
+        "https://nvd.example/rest/json/cves/2.0?cveId=CVE-2026-1000",
+        "https://nvd.example/cves/2.0/?cveId=CVE-2026-3000",
+    ]
+    # NVD sends nothing to compare a later answer with, so nothing is sent back.
+    assert feeds.calls == [("nvd", None, None)] * 3
+    assert feeds.limits["nvd"] == DEFAULT_LIMITS
+
+
+def test_the_key_goes_to_nvd_in_a_header_and_nowhere_else(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    feeds.answers["alpha"] = CVE_FEED
+    feeds.answers["kev"] = catalog(1000)
+
+    cycle(engine, source("alpha"), kev_source(), nvd_source(), lookups=quickly(key=NVD_KEY))
+
+    for url, headers, _moment in feeds.sent:
+        assert NVD_KEY not in url
+        # The name NVD documents, in its own spelling.
+        assert headers == ({"apiKey": NVD_KEY} if url.startswith("https://nvd.") else {})
+    assert len([url for url, _headers, _moment in feeds.sent if "nvd." in url]) == 2
+    assert NVD_KEY not in repr(logs)
+
+
+def test_without_a_key_no_header_is_sent(engine: Engine, feeds: Feeds, nvd: Nvd) -> None:
+    name_cves(engine, "a", 2, 1000)
+
+    cycle(engine, nvd_source())
+
+    assert [headers for _url, headers, _moment in feeds.sent] == [{}]
+
+
+def test_the_key_is_not_shown_when_the_lookups_are_printed() -> None:
+    lookups = worker.NvdLookups.with_key(NVD_KEY)
+
+    assert NVD_KEY not in repr(lookups)
+    assert NVD_KEY not in str(lookups)
+
+
+def test_a_cycle_asks_about_a_few_cves_and_the_next_about_the_rest(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "older", 9, *range(1000, 1004))
+    name_cves(engine, "newer", 1, *range(2000, 2004))
+    nvd.answers["CVE-2026-2001"] = NO_RECORD
+    api = nvd_source()
+
+    cycle(engine, api, lookups=quickly(per_cycle=5))
+    cycle(engine, api, now=NOW + timedelta(minutes=1), lookups=quickly(per_cycle=5))
+    cycle(engine, api, now=NOW + timedelta(minutes=2), lookups=quickly(per_cycle=5))
+
+    # The CVEs of the newer item first.
+    assert sorted(nvd.asked[:4]) == [f"CVE-2026-{number}" for number in range(2000, 2004)]
+    assert len(nvd.asked) == 8
+    assert len(set(nvd.asked)) == 8
+    assert events(logs, "source polled") == [
+        {
+            "event": "source polled",
+            "log_level": "info",
+            "source": "nvd",
+            "asked": 5,
+            "found": 4,
+            "unknown": 1,
+            "left": 3,
+        },
+        {
+            "event": "source polled",
+            "log_level": "info",
+            "source": "nvd",
+            "asked": 3,
+            "found": 3,
+            "unknown": 0,
+            "left": 0,
+        },
+    ]
+
+
+def test_a_cve_that_nvd_does_not_know_is_remembered_as_asked_about(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 2, 1000)
+    nvd.answers["CVE-2026-1000"] = NO_RECORD
+
+    cycle(engine, nvd_source())
+    cycle(engine, nvd_source(), now=NOW + timedelta(minutes=1))
+
+    # Once, and not on every cycle from now on.
+    assert nvd.asked == ["CVE-2026-1000"]
+    assert records(engine) == {}
+    assert list(lookups_of(engine)) == ["CVE-2026-1000"]
+
+
+def test_nothing_to_ask_about_is_no_request_and_no_word(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "plain", 2)
+
+    cycle(engine, nvd_source())
+
+    assert feeds.sent == []
+    assert logs == []
+    assert "nvd" not in states(engine)
+
+
+@pytest.mark.parametrize("configured", [[], [nvd_source(enabled=False)]])
+def test_nvd_is_not_asked_unless_it_is_a_source_that_is_switched_on(
+    configured: list[Source], engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 2, 1000)
+
+    cycle(engine, *configured)
+
+    assert feeds.sent == []
+
+
+# When NVD is asked again
+
+
+def test_a_fresh_cve_is_asked_about_again_soon_and_an_old_one_seldom(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, 1000, 2000, 3000, 4000)
+    nvd.answers["CVE-2026-1000"] = nvd_record("CVE-2026-1000", published="2026-12-18T10:00:00.000")
+    nvd.answers["CVE-2026-2000"] = nvd_record("CVE-2026-2000", published="2026-12-08T12:00:00.000")
+    nvd.answers["CVE-2026-3000"] = nvd_record("CVE-2026-3000", published="2019-02-17T04:29:00.330")
+    nvd.answers["CVE-2026-4000"] = NO_RECORD
+
+    cycle(engine, nvd_source(poll_minutes=360))
+
+    assert lookups_of(engine) == {
+        # Published two hours ago: after the six hours of the source, the least it waits.
+        "CVE-2026-1000": NOW + timedelta(hours=6),
+        # Ten days old: after half its age.
+        "CVE-2026-2000": NOW + timedelta(days=5),
+        # Years old: after thirty days, the most it waits.
+        "CVE-2026-3000": NOW + timedelta(days=30),
+        # Not known to NVD: its age counts from this first question.
+        "CVE-2026-4000": NOW + timedelta(hours=6),
+    }
+
+
+def test_a_cve_is_asked_about_again_when_its_time_has_come(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, 1000)
+    fresh = "2026-12-18T10:00:00.000"
+    nvd.answers["CVE-2026-1000"] = nvd_record(
+        "CVE-2026-1000", score=0.0, status="Received", published=fresh
+    )
+    api = nvd_source(poll_minutes=360)
+    cycle(engine, api)
+
+    cycle(engine, api, now=NOW + timedelta(hours=5, minutes=59))
+    assert nvd.asked == ["CVE-2026-1000"]
+
+    # The vendor has scored it in the meantime.
+    nvd.answers["CVE-2026-1000"] = nvd_record(
+        "CVE-2026-1000", score=8.1, status="Analyzed", published=fresh
+    )
+    cycle(engine, api, now=NOW + timedelta(hours=6))
+
+    assert nvd.asked == ["CVE-2026-1000", "CVE-2026-1000"]
+    assert records(engine) == {"CVE-2026-1000": 8.1}
+
+
+def test_a_cve_nvd_did_not_know_is_asked_about_later_by_its_age_since_the_first_question(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, 1000)
+    nvd.answers["CVE-2026-1000"] = NO_RECORD
+    api = nvd_source(poll_minutes=60)
+
+    cycle(engine, api)
+    assert lookups_of(engine) == {"CVE-2026-1000": NOW + timedelta(hours=1)}
+    cycle(engine, api, now=NOW + timedelta(hours=1))
+    assert lookups_of(engine) == {"CVE-2026-1000": NOW + timedelta(hours=2)}
+    cycle(engine, api, now=NOW + timedelta(hours=2))
+    assert lookups_of(engine) == {"CVE-2026-1000": NOW + timedelta(hours=3)}
+    # Ten hours after the first question: half of that from now.
+    cycle(engine, api, now=NOW + timedelta(hours=10))
+    assert lookups_of(engine) == {"CVE-2026-1000": NOW + timedelta(hours=15)}
+
+
+@pytest.mark.parametrize(
+    ("age", "minutes", "wait"),
+    [
+        (timedelta(0), 60, timedelta(hours=1)),
+        (timedelta(hours=1), 60, timedelta(hours=1)),
+        (timedelta(hours=2), 60, timedelta(hours=1)),
+        (timedelta(hours=3), 60, timedelta(hours=1, minutes=30)),
+        (timedelta(days=2), 360, timedelta(days=1)),
+        (timedelta(days=59), 360, timedelta(days=29, hours=12)),
+        (timedelta(days=60), 360, timedelta(days=30)),
+        (timedelta(days=4000), 360, timedelta(days=30)),
+        # A date in the future is no age at all.
+        (timedelta(days=-3), 360, timedelta(hours=6)),
+        (timedelta(days=-4000), 5, timedelta(minutes=5)),
+    ],
+)
+def test_the_wait_is_half_the_age_within_its_bounds(
+    age: timedelta, minutes: int, wait: timedelta
+) -> None:
+    assert worker.next_ask(NOW, NOW - age, minutes) == NOW + wait
+
+
+def test_a_cve_no_recent_item_names_is_not_asked_about_again(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, 1000)
+    api = nvd_source(poll_minutes=60)
+    cycle(engine, api)
+
+    cycle(engine, api, now=NOW + timedelta(days=40))
+
+    assert nvd.asked == ["CVE-2026-1000"]
+
+
+# When NVD fails
+
+
+@pytest.mark.parametrize(
+    "failure", [FetchError("HTTP 403"), FetchError("HTTP 429"), FetchError("timed out")]
+)
+def test_a_lookup_that_failed_pauses_the_lookups(
+    failure: Exception, engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "a", 1, 1000, 2000)
+    nvd.answers["CVE-2026-1000"] = failure
+    nvd.answers["CVE-2026-2000"] = failure
+    api = nvd_source(poll_minutes=360)
+
+    cycle(engine, api)
+
+    # One request, not one for every CVE: NVD has said no.
+    assert nvd.asked == ["CVE-2026-1000"]
+    assert records(engine) == {}
+    state = states(engine)["nvd"]
+    assert (state.consecutive_failures, state.kind) == (1, "signals")
+    # Five minutes, and not the six hours of the source.
+    assert state.next_poll_at == NOW + timedelta(minutes=5)
+    assert events(logs, "source failed") == [
+        {
+            "event": "source failed",
+            "log_level": "warning",
+            "source": "nvd",
+            "reason": str(failure),
+            "failures": 1,
+            "retry_minutes": 5,
+            "asked": 0,
+            "found": 0,
+        }
+    ]
+
+    cycle(engine, api, now=NOW + timedelta(minutes=4, seconds=59))
+    assert nvd.asked == ["CVE-2026-1000"]
+
+    del nvd.answers["CVE-2026-1000"], nvd.answers["CVE-2026-2000"]
+    cycle(engine, api, now=NOW + timedelta(minutes=5))
+    assert nvd.asked == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert states(engine)["nvd"].consecutive_failures == 0
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [FetchError("the response is too large"), FetchError("HTTP 503"), RuntimeError("a bug")],
+)
+def test_a_cve_whose_lookup_keeps_failing_does_not_stand_in_front_of_the_others(
+    failure: Exception, engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    # The newest, so it is the first to be asked about, every time.
+    name_cves(engine, "newest", 1, 3000)
+    name_cves(engine, "older", 2, 2000)
+    name_cves(engine, "oldest", 3, 1000)
+    asked_before = {"CVE-2026-1000": NOW - timedelta(days=2)}
+    with engine.begin() as connection:
+        save_nvd_lookup(
+            connection, "CVE-2026-1000", now=asked_before["CVE-2026-1000"], next_ask_at=NOW
+        )
+    nvd.answers["CVE-2026-3000"] = failure
+    api = nvd_source(poll_minutes=360)
+
+    cycle(engine, api)
+    cycle(engine, api, now=NOW + timedelta(minutes=5))
+
+    # It is set aside like a CVE that was asked about, and the next attempt goes on to the
+    # one that was never asked about and to the one that is due again.
+    assert nvd.asked == ["CVE-2026-3000", "CVE-2026-2000", "CVE-2026-1000"]
+    assert sorted(records(engine)) == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert lookups_of(engine)["CVE-2026-3000"] == NOW + timedelta(hours=6)
+    assert states(engine)["nvd"].consecutive_failures == 0
+
+    # Its turn comes again after the wait of the source, and not before.
+    cycle(engine, api, now=NOW + timedelta(hours=5, minutes=59))
+    assert nvd.asked.count("CVE-2026-3000") == 1
+    del nvd.answers["CVE-2026-3000"]
+    cycle(engine, api, now=NOW + timedelta(hours=6))
+    assert nvd.asked.count("CVE-2026-3000") == 2
+    assert "CVE-2026-3000" in records(engine)
+
+
+def test_while_nvd_answers_nothing_one_cve_is_set_aside_with_each_attempt(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, *range(1000, 1010))
+    for number in range(1000, 1010):
+        nvd.answers[f"CVE-2026-{number}"] = FetchError("HTTP 503")
+    api, now = nvd_source(poll_minutes=360), NOW
+
+    for _attempt in range(3):
+        cycle(engine, api, now=now)
+        now = states(engine)["nvd"].next_poll_at or now
+
+    # Three attempts in thirty-five minutes, three CVEs that wait six hours, seven untouched.
+    assert len(nvd.asked) == len(set(nvd.asked)) == 3
+    assert len(lookups_of(engine)) == 3
+    assert now == NOW + timedelta(minutes=35)
+
+
+def test_the_pause_doubles_with_each_failure_in_a_row(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, *range(1000, 1004))
+    for number in range(1000, 1004):
+        nvd.answers[f"CVE-2026-{number}"] = FetchError("HTTP 403")
+    api = nvd_source()
+    now = NOW
+    waits = []
+
+    for _attempt in range(4):
+        cycle(engine, api, now=now)
+        state = states(engine)["nvd"]
+        assert state.next_poll_at is not None
+        waits.append(state.next_poll_at - now)
+        now = state.next_poll_at
+
+    assert waits == [timedelta(minutes=minutes) for minutes in (5, 10, 20, 40)]
+
+
+def test_what_was_found_before_a_failure_is_kept(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "a", 3, 1000)
+    name_cves(engine, "b", 2, 2000)
+    name_cves(engine, "c", 1, 3000)
+    nvd.answers["CVE-2026-1000"] = FetchError("HTTP 503")
+
+    cycle(engine, nvd_source())
+
+    # The newest first, so the two that worked are the two newer ones.
+    assert nvd.asked == ["CVE-2026-3000", "CVE-2026-2000", "CVE-2026-1000"]
+    assert sorted(records(engine)) == ["CVE-2026-2000", "CVE-2026-3000"]
+    # The one that failed is set aside with them, to be asked about again later.
+    assert sorted(lookups_of(engine)) == ["CVE-2026-1000", "CVE-2026-2000", "CVE-2026-3000"]
+    [failed] = events(logs, "source failed")
+    assert (failed["reason"], failed["asked"], failed["found"]) == ("HTTP 503", 2, 2)
+    assert events(logs, "source polled") == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (b"<html><body>Request forbidden by administrative rules.</body></html>", "not valid JSON"),
+        (b'{"message": "Invalid apiKey."}', "not an answer of the NVD API"),
+        (nvd_record("CVE-2026-9999"), "the answer is about another CVE"),
+        (NotModified(), "the answer says nothing has changed, and nothing was sent to compare"),
+    ],
+)
+def test_an_answer_that_cannot_be_read_pauses_the_lookups_and_moves_on_from_that_cve(
+    answer: bytes | NotModified, reason: str, engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "a", 2, 1000)
+    name_cves(engine, "b", 1, 2000)
+    nvd.answers["CVE-2026-2000"] = answer  # type: ignore[assignment]  # NotModified is an answer too
+    api = nvd_source(poll_minutes=360)
+
+    cycle(engine, api)
+
+    assert nvd.asked == ["CVE-2026-2000"]
+    [failed] = events(logs, "source failed")
+    assert (failed["reason"], failed["failures"], failed["retry_minutes"]) == (reason, 1, 5)
+    # Asked about and without a record: one bad answer must not stand in front of every
+    # other CVE for ever.
+    assert lookups_of(engine) == {"CVE-2026-2000": NOW + timedelta(hours=6)}
+    assert records(engine) == {}
+
+    cycle(engine, api, now=NOW + timedelta(minutes=5))
+
+    assert nvd.asked == ["CVE-2026-2000", "CVE-2026-1000"]
+    assert records(engine) == {"CVE-2026-1000": 9.8}
+
+
+def test_an_unexpected_error_in_a_lookup_is_a_failure_with_a_traceback(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "a", 1, 1000)
+    nvd.answers["CVE-2026-1000"] = RuntimeError("a bug nobody expected")
+
+    cycle(engine, nvd_source(), source("alpha"))
+
+    [unexpected] = events(logs, "source failed unexpectedly")
+    assert (unexpected["source"], unexpected["exc_info"]) == ("nvd", True)
+    [failed] = events(logs, "source failed")
+    assert (failed["reason"], failed["retry_minutes"]) == ("unexpected error", 5)
+    # The feeds were polled all the same.
+    assert links(engine) == ["https://example.com/alpha", "https://news.example/a"]
+
+
+def test_a_record_and_the_note_that_nvd_was_asked_are_saved_together_or_not_at_all(
+    engine: Engine, feeds: Feeds, nvd: Nvd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name_cves(engine, "a", 1, 1000)
+
+    calls: list[str] = []
+
+    def fail_once(connection: Any, cve_id: str, **options: Any) -> None:
+        calls.append(cve_id)
+        if len(calls) == 1:
+            raise RuntimeError("the disk is full")
+        save_nvd_lookup(connection, cve_id, **options)
+
+    monkeypatch.setattr(worker, "save_nvd_lookup", fail_once)
+
+    cycle(engine, nvd_source())
+
+    # The record went with the note that failed. Then the CVE was set aside, on its own.
+    assert records(engine) == {}
+    assert list(lookups_of(engine)) == ["CVE-2026-1000"]
+    assert states(engine)["nvd"].consecutive_failures == 1
+
+
+def test_neither_the_address_nor_the_key_of_nvd_is_ever_logged(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    name_cves(engine, "a", 4, 1000)
+    name_cves(engine, "b", 3, 2000)
+    name_cves(engine, "c", 2, 3000)
+    name_cves(engine, "d", 1, 4000)
+    nvd.answers["CVE-2026-3000"] = b"not json"
+    nvd.answers["CVE-2026-2000"] = FetchError("HTTP 403")
+    nvd.answers["CVE-2026-1000"] = RuntimeError("a bug nobody expected")
+    api, now = nvd_source(), NOW
+
+    for _attempt in range(4):
+        cycle(engine, api, now=now, lookups=quickly(key=NVD_KEY))
+        now += timedelta(hours=2)
+
+    assert len(events(logs, "source failed")) >= 3
+    for private in (PRIVATE_VALUE, NVD_KEY, "nvd.example"):
+        assert private not in repr(logs)
+
+
+# The pace of the questions
+
+
+def test_lookups_keep_their_distance_within_a_cycle_and_from_one_cycle_to_the_next(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, *range(1000, 1006))
+    lookups = quickly(per_cycle=3, spacing=0.05)
+
+    cycle(engine, nvd_source(), lookups=lookups)
+    cycle(engine, nvd_source(), now=NOW + timedelta(minutes=1), lookups=lookups)
+
+    moments = [moment for _url, _headers, moment in feeds.sent]
+    assert len(moments) == 6
+    gaps = [later - earlier for earlier, later in itertools.pairwise(moments)]
+    # A timer may fire a hair early. The distance is from the start of one to the start of the next.
+    assert min(gaps) >= 0.049
+
+
+def test_the_first_lookup_does_not_wait(engine: Engine, feeds: Feeds, nvd: Nvd) -> None:
+    name_cves(engine, "a", 1, 1000)
+    started = time.monotonic()
+
+    cycle(engine, nvd_source(), lookups=quickly(spacing=5.0))
+
+    assert time.monotonic() - started < 1
+    assert nvd.asked == ["CVE-2026-1000"]
+
+
+@pytest.mark.parametrize(("key", "allowed"), [(None, 5), (NVD_KEY, 50)])
+def test_the_pace_stays_under_what_nvd_allows(key: str | None, allowed: int) -> None:
+    lookups = worker.NvdLookups.with_key(key)
+
+    # NVD counts the requests of any thirty seconds. At this distance fewer than the limit
+    # fit into them, with a tenth to spare.
+    assert lookups.per_cycle == allowed
+    assert lookups.spacing == pytest.approx(30 / allowed * 1.1)
+    assert math.floor(30 / lookups.spacing) + 1 <= allowed
+    assert lookups.key == key
+
+
+def test_a_lookup_that_is_stopped_half_way_leaves_nothing_behind(
+    settings: Settings, feeds: Feeds, nvd: Nvd, quick: None
+) -> None:
+    write_sources(
+        settings,
+        text=NVD_ALONE,
+    )
+    engine = create_database_engine(settings)
+    name_cves(engine, "a", 1, 1000, now=datetime.now(UTC))
+    feeds.seconds = 30
+
+    async def scenario(stop: asyncio.Event) -> None:
+        await until(lambda: feeds.in_flight == 1)
+        stop.set()
+
+    serving(settings, scenario)
+
+    assert records(engine) == {}
+    assert lookups_of(engine) == {}
+    engine.dispose()
+
+
+def test_the_worker_asks_nvd_with_the_key_of_its_settings(
+    settings: Settings, feeds: Feeds, nvd: Nvd, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_sources(
+        settings,
+        text=NVD_ALONE,
+    )
+    engine = create_database_engine(settings)
+    name_cves(engine, "a", 1, 1000, now=datetime.now(UTC))
+    engine.dispose()
+    monkeypatch.setenv("TFA_NVD_API_KEY", NVD_KEY)
+
+    worker.run(load_settings(), once=True)
+
+    assert [(url, headers) for url, headers, _moment in feeds.sent] == [
+        ("https://nvd.example/cves?cveId=CVE-2026-1000", {"apiKey": NVD_KEY})
+    ]
 
 
 # When a source is due

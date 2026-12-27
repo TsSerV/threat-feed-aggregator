@@ -164,6 +164,127 @@ def test_it_says_who_is_asking_and_accepts_only_gzip() -> None:
     assert "authorization" not in request.headers
 
 
+# Headers of the caller's own
+
+
+def test_a_header_of_the_callers_is_sent_with_the_request() -> None:
+    network = Network()
+
+    network.get(headers={"apiKey": PRIVATE_VALUE}, etag='"abc"')
+
+    [request] = network.requests
+    assert request.headers["apikey"] == PRIVATE_VALUE
+    # Next to what the fetcher sends itself, not in its place.
+    assert request.headers["if-none-match"] == '"abc"'
+    assert request.headers["accept-encoding"] == "gzip"
+    assert request.headers["host"] == "feeds.example.com"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "/moved",
+        "https://feeds.example.com/moved",
+        "https://www.feeds.example.com/moved",
+        "https://example.com/moved",
+    ],
+)
+def test_a_header_of_the_callers_is_not_sent_on_after_a_redirect(location: str) -> None:
+    # It can be a key, and it was meant for the address in the registry and for no other,
+    # not even one on the same host.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return redirect(location) if request.url.path == "/feed.xml" else feed(request)
+
+    network = Network(handler, {"www.feeds.example.com": ["8.8.8.8"], "example.com": ["8.8.4.4"]})
+
+    network.get(headers={"apiKey": PRIVATE_VALUE}, etag='"abc"')
+
+    first, second = network.requests
+    assert first.headers["apikey"] == PRIVATE_VALUE
+    assert "apikey" not in second.headers
+    assert PRIVATE_VALUE not in repr(second.headers.raw)
+    # What says which copy the caller has still goes along.
+    assert second.headers["if-none-match"] == '"abc"'
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Host",
+        "host",
+        "User-Agent",
+        "Accept",
+        "Accept-Encoding",
+        "If-None-Match",
+        "If-Modified-Since",
+        "Connection",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Cookie",
+        "",
+        "api key",
+        "api:key",
+        "api\nkey",
+        "ключ",
+    ],
+)
+def test_a_header_the_fetcher_sets_itself_or_cannot_send_is_a_mistake_of_the_caller(
+    name: str,
+) -> None:
+    network = Network(unreachable)
+
+    with pytest.raises(ValueError, match="not a header a caller can add"):
+        network.get(headers={name: "value"})
+
+    assert network.requests == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "two words", "line\nbreak", "carriage\rreturn", "null\x00byte", "ключ", "x" * 1001],
+)
+def test_a_header_value_that_cannot_be_sent_is_a_mistake_of_the_caller(value: str) -> None:
+    network = Network(unreachable)
+
+    with pytest.raises(ValueError, match="not a header a caller can add") as error:
+        network.get(headers={"apiKey": value})
+
+    # The value can be a key that was pasted wrongly. It is not repeated.
+    assert value == "" or value not in str(error.value)
+    assert network.requests == []
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        lambda _request: httpx.Response(403, headers={"message": "Invalid apiKey."}),
+        lambda _request: redirect("https://other.example/feed.xml"),
+        lambda _request: page(b"x" * 6_000_000),
+    ],
+)
+def test_a_failure_never_repeats_a_header_of_the_callers(handler: Handler) -> None:
+    network = Network(handler)
+
+    assert PRIVATE_VALUE not in network.refuse(headers={"apiKey": PRIVATE_VALUE})
+
+
+def test_a_fetch_without_headers_of_the_callers_sends_none() -> None:
+    network = Network()
+
+    network.get()
+    network.get(headers={})
+
+    for request in network.requests:
+        # "connection" is the HTTP library's own.
+        assert sorted(request.headers) == [
+            "accept",
+            "accept-encoding",
+            "connection",
+            "host",
+            "user-agent",
+        ]
+
+
 @pytest.mark.parametrize("status", [201, 204, 206, 400, 401, 403, 404, 410, 429, 500, 503])
 def test_any_other_status_is_a_failure(status: int) -> None:
     network = Network(lambda _request: httpx.Response(status, content=b"<rss/>"))

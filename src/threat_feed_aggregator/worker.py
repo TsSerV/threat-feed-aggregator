@@ -5,25 +5,45 @@ data gives signals about CVEs: each is read by its adapter and stored in its own
 source that fails waits longer before each further attempt and never holds up the others. The
 sources file is read again on every turn of the loop, so a source can be added or switched
 off without a restart.
+
+NVD is not polled as a whole. At the end of a cycle it is asked about a few of the CVEs that
+items name, one request for each, at a pace that stays under the limit of its API.
 """
 
 import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import structlog
 from sqlalchemy import Connection, Engine
 
-from threat_feed_aggregator import epss, kev, rss
+from threat_feed_aggregator import epss, kev, nvd, rss
 from threat_feed_aggregator.database import create_database_engine
-from threat_feed_aggregator.fetcher import DEFAULT_LIMITS, FetchError, Limits, NotModified, fetch
+from threat_feed_aggregator.fetcher import (
+    DEFAULT_LIMITS,
+    Fetched,
+    FetchError,
+    Limits,
+    NotModified,
+    fetch,
+)
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import normalise
 from threat_feed_aggregator.settings import Settings
-from threat_feed_aggregator.signals import Refused, replace_epss, replace_kev
-from threat_feed_aggregator.sources import Source, SourcesError, load_sources
+from threat_feed_aggregator.signals import (
+    Due,
+    Refused,
+    due_nvd_lookups,
+    replace_epss,
+    replace_kev,
+    save_nvd,
+    save_nvd_lookup,
+)
+from threat_feed_aggregator.sources import LOOKUP_ADAPTER, Source, SourcesError, load_sources
 from threat_feed_aggregator.store import load_source_states, save_source_state, store_entries
 
 log = structlog.stdlib.get_logger()
@@ -43,7 +63,7 @@ HEARTBEAT_MAX_AGE = 90
 
 # What a source can do wrong without it being a fault of this program. Each says why in
 # words that are safe to log.
-SOURCE_ERRORS = (FetchError, rss.FeedError, kev.KevError, epss.EpssError, Refused)
+SOURCE_ERRORS = (FetchError, rss.FeedError, kev.KevError, epss.EpssError, nvd.NvdError, Refused)
 
 # What a reader hands back: the part of a poll that writes, to run inside the transaction
 # that also saves the state of the source. It returns the counts for the log line.
@@ -109,6 +129,52 @@ LIMITS: dict[str, Limits] = {
 }
 
 
+# The NVD API answers this many requests in any thirty seconds: a few without a key, ten
+# times as many with one. Past that it refuses, and it may block whoever keeps asking.
+NVD_WINDOW_SECONDS = 30.0
+NVD_REQUESTS = 5
+NVD_REQUESTS_WITH_KEY = 50
+# Requests are a tenth further apart than the limit asks, so that a clock that runs a little
+# differently at NVD does not count one more.
+NVD_MARGIN = 1.1
+# After a lookup failed, how long the lookups pause, twice as long with each further failure.
+# Much shorter than the interval of the source, which is how soon one CVE is asked about again.
+NVD_RETRY_MINUTES = 5
+# A CVE is asked about again only while an item published within this time names it.
+NVD_ACTIVE = timedelta(days=30)
+# The longest wait before a CVE that is still named is asked about again.
+NVD_MAX_WAIT = timedelta(days=30)
+
+
+@dataclass
+class NvdLookups:
+    """How NVD is asked, and when it was asked last. One of these lives as long as the worker,
+    so the pace holds from one cycle to the next.
+    """
+
+    # Sent in a request header. Kept out of what a log or an error could print.
+    key: str | None = field(repr=False)
+    # How many CVEs one cycle asks about: as many as NVD answers in thirty seconds.
+    per_cycle: int
+    # Seconds from the start of one request to the start of the next.
+    spacing: float
+    # On the clock that only runs forward, or nothing before the first request.
+    last_request: float | None = None
+
+    @classmethod
+    def with_key(cls, key: str | None) -> NvdLookups:
+        requests = NVD_REQUESTS_WITH_KEY if key else NVD_REQUESTS
+        return cls(key=key, per_cycle=requests, spacing=NVD_WINDOW_SECONDS / requests * NVD_MARGIN)
+
+    async def wait_for_turn(self) -> None:
+        """Wait until the next request may start, and take the turn."""
+        if self.last_request is not None:
+            wait = self.last_request + self.spacing - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+        self.last_request = time.monotonic()
+
+
 def run(settings: Settings, *, once: bool = False) -> None:
     """Run the worker until it is told to stop, or for one round with `once`."""
     asyncio.run(_run(settings, once))
@@ -129,15 +195,18 @@ async def serve(settings: Settings, *, once: bool, stop: asyncio.Event) -> None:
     sources: Sequence[Source] = load_sources(settings.config_dir)
     log.info("sources loaded", **_count(sources))
     engine = create_database_engine(settings)
+    key = settings.nvd_api_key.get_secret_value() if settings.nvd_api_key else None
+    lookups = NvdLookups.with_key(key)
     try:
         if once:
-            await run_cycle(engine, sources, now=datetime.now(UTC))
+            await run_cycle(engine, sources, now=datetime.now(UTC), lookups=lookups)
             return
         heartbeat = asyncio.create_task(_beat(settings))
         try:
             reported: list[str] = []
             while True:
-                if await _stopped_during(run_cycle(engine, sources, now=datetime.now(UTC)), stop):
+                cycle = run_cycle(engine, sources, now=datetime.now(UTC), lookups=lookups)
+                if await _stopped_during(cycle, stop):
                     break
                 if await _stopped_during(asyncio.sleep(TICK_SECONDS), stop):
                     break
@@ -187,10 +256,18 @@ def _count(sources: Sequence[Source]) -> dict[str, int]:
     return {"total": len(sources), "enabled": sum(source.enabled for source in sources)}
 
 
-async def run_cycle(engine: Engine, sources: Sequence[Source], *, now: datetime) -> None:
+async def run_cycle(
+    engine: Engine,
+    sources: Sequence[Source],
+    *,
+    now: datetime,
+    lookups: NvdLookups | None = None,
+) -> None:
     """Poll every enabled source that is due at `now`, a few at a time.
 
-    The sources whose document is large come last, one by one: see POLLED_ALONE.
+    The sources whose document is large come after those, one by one: see POLLED_ALONE. Last
+    of all NVD is asked about the CVEs that items name, the items of this cycle among them.
+    `lookups` is what the worker keeps about its questions to NVD; without it they start anew.
     """
     with engine.connect() as connection:
         states = load_source_states(connection)
@@ -201,12 +278,15 @@ async def run_cycle(engine: Engine, sources: Sequence[Source], *, now: datetime)
             await poll(engine, source, states.get(source.id), now=now)
 
     due = [source for source in sources if source.enabled and _is_due(states.get(source.id), now)]
-    await asyncio.gather(
-        *(poll_in_turn(source) for source in due if source.adapter not in POLLED_ALONE)
-    )
+    apart = POLLED_ALONE | {LOOKUP_ADAPTER}
+    await asyncio.gather(*(poll_in_turn(source) for source in due if source.adapter not in apart))
     for source in due:
         if source.adapter in POLLED_ALONE:
             await poll(engine, source, states.get(source.id), now=now)
+    for source in due:
+        if source.adapter == LOOKUP_ADAPTER:
+            lookups = lookups or NvdLookups.with_key(None)
+            await look_up(engine, source, states.get(source.id), lookups, now=now)
 
 
 def _is_due(state: SourceState | None, now: datetime) -> bool:
@@ -264,11 +344,161 @@ def _save_nothing(_connection: Connection) -> dict[str, int | str]:
     return {}
 
 
-def _record_failure(
-    engine: Engine, source: Source, previous: SourceState, reason: str, now: datetime
+async def look_up(
+    engine: Engine,
+    source: Source,
+    state: SourceState | None,
+    lookups: NvdLookups,
+    *,
+    now: datetime,
 ) -> None:
+    """Ask NVD about the CVEs that are due, as many as one cycle may. A failure is recorded
+    here, never raised.
+
+    Each answer is saved by itself, with the note that NVD was asked, so what was found
+    before a failure stays. A failure ends the questions of this cycle and pauses them. The
+    CVE it happened with is set aside as if it had been asked about: whether the fault lies
+    with NVD or with that one CVE cannot be told, and a CVE that fails every time must not
+    stand in front of all the others for ever.
+    """
+    previous = state or SourceState(source_id=source.id, consecutive_failures=0)
+    with engine.connect() as connection:
+        due, waiting = due_nvd_lookups(
+            connection, now=now, active_since=now - NVD_ACTIVE, limit=lookups.per_cycle
+        )
+    if not due:
+        return
+    headers = {"apiKey": lookups.key} if lookups.key else None
+    found = unknown = 0
+    asking = due[0]
+    try:
+        for cve in due:
+            asking = cve
+            await lookups.wait_for_turn()
+            # No validators: NVD sends none, so there is nothing to compare a later answer with.
+            fetched = await fetch(_lookup_address(str(source.url), cve.cve_id), headers=headers)
+            record = _read_answer(engine, source, cve, fetched, now)
+            found += record is not None
+            unknown += record is None
+    except SOURCE_ERRORS as error:
+        _set_aside(engine, source, asking, now)
+        _record_failure(
+            engine,
+            source,
+            previous,
+            str(error),
+            now,
+            first_wait=NVD_RETRY_MINUTES,
+            asked=found + unknown,
+            found=found,
+        )
+        return
+    except Exception:
+        log.exception("source failed unexpectedly", source=source.id)
+        _set_aside(engine, source, asking, now)
+        _record_failure(
+            engine, source, previous, "unexpected error", now, first_wait=NVD_RETRY_MINUTES
+        )
+        return
+    with engine.begin() as connection:
+        save_source_state(
+            connection,
+            SourceState(
+                source_id=source.id,
+                etag=None,
+                last_modified=None,
+                last_success_at=now,
+                consecutive_failures=0,
+                # Due again with the next cycle: the interval of this source is not how often
+                # NVD is asked, but how soon it is asked about the same CVE again.
+                next_poll_at=now,
+                kind=source.kind,
+            ),
+        )
+    # The source is named by its id. Its address can carry a token, and is never logged.
+    log.info(
+        "source polled",
+        source=source.id,
+        asked=found + unknown,
+        found=found,
+        unknown=unknown,
+        left=waiting - found - unknown,
+    )
+
+
+def _read_answer(
+    engine: Engine,
+    source: Source,
+    cve: Due,
+    fetched: Fetched | NotModified,
+    now: datetime,
+) -> nvd.Record | None:
+    """Store what NVD answered about one CVE, and that it was asked. The record, or None when
+    NVD has none.
+    """
+    if isinstance(fetched, NotModified):
+        raise nvd.NvdError("the answer says nothing has changed, and nothing was sent to compare")
+    record = nvd.parse(fetched.body, cve.cve_id)
+    # The age of a CVE counts from the day it was published, or, as long as NVD gives none,
+    # from the first time it was asked about.
+    known_since = (record.published_at if record else None) or cve.first_asked_at or now
+    with engine.begin() as connection:
+        if record is not None:
+            save_nvd(connection, record)
+        save_nvd_lookup(
+            connection,
+            cve.cve_id,
+            now=now,
+            next_ask_at=next_ask(now, known_since, source.poll_minutes),
+        )
+    return record
+
+
+def _set_aside(engine: Engine, source: Source, cve: Due, now: datetime) -> None:
+    """Note a CVE whose lookup failed as asked about, so that the next attempt starts with
+    another. It is asked about again like a CVE that NVD does not know yet.
+    """
+    with engine.begin() as connection:
+        save_nvd_lookup(
+            connection,
+            cve.cve_id,
+            now=now,
+            next_ask_at=next_ask(now, cve.first_asked_at or now, source.poll_minutes),
+        )
+
+
+def next_ask(now: datetime, known_since: datetime, least_minutes: int) -> datetime:
+    """When NVD is asked about a CVE again: after half its age. A record changes most in its
+    first days, when the vendor and NVD add to it, and hardly at all after months. Not sooner
+    than the interval of the source, and not later than thirty days.
+    """
+    # A date in the future gives an age below nothing, and with it the least wait.
+    age = now - known_since
+    return now + min(max(age / 2, timedelta(minutes=least_minutes)), NVD_MAX_WAIT)
+
+
+def _lookup_address(address: str, cve_id: str) -> str:
+    """The registry address with the question about one CVE added to what it already asks."""
+    parts = urlsplit(address)
+    query = [*parse_qsl(parts.query, keep_blank_values=True), ("cveId", cve_id)]
+    return urlunsplit(parts._replace(query=urlencode(query), fragment=""))
+
+
+def _record_failure(
+    engine: Engine,
+    source: Source,
+    previous: SourceState,
+    reason: str,
+    now: datetime,
+    *,
+    first_wait: int | None = None,
+    **counts: int,
+) -> None:
+    """Remember that a source failed, and say so. `first_wait` is the wait after one failure,
+    in minutes, where it is not the interval of the source; `counts` go into the log line.
+    """
     failures = previous.consecutive_failures + 1
-    wait = retry_minutes(source.poll_minutes, failures)
+    wait = retry_minutes(first_wait or source.poll_minutes, failures)
     with engine.begin() as connection:
         save_source_state(
             connection,
@@ -283,7 +513,12 @@ def _record_failure(
             ),
         )
     log.warning(
-        "source failed", source=source.id, reason=reason, failures=failures, retry_minutes=wait
+        "source failed",
+        source=source.id,
+        reason=reason,
+        failures=failures,
+        retry_minutes=wait,
+        **counts,
     )
 
 
