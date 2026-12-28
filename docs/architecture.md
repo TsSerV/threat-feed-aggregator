@@ -192,11 +192,29 @@ weights:
   kev: 30
 ```
 
-- A product is matched by its `name` and by its `aliases`, as whole words and whatever their case. They are plain words: none is read as a pattern.
+- A product is matched by its `name` and by its `aliases`, as whole words and whatever their case. They are plain words: none is read as a pattern. The next part says how.
 - `cpe` lists the names NVD files the product under, as `vendor:product`. It is a list because vendors change: nginx is `f5:nginx` in newer records and `nginx:nginx` in older ones. It is optional, because most new records carry the vendor's own words and no CPE name (§4), and those are matched by name and alias.
 - `thresholds` and `weights` are optional, key by key: what the file leaves out keeps its default, which the table below gives. A threshold lies between 0 and 1000 and `feed` is not above `priority`. A weight lies between 0 and 1000, and `muted`, the one that takes away, between -1000 and 0.
 - The whole file is checked before any of it is used, like the sources file: an unknown key, a key given twice, a value of another type than the key expects, a name that two products share. A profile holds at most 500 products, each with at most 50 aliases and 20 CPE names. Without the file the profile is empty, nothing matches, and the dashboard is a plain reader.
 - The file is private: it lists what its owner runs. A message about a mistake names the place, such as `product 2 aliases 3`, and repeats neither a value nor a key of the file. A profile that is printed says how many products it holds and not which.
+
+### Matching
+
+Two questions are asked of the profile, and fixed rules answer both.
+
+**Is a product named in a text?** It is when its name or one of its aliases stands there as a whole word, whatever its case. A name starts a word, so `.NET` is not found in "example.net". It ends one too, unless it ends in a sign itself: `Java` is not found in "JavaScript", and `C++` is found in "C++20". A hyphen between the words of a name counts as a space, either way round, so `Argo CD` finds "argo-cd". Letters are compared composed and without case, and a letter of another script that looks the same is another letter. No sign in a name is read as a pattern. Muted keywords are looked for in the same way.
+
+**Does a CVE affect a product?** That is decided by what the record of the CVE at NVD names (§4): the CPE names that NVD assigned, and the vendor's own words.
+
+- Where the profile gives CPE names for a product and the record has CPE names, the two are compared, vendor and product both, and nothing else counts. That is the exact answer, and it keeps `nginx` apart from "NGINX Ingress Controller".
+- In every other case the names of the product are looked for in the names of the record, each read as vendor and product together, with the underscores of a CPE name as spaces. That covers the records NVD has not analysed, which are most of the new ones: of 41 records read on 2026-12-28, 34 had the vendor's words alone. It also covers a product for which the profile gives no CPE name.
+- Because the vendor is part of what is searched, `HashiCorp Vault` does not match Microsoft's "Azure Key Vault", and a vendor entered as a product, such as `Fortinet`, stands for everything of that vendor.
+
+Matching by name has limits, and only a better name avoids them:
+
+- A bare common word matches every name that has the word in it. `Vault` also matches "Azure Key Vault", `Apache` matches every product of the Apache Software Foundation, and `Go` matches the package "aws-lambda-go-alpha".
+- A name that the vendor writes otherwise is not found: `Log4j` does not match "Log4j2". Such forms belong in `aliases`.
+- A short name that is also a word of the language, such as `Go`, matches that word in a title.
 
 ### Relevance score
 

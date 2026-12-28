@@ -6,11 +6,16 @@
 #
 # products        what you run. An article that names one, or a CVE that affects one, rises.
 #   name          what the dashboard calls the product. It is matched too, as a whole word,
-#                 whatever its case.
-#   aliases       other names it goes by, such as k8s. Optional.
+#                 whatever its case: Java is not found in JavaScript. A hyphen counts as a
+#                 space, so Argo CD also finds argo-cd.
+#   aliases       other names it goes by, such as k8s. Optional. A bare common word matches
+#                 widely: Vault also finds Azure Key Vault, where HashiCorp Vault does not.
+#                 A vendor as a name, such as Fortinet, finds every CVE of that vendor.
 #   cpe           the names NVD files it under, as vendor:product in lower case. Optional, and
 #                 a list, because vendors change: nginx is f5:nginx and, in older records,
-#                 nginx:nginx. Look a product up at https://nvd.nist.gov/products/cpe/search
+#                 nginx:nginx. Where a CVE's record has such names, they decide alone, which
+#                 is exact; most new records have none yet, and are matched by name.
+#                 Look a product up at https://nvd.nist.gov/products/cpe/search
 # muted_keywords  words that push an article down, such as webinar.
 # thresholds      the score from which an article is pinned as a priority, and the score from
 #                 which it is shown at all. News and analysis are always shown.
