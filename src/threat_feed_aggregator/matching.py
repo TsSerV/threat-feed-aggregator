@@ -124,20 +124,32 @@ class Matcher:
             frozenset(_cpe_name(*name.partition(":")[::2]) for name in product.cpe)
             for product in profile.products
         )
-        self._muted = _Names((keyword, 0) for keyword in profile.muted_keywords)
-        self._muted_keywords = len(profile.muted_keywords)
+        # A keyword that is written twice, in whatever case, is one keyword: the first.
+        written: dict[str, str] = {}
+        for keyword in profile.muted_keywords:
+            written.setdefault(_fold(keyword), keyword)
+        self._muted_keywords = tuple(written.values())
+        self._muted = _Names(
+            (keyword, number) for number, keyword in enumerate(self._muted_keywords)
+        )
 
     def __repr__(self) -> str:
         # How much it looks for, and not what: the names are the operator's stack.
-        return f"Matcher(products={len(self._products)}, muted_keywords={self._muted_keywords})"
+        muted = len(self._muted_keywords)
+        return f"Matcher(products={len(self._products)}, muted_keywords={muted})"
 
-    def products_in(self, text: str) -> tuple[str, ...]:
-        """The products that a text names, each once, in the order of the profile."""
-        return self._named(self._names.owners_in(_fold(text)))
+    def products_in(self, *texts: str) -> tuple[str, ...]:
+        """The products that a text names, each once, in the order of the profile. Of several
+        texts, the products that any of them names: each text is read by itself, so the end
+        of one and the start of the next make no name.
+        """
+        return _chosen(self._products, _in_any(self._names, texts))
 
-    def muted_in(self, text: str) -> bool:
-        """Whether a text has a muted keyword in it."""
-        return bool(self._muted.owners_in(_fold(text)))
+    def muted_in(self, *texts: str) -> tuple[str, ...]:
+        """The muted keywords that a text has in it, or any of several texts, each once, in
+        the order of the profile.
+        """
+        return _chosen(self._muted_keywords, _in_any(self._muted, texts))
 
     def products_affected(self, products: Iterable[object]) -> tuple[str, ...]:
         """The products of the profile among those that the record of a CVE names, each
@@ -166,10 +178,18 @@ class Matcher:
             # Where both sides have CPE names they decide alone: the exact answer.
             if (own & cpe_names if own and cpe_names else number in named)
         }
-        return self._named(affected)
+        return _chosen(self._products, affected)
 
-    def _named(self, numbers: set[int]) -> tuple[str, ...]:
-        return tuple(name for number, name in enumerate(self._products) if number in numbers)
+
+def _in_any(names: _Names, texts: Iterable[str]) -> set[int]:
+    found: set[int] = set()
+    for text in texts:
+        found |= names.owners_in(_fold(text))
+    return found
+
+
+def _chosen(names: tuple[str, ...], numbers: set[int]) -> tuple[str, ...]:
+    return tuple(name for number, name in enumerate(names) if number in numbers)
 
 
 def _cpe_name(vendor: str, product: str) -> tuple[str, str]:
