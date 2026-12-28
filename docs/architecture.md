@@ -218,22 +218,28 @@ Matching by name has limits, and only a better name avoids them:
 
 ### Relevance score
 
-A weighted sum of independent signals. The weights and the thresholds are those of the profile; the table gives the key of each weight and its default.
+A weighted sum of independent signals. The weights and the thresholds are those of the profile; the table gives the key of each weight and its default. A signal counts once, however often it is met: an article that names three products of the stack is no more about the stack than one that names one, and a round-up of thirty CVEs is not thirty times as urgent.
 
 | Signal | Key in `weights` | Default |
 |---|---|---|
-| Stack alias in title (word-boundary match) | `alias_in_title` | +40 |
-| Stack alias in excerpt | `alias_in_excerpt` | +20 |
-| Mentioned CVE affects a profile product | `affected_product` | +40 |
-| Mentioned CVE is in CISA KEV | `kev` | +30 |
-| EPSS ≥ 0.5 / CVSS ≥ 9.0 | `epss` / `cvss` | +15 / +10 |
-| Source tier 1 (official advisory, CERT) | `tier_1` | +10 |
-| Tag `postmortem` or category `analysis` | `postmortem_or_analysis` | +10 |
-| Muted keyword | `muted` | −100 |
+| A product of the stack is named in the title | `alias_in_title` | +40 |
+| A product of the stack is named in the excerpt | `alias_in_excerpt` | +20 |
+| A CVE that the item names affects a product of the stack | `affected_product` | +40 |
+| A CVE that the item names is in CISA KEV | `kev` | +30 |
+| A CVE that the item names has an EPSS score of 0.5 or more / a CVSS score of 9.0 or more | `epss` / `cvss` | +15 / +10 |
+| The source is of tier 1 (official advisory, CERT) | `tier_1` | +10 |
+| The item is a post-mortem, by its tag or by the category of its source, or its source is of the category `analysis` | `postmortem_or_analysis` | +10 |
+| A muted keyword is in the title or in the excerpt | `muted` | −100 |
 
-A score at or above `thresholds.priority` pins the item in the dashboard's Priority group; one at or above `thresholds.feed` shows it in the feed; otherwise it is stored only. Every item carries `reasons`, for example `["stack: terraform (title)", "CVE-2026-1234 in KEV", "EPSS 0.91"]`, and the dashboard shows them.
+The CVSS score is the one that the rule of §4 kept from NVD's record, whatever the version of the standard.
 
-A category floor keeps the news use case intact: items from `news`, `analysis` and `postmortem` sources appear in the feed even with no stack match, ranked below matched items.
+A score at or above `thresholds.priority` pins the item in the dashboard's Priority group; one at or above `thresholds.feed` shows it in the feed; otherwise it is stored only. With the defaults, an official bulletin that names a product of the stack in its title and in its excerpt is a priority (40 + 20 + 10), and so is any item about an exploited CVE of the stack (40 + 30).
+
+**The category floor.** The items of four categories are in the feed whatever their score: `news`, `analysis`, `postmortem` and `gov`. Reading the news is half of what the dashboard is for, and the alerts of CERTs are few and worth a look even when they name nothing of the stack. A bulletin of a vendor has to earn its place, since most are about products the operator does not run. The floor never makes a priority, and items it keeps rank below those that scored. It does not hold for an item with a muted keyword: muting would otherwise do nothing for the very items that are always shown. A muted item that still scores enough is shown.
+
+**Reasons.** Every signal that was met is a reason, one short line, in the order of the table: `stack: Terraform (title and excerpt)`, `CVE-2026-1234 affects Vault`, `CVE-2026-1234 and 2 more in KEV`, `CVE-2026-1234 EPSS 94%`, `CVE-2026-1234 CVSS 9.8`, `official source`, `post-mortem` or `analysis`, `muted: webinar`. Where several CVEs meet a signal, the reason names the first that the item names and counts the rest; for EPSS and CVSS it names the highest. A reason is given also where the weight of its signal is zero: the reasons say what was found, the weights how much it counts. The dashboard shows the reasons with the item. They name products of the profile, so they are as private as the profile: stored for the dashboard and never logged.
+
+The score is a pure function of the item, of what is known about the CVEs it names and of the profile: the same input gives the same score and the same reasons in the same order. A file of made-up items with the score of each is kept with the tests, so that a rule that changes shows as a diff of that file.
 
 Changing the profile re-scores stored items on the next worker cycle.
 

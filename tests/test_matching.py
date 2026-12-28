@@ -222,12 +222,52 @@ def test_a_long_text_is_searched_quickly() -> None:
 def test_a_muted_keyword_is_found_like_a_name() -> None:
     stack = matcher(muted=("webinar", "sponsored post"))
 
-    assert stack.muted_in("Join our Webinar on Thursday")
-    assert stack.muted_in("A SPONSORED POST about backups")
-    assert not stack.muted_in("Webinars are fun")
-    assert not stack.muted_in("A post that was sponsored")
-    assert not stack.muted_in("")
-    assert not matcher().muted_in("Join our webinar")
+    assert stack.muted_in("Join our Webinar on Thursday") == ("webinar",)
+    assert stack.muted_in("A SPONSORED POST about backups") == ("sponsored post",)
+    assert stack.muted_in("Webinars are fun") == ()
+    assert stack.muted_in("A post that was sponsored") == ()
+    assert stack.muted_in("") == ()
+    assert matcher().muted_in("Join our webinar") == ()
+
+
+def test_the_muted_keywords_found_are_given_as_written_in_the_order_of_the_profile() -> None:
+    stack = matcher(muted=("Sponsored Post", "webinar", "WEBINAR", "giveaway"))
+
+    found = stack.muted_in("A webinar, a giveaway and a sponsored post. Another webinar.")
+
+    # A keyword written twice in another case is one keyword, the first.
+    assert found == ("Sponsored Post", "webinar", "giveaway")
+
+
+def test_several_texts_are_read_each_by_itself() -> None:
+    stack = matcher(
+        {"name": "Consul"},
+        {"name": "HashiCorp Vault"},
+        {"name": "Terraform"},
+        muted=("webinar", "sponsored post"),
+    )
+
+    # What any of them names, in the order of the profile, each once.
+    assert stack.products_in("Terraform and Consul", "Nothing", "Consul again") == (
+        "Consul",
+        "Terraform",
+    )
+    assert stack.muted_in("A sponsored post", "", "Join our webinar") == (
+        "webinar",
+        "sponsored post",
+    )
+    # The end of one text and the start of the next make no name.
+    assert stack.products_in("A statement from HashiCorp", "Vault is a common word") == ()
+    assert stack.muted_in("This was sponsored", "post your questions") == ()
+    assert stack.products_in() == ()
+    assert stack.muted_in() == ()
+
+
+def test_muted_keywords_and_products_are_looked_for_apart() -> None:
+    stack = matcher({"name": "Vault"}, muted=("webinar",))
+
+    assert stack.muted_in("A flaw in Vault") == ()
+    assert stack.products_in("Join our webinar") == ()
 
 
 # The products of a CVE

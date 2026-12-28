@@ -1,0 +1,1007 @@
+{
+  "profile": {
+    "products": [
+      {
+        "name": "Terraform",
+        "aliases": [
+          "tf"
+        ],
+        "cpe": [
+          "hashicorp:terraform"
+        ]
+      },
+      {
+        "name": "Vault",
+        "aliases": [
+          "HashiCorp Vault"
+        ]
+      },
+      {
+        "name": "Kubernetes",
+        "aliases": [
+          "k8s"
+        ],
+        "cpe": [
+          "kubernetes:kubernetes"
+        ]
+      },
+      {
+        "name": "PostgreSQL",
+        "aliases": [
+          "Postgres"
+        ],
+        "cpe": [
+          "postgresql:postgresql"
+        ]
+      },
+      {
+        "name": "nginx",
+        "cpe": [
+          "f5:nginx",
+          "nginx:nginx"
+        ]
+      },
+      {
+        "name": "Fortinet"
+      }
+    ],
+    "muted_keywords": [
+      "webinar",
+      "sponsored"
+    ]
+  },
+  "known": {
+    "CVE-2026-1001": {
+      "kev": true,
+      "epss": 0.94,
+      "cvss": 9.8,
+      "products": [
+        {
+          "vendor": "HashiCorp",
+          "product": "Vault",
+          "cpe": false
+        },
+        {
+          "vendor": "HashiCorp",
+          "product": "Vault Enterprise",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1002": {
+      "kev": false,
+      "epss": 0.02,
+      "cvss": 7.5,
+      "products": [
+        {
+          "vendor": "hashicorp",
+          "product": "terraform",
+          "cpe": true
+        },
+        {
+          "vendor": "HashiCorp",
+          "product": "Terraform",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1003": {
+      "kev": true,
+      "epss": 0.61,
+      "cvss": 8.8,
+      "products": [
+        {
+          "vendor": "Example",
+          "product": "Server",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1004": {
+      "kev": false,
+      "epss": 0.31,
+      "cvss": 10.0,
+      "products": [
+        {
+          "vendor": "f5",
+          "product": "nginx_ingress_controller",
+          "cpe": true
+        },
+        {
+          "vendor": "F5",
+          "product": "NGINX Ingress Controller",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1005": {
+      "kev": false,
+      "epss": 0.52,
+      "cvss": 9.1,
+      "products": [
+        {
+          "vendor": "Fortinet",
+          "product": "FortiOS",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1007": {
+      "kev": false,
+      "epss": null,
+      "cvss": 6.5,
+      "products": [
+        {
+          "vendor": "PostgreSQL Global Development Group",
+          "product": "PostgreSQL",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1008": {
+      "kev": true,
+      "epss": null,
+      "cvss": null,
+      "products": []
+    },
+    "CVE-2026-1009": {
+      "kev": false,
+      "epss": 0.5,
+      "cvss": 9.0,
+      "products": []
+    },
+    "CVE-2026-1010": {
+      "kev": false,
+      "epss": 0.49,
+      "cvss": 8.9,
+      "products": []
+    },
+    "CVE-2026-1011": {
+      "kev": false,
+      "epss": null,
+      "cvss": null,
+      "products": [
+        {
+          "vendor": "HashiCorp",
+          "product": "Vault",
+          "cpe": false
+        }
+      ]
+    },
+    "CVE-2026-1012": {
+      "kev": false,
+      "epss": null,
+      "cvss": null,
+      "products": [
+        {
+          "vendor": "Kubernetes",
+          "product": "kubelet",
+          "cpe": false
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "news that names nothing is kept by the floor",
+      "item": {
+        "title": "A flaw in Example Server",
+        "excerpt": "Patch now.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 0,
+        "band": "feed",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "a vendor bulletin that names nothing is stored only",
+      "item": {
+        "title": "A flaw in Example Server",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 0,
+        "band": "stored",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "an alert of a CERT that names nothing is kept by the floor",
+      "item": {
+        "title": "Advice on phishing",
+        "excerpt": "What to look for.",
+        "category": "gov",
+        "tier": 1,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 10,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "official source"
+        ]
+      }
+    },
+    {
+      "name": "an analysis that names nothing",
+      "item": {
+        "title": "How the exploit works",
+        "excerpt": "A long read.",
+        "category": "analysis",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 10,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "analysis"
+        ]
+      }
+    },
+    {
+      "name": "an item of a post-mortem source",
+      "item": {
+        "title": "The outage of 3 December",
+        "excerpt": "What we learned.",
+        "category": "postmortem",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 10,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "post-mortem"
+        ]
+      }
+    },
+    {
+      "name": "an item without a title or an excerpt",
+      "item": {
+        "title": "",
+        "excerpt": "",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 0,
+        "band": "stored",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "a product in the title",
+      "item": {
+        "title": "A flaw in Terraform providers",
+        "excerpt": "Patch now.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 40,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Terraform (title)"
+        ]
+      }
+    },
+    {
+      "name": "a product in the excerpt alone",
+      "item": {
+        "title": "A flaw in a popular tool",
+        "excerpt": "It affects Terraform 1.9.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 20,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Terraform (excerpt)"
+        ]
+      }
+    },
+    {
+      "name": "a product in the title and in the excerpt",
+      "item": {
+        "title": "A flaw in Terraform providers",
+        "excerpt": "Terraform 1.9 fixes it.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 60,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Terraform (title and excerpt)"
+        ]
+      }
+    },
+    {
+      "name": "an alias in the title",
+      "item": {
+        "title": "A k8s operator leaks secrets",
+        "excerpt": "Patch now.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 40,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Kubernetes (title)"
+        ]
+      }
+    },
+    {
+      "name": "a package named with a hyphen in the excerpt",
+      "item": {
+        "title": "An operator leaks secrets",
+        "excerpt": "The flaw is in postgres-operator.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 20,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: PostgreSQL (excerpt)"
+        ]
+      }
+    },
+    {
+      "name": "two products in the title of a round-up",
+      "item": {
+        "title": "Fixes for Kubernetes and Vault this week",
+        "excerpt": "A summary.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 40,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Vault (title)",
+          "stack: Kubernetes (title)"
+        ]
+      }
+    },
+    {
+      "name": "a word that only holds the name of a product",
+      "item": {
+        "title": "The vaults of the bank and a JavaScript flaw",
+        "excerpt": "Terraformer is unaffected.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 0,
+        "band": "stored",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "an official bulletin about a product of the stack",
+      "item": {
+        "title": "Security update for Terraform",
+        "excerpt": "Terraform 1.9.4 fixes two flaws.",
+        "category": "vendor",
+        "tier": 1,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 70,
+        "band": "priority",
+        "stack": true,
+        "reasons": [
+          "stack: Terraform (title and excerpt)",
+          "official source"
+        ]
+      }
+    },
+    {
+      "name": "a CVE that affects the stack by the vendor's words, exploited and critical",
+      "item": {
+        "title": "A flaw in a secrets manager",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1001"
+        ]
+      },
+      "expect": {
+        "score": 95,
+        "band": "priority",
+        "stack": true,
+        "reasons": [
+          "CVE-2026-1001 affects Vault",
+          "CVE-2026-1001 in KEV",
+          "CVE-2026-1001 EPSS 94%",
+          "CVE-2026-1001 CVSS 9.8"
+        ]
+      }
+    },
+    {
+      "name": "a CVE that affects the stack by its CPE name",
+      "item": {
+        "title": "A flaw in an infrastructure tool",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1002"
+        ]
+      },
+      "expect": {
+        "score": 40,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "CVE-2026-1002 affects Terraform"
+        ]
+      }
+    },
+    {
+      "name": "a CPE name of another product rules the name out",
+      "item": {
+        "title": "A flaw in an ingress controller",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1004"
+        ]
+      },
+      "expect": {
+        "score": 10,
+        "band": "stored",
+        "stack": false,
+        "reasons": [
+          "CVE-2026-1004 CVSS 10.0"
+        ]
+      }
+    },
+    {
+      "name": "a vendor entered as a product",
+      "item": {
+        "title": "A flaw in a firewall",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1005"
+        ]
+      },
+      "expect": {
+        "score": 65,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "CVE-2026-1005 affects Fortinet",
+          "CVE-2026-1005 EPSS 52%",
+          "CVE-2026-1005 CVSS 9.1"
+        ]
+      }
+    },
+    {
+      "name": "a CVE that nothing is known about",
+      "item": {
+        "title": "A flaw in Example Server",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1006"
+        ]
+      },
+      "expect": {
+        "score": 0,
+        "band": "stored",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "an exploited CVE in the news that is not of the stack",
+      "item": {
+        "title": "Attackers exploit Example Server",
+        "excerpt": "Patch now.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1003"
+        ]
+      },
+      "expect": {
+        "score": 45,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "CVE-2026-1003 in KEV",
+          "CVE-2026-1003 EPSS 61%"
+        ]
+      }
+    },
+    {
+      "name": "a round-up that names many CVEs",
+      "item": {
+        "title": "This month's fixes",
+        "excerpt": "A summary.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1002",
+          "CVE-2026-1003",
+          "CVE-2026-1001",
+          "CVE-2026-1008",
+          "CVE-2026-1007",
+          "CVE-2026-1006"
+        ]
+      },
+      "expect": {
+        "score": 95,
+        "band": "priority",
+        "stack": true,
+        "reasons": [
+          "CVE-2026-1002 affects Terraform",
+          "CVE-2026-1001 affects Vault",
+          "CVE-2026-1007 affects PostgreSQL",
+          "CVE-2026-1003 and 2 more in KEV",
+          "CVE-2026-1001 EPSS 94%",
+          "CVE-2026-1001 CVSS 9.8"
+        ]
+      }
+    },
+    {
+      "name": "an official alert about an exploited CVE of the stack",
+      "item": {
+        "title": "Active exploitation of HashiCorp Vault",
+        "excerpt": "Patch now.",
+        "category": "gov",
+        "tier": 1,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1001"
+        ]
+      },
+      "expect": {
+        "score": 145,
+        "band": "priority",
+        "stack": true,
+        "reasons": [
+          "stack: Vault (title)",
+          "CVE-2026-1001 affects Vault",
+          "CVE-2026-1001 in KEV",
+          "CVE-2026-1001 EPSS 94%",
+          "CVE-2026-1001 CVSS 9.8",
+          "official source"
+        ]
+      }
+    },
+    {
+      "name": "a post-mortem by its title in the news",
+      "item": {
+        "title": "Post-mortem of the outage of 3 December",
+        "excerpt": "What we learned.",
+        "category": "news",
+        "tier": 2,
+        "tags": [
+          "postmortem"
+        ],
+        "cves": []
+      },
+      "expect": {
+        "score": 10,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "post-mortem"
+        ]
+      }
+    },
+    {
+      "name": "a post-mortem that names a product",
+      "item": {
+        "title": "Post-mortem: the Kubernetes upgrade that failed",
+        "excerpt": "What we learned.",
+        "category": "analysis",
+        "tier": 2,
+        "tags": [
+          "postmortem"
+        ],
+        "cves": []
+      },
+      "expect": {
+        "score": 50,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Kubernetes (title)",
+          "post-mortem"
+        ]
+      }
+    },
+    {
+      "name": "weaknesses among the tags count for nothing",
+      "item": {
+        "title": "A flaw in Example Server",
+        "excerpt": "An injection.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [
+          "CWE-89",
+          "CWE-20"
+        ],
+        "cves": []
+      },
+      "expect": {
+        "score": 0,
+        "band": "stored",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "a muted keyword in the news takes the floor away",
+      "item": {
+        "title": "Webinar: securing your pipeline",
+        "excerpt": "Join us on Thursday.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": -100,
+        "band": "stored",
+        "stack": false,
+        "reasons": [
+          "muted: webinar"
+        ]
+      }
+    },
+    {
+      "name": "a muted keyword next to a product",
+      "item": {
+        "title": "Webinar on Kubernetes security",
+        "excerpt": "Join us on Thursday.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": -60,
+        "band": "stored",
+        "stack": true,
+        "reasons": [
+          "stack: Kubernetes (title)",
+          "muted: webinar"
+        ]
+      }
+    },
+    {
+      "name": "two muted keywords count once",
+      "item": {
+        "title": "A sponsored webinar",
+        "excerpt": "Join us on Thursday.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": -100,
+        "band": "stored",
+        "stack": false,
+        "reasons": [
+          "muted: webinar",
+          "muted: sponsored"
+        ]
+      }
+    },
+    {
+      "name": "a muted item that still scores enough to be shown",
+      "item": {
+        "title": "Vault webinar after the attacks",
+        "excerpt": "Vault 1.20 fixes the flaw.",
+        "category": "gov",
+        "tier": 1,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1001"
+        ]
+      },
+      "expect": {
+        "score": 65,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Vault (title and excerpt)",
+          "CVE-2026-1001 affects Vault",
+          "CVE-2026-1001 in KEV",
+          "CVE-2026-1001 EPSS 94%",
+          "CVE-2026-1001 CVSS 9.8",
+          "official source",
+          "muted: webinar"
+        ]
+      }
+    },
+    {
+      "name": "an alert of a CERT with a critical CVE",
+      "item": {
+        "title": "A flaw in an ingress controller",
+        "excerpt": "Patch now.",
+        "category": "gov",
+        "tier": 1,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1004"
+        ]
+      },
+      "expect": {
+        "score": 20,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "CVE-2026-1004 CVSS 10.0",
+          "official source"
+        ]
+      }
+    },
+    {
+      "name": "an official bulletin with a critical CVE meets the feed threshold",
+      "item": {
+        "title": "A flaw in an ingress controller",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 1,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1004"
+        ]
+      },
+      "expect": {
+        "score": 20,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "CVE-2026-1004 CVSS 10.0",
+          "official source"
+        ]
+      }
+    },
+    {
+      "name": "a bulletin with a critical CVE from another source stays under it",
+      "item": {
+        "title": "A flaw in an ingress controller",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1004"
+        ]
+      },
+      "expect": {
+        "score": 10,
+        "band": "stored",
+        "stack": false,
+        "reasons": [
+          "CVE-2026-1004 CVSS 10.0"
+        ]
+      }
+    },
+    {
+      "name": "a CVE of the stack that is neither exploited nor critical",
+      "item": {
+        "title": "A flaw in a database",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1007"
+        ]
+      },
+      "expect": {
+        "score": 40,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "CVE-2026-1007 affects PostgreSQL"
+        ]
+      }
+    },
+    {
+      "name": "every signal at once",
+      "item": {
+        "title": "Post-mortem: the Vault breach",
+        "excerpt": "How k8s secrets leaked.",
+        "category": "analysis",
+        "tier": 1,
+        "tags": [
+          "postmortem",
+          "CWE-522"
+        ],
+        "cves": [
+          "CVE-2026-1001"
+        ]
+      },
+      "expect": {
+        "score": 175,
+        "band": "priority",
+        "stack": true,
+        "reasons": [
+          "stack: Vault (title)",
+          "stack: Kubernetes (excerpt)",
+          "CVE-2026-1001 affects Vault",
+          "CVE-2026-1001 in KEV",
+          "CVE-2026-1001 EPSS 94%",
+          "CVE-2026-1001 CVSS 9.8",
+          "official source",
+          "post-mortem"
+        ]
+      }
+    },
+    {
+      "name": "scores that meet the marks of EPSS and CVSS",
+      "item": {
+        "title": "A flaw in Example Server",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1009"
+        ]
+      },
+      "expect": {
+        "score": 25,
+        "band": "feed",
+        "stack": false,
+        "reasons": [
+          "CVE-2026-1009 EPSS 50%",
+          "CVE-2026-1009 CVSS 9.0"
+        ]
+      }
+    },
+    {
+      "name": "scores under the marks count for nothing",
+      "item": {
+        "title": "A flaw in Example Server",
+        "excerpt": "Patch now.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1010"
+        ]
+      },
+      "expect": {
+        "score": 0,
+        "band": "stored",
+        "stack": false,
+        "reasons": []
+      }
+    },
+    {
+      "name": "several CVEs of one product, and the products in the order of the profile",
+      "item": {
+        "title": "This week's fixes",
+        "excerpt": "A summary.",
+        "category": "vendor",
+        "tier": 2,
+        "tags": [],
+        "cves": [
+          "CVE-2026-1012",
+          "CVE-2026-1011",
+          "CVE-2026-1001"
+        ]
+      },
+      "expect": {
+        "score": 95,
+        "band": "priority",
+        "stack": true,
+        "reasons": [
+          "CVE-2026-1011 and 1 more affect Vault",
+          "CVE-2026-1012 affects Kubernetes",
+          "CVE-2026-1001 in KEV",
+          "CVE-2026-1001 EPSS 94%",
+          "CVE-2026-1001 CVSS 9.8"
+        ]
+      }
+    },
+    {
+      "name": "a muted keyword in the excerpt alone",
+      "item": {
+        "title": "Securing your pipeline",
+        "excerpt": "Register for the webinar.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": -100,
+        "band": "stored",
+        "stack": false,
+        "reasons": [
+          "muted: webinar"
+        ]
+      }
+    },
+    {
+      "name": "several products in the excerpt",
+      "item": {
+        "title": "This week's fixes",
+        "excerpt": "Patches for Terraform, Vault and nginx.",
+        "category": "news",
+        "tier": 2,
+        "tags": [],
+        "cves": []
+      },
+      "expect": {
+        "score": 20,
+        "band": "feed",
+        "stack": true,
+        "reasons": [
+          "stack: Terraform (excerpt)",
+          "stack: Vault (excerpt)",
+          "stack: nginx (excerpt)"
+        ]
+      }
+    }
+  ]
+}

@@ -18,7 +18,8 @@
 #                 Look a product up at https://nvd.nist.gov/products/cpe/search
 # muted_keywords  words that push an article down, such as webinar.
 # thresholds      the score from which an article is pinned as a priority, and the score from
-#                 which it is shown at all. News and analysis are always shown.
+#                 which it is shown at all. News, analysis, post-mortems and the alerts of
+#                 CERTs are shown whatever their score, unless a muted keyword is in them.
 # weights         what each signal adds to the score.
 #
 # A name that YAML would read as a number, a date, yes or no goes in quotes: '1.10', 'no'.
