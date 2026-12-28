@@ -56,7 +56,7 @@ jobs:
       # An image can build and still fail to start. Run the roles that end by themselves the
       # way Compose will: read-only root filesystem, no capabilities, no privilege escalation,
       # one volume for the database and the example configuration, read-only. No network: the
-      # worker runs one round, finds its source out of reach, and that is not a failure of the
+      # worker runs one round, finds its sources out of reach, and that is not a failure of the
       # worker. The dashboard is tried in the Compose step.
       - name: Smoke test
         run: |
@@ -99,11 +99,24 @@ jobs:
           curl --fail --silent --show-error --dump-header headers.txt http://127.0.0.1:8000/ > page.html
           grep --quiet --extended-regexp 'class="(items|empty)"' page.html
           grep --ignore-case --quiet "^content-security-policy: default-src 'none'" headers.txt
+          # The same holds for the page of the CVEs that those feeds name.
+          curl --fail --silent --show-error http://127.0.0.1:8000/vulnerabilities > vulnerabilities.html
+          grep --quiet --extended-regexp 'class="(items|empty)"' vulnerabilities.html
           # Not published on any other interface of the host.
           test "$(docker compose port web 8000)" = 127.0.0.1:8000
           docker compose run --rm --no-deps worker sh -c 'test -w /data && test -w /tmp && ! test -w /app'
           # migrate has created the database on the shared volume, where the others see it.
           docker compose run --rm --no-deps web test -s /data/tfa.db
+          # The sources that are read last, the EPSS scores and then NVD, had no turn before the
+          # log above was taken. Give them a minute at most, then show what they answered a
+          # runner. A source that fails is a line of the log and no failure of this step.
+          for _attempt in $(seq 1 30); do
+            docker compose logs worker > worker.log
+            if grep --quiet '"source": *"first-epss"' worker.log &&
+              grep --quiet '"source": *"nvd"' worker.log; then break; fi
+            sleep 2
+          done
+          cat worker.log
           # The worker stops when asked, without waiting to be killed.
           docker compose stop --timeout 10 worker
           test "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" = 0

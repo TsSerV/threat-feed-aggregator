@@ -93,10 +93,11 @@ NVD is a catalog that is asked in another way: not for one document, but once fo
   adapter: rss
   url: https://cert.gov.ua/api/articles/rss
   category: gov
-  tier: 1
   enabled: true
-  poll_minutes: 30
+  poll_minutes: 60
 ```
+
+A source will also carry a `tier`, which marks an official advisory or a CERT for ranking (§5). Until ranking is there, the registry refuses that key like any other it does not know.
 
 ### Adapters
 
@@ -111,7 +112,7 @@ NVD is a catalog that is asked in another way: not for one document, but once fo
 
 ### Default catalog
 
-The catalog ships in `config.example/sources.yaml`. Every entry can be switched off, and any RSS or Atom feed can be added.
+The catalog ships in `config.example/sources.yaml`. Every entry can be switched off, and any RSS or Atom feed can be added. The file carries a part of the catalog today: the three sources of vulnerability data, BleepingComputer, CERT-UA and the AWS Security Bulletins. With those the quick start shows news within seconds and, because nearly every bulletin of AWS names a CVE, vulnerabilities with their signals too. A source joins the file when its address has been read through the fetcher and its adapter.
 
 | Category | Sources | Notes |
 |---|---|---|

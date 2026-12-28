@@ -58,17 +58,20 @@ docker compose up -d
 ```
 
 The first start builds the image, which takes about a minute. Then open
-<http://127.0.0.1:8000>: the first articles are there within seconds. The dashboard listens
-on your own machine only.
+<http://127.0.0.1:8000>: the first articles are there within seconds. **Vulnerabilities**, at
+the top of the page, lists the CVEs that the articles of the last week name, and says of
+each whether it is known to be exploited (CISA KEV), how likely it is to be (EPSS), and how
+severe it is (CVSS). The dashboard listens on your own machine only.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. The file is git-ignored, and the worker picks up a change
 within a minute or so. `config/profile.yaml` will describe the products you run, once
 ranking is there.
 
-The NVD answers 5 requests in 30 seconds, so the scores of the first CVEs arrive over a few
-minutes. A free [API key](https://nvd.nist.gov/developers/request-an-api-key) in `.env`
-makes that ten times faster.
+The severity scores come from the NVD, which answers 5 requests in 30 seconds. The CVEs
+named last are asked about first and have their score within seconds; the older ones follow
+over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-api-key) in
+`.env` makes that ten times faster.
 
 - `docker compose logs worker` shows what was read, and why a feed failed if one did.
 - `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the
