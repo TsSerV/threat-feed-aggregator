@@ -79,7 +79,7 @@ A source gives one of two things. A feed gives items, which the dashboard lists.
 
 NVD is a catalog that is asked in another way: not for one document, but once for each CVE that a stored item names. Its turn comes at the end of a cycle, when the other sources have been polled. NVD allows 5 requests in any 30 seconds without a key and 50 with one, so a cycle asks about at most that many CVEs, with a pause between two requests that keeps a tenth under the limit: 6.6 s, or 0.66 s with a key. The CVEs that were never asked about come first, the one that the newest item names before the others; after them come the CVEs whose record is due to be read again. A record is read again because it grows for weeks: the vendor adds a score, NVD adds its own and the list of products. The wait until the next reading is half the age of the CVE, counted from the day it was published, and never less than the `poll_minutes` of the source or more than 30 days, so a CVE of this morning is read again today and one of last year next month. A CVE that NVD does not know yet is asked about again in the same way, with its age counted from the first question. Only a CVE that an item of the last 30 days names is read again. A request that fails ends the lookups of that cycle and pauses them for 5 minutes, then twice as long with each failure in a row, up to a day. The CVE it failed with is set aside as if NVD had been asked about it, because nothing tells a fault of NVD from a fault of one record, and a CVE that fails every time would otherwise keep all the others waiting. The registry takes one source with this adapter.
 
-`worker` checks the whole file before it uses any of it. An unknown key, an id or a key used twice, a URL that is not `https` or that carries a user name or password, an adapter this release does not have, or a polling interval under 5 minutes stops it with a message that names the entry and the field. The message never repeats a value from the file, because a feed URL can carry a token.
+`worker` checks the whole file before it uses any of it. An unknown key, an id or a key used twice, a URL that is not `https` or that carries a user name or password, an adapter this release does not have, a polling interval under 5 minutes, or a tier on a source that gives no items stops it with a message that names the entry and the field. The message never repeats a value from the file, because a feed URL can carry a token.
 
 ```yaml
 # config.example/sources.yaml - copy to config/ (git-ignored) and edit
@@ -93,11 +93,12 @@ NVD is a catalog that is asked in another way: not for one document, but once fo
   adapter: rss
   url: https://cert.gov.ua/api/articles/rss
   category: gov
+  tier: 1
   enabled: true
   poll_minutes: 60
 ```
 
-A source will also carry a `tier`, which marks an official advisory or a CERT for ranking (§5). Until ranking is there, the registry refuses that key like any other it does not know.
+`tier: 1` marks a feed that speaks officially: a CERT, or a vendor about its own products. Ranking gives its items more weight (§5), and a reader can tell an advisory from a report about it. Every other feed is of tier 2, the default. A catalog of vulnerability data has no tier, since it gives no items to rank.
 
 ### Adapters
 
@@ -170,22 +171,48 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | Same CVE | Items sharing a CVE within 7 days join one cluster | First release |
 | Same story | Normalised-title token similarity above a threshold within 72 h | Later |
 
+### Stack profile
+
+`config/profile.yaml` says what you run and how loud the dashboard should be. `worker` is the only role that reads it.
+
+```yaml
+# config.example/profile.yaml - copy to config/ (git-ignored) and edit
+products:
+  - name: Terraform
+    cpe: [hashicorp:terraform]
+  - name: Kubernetes
+    aliases: [k8s]
+    cpe: [kubernetes:kubernetes]
+muted_keywords: [webinar]
+thresholds:
+  priority: 70
+  feed: 20
+weights:
+  kev: 30
+```
+
+- A product is matched by its `name` and by its `aliases`, as whole words and whatever their case. They are plain words: none is read as a pattern.
+- `cpe` lists the names NVD files the product under, as `vendor:product`. It is a list because vendors change: nginx is `f5:nginx` in newer records and `nginx:nginx` in older ones. It is optional, because most new records carry the vendor's own words and no CPE name (§4), and those are matched by name and alias.
+- `thresholds` and `weights` are optional, key by key: what the file leaves out keeps its default, which the table below gives. A threshold lies between 0 and 1000 and `feed` is not above `priority`. A weight lies between 0 and 1000, and `muted`, the one that takes away, between -1000 and 0.
+- The whole file is checked before any of it is used, like the sources file: an unknown key, a key given twice, a value of another type than the key expects, a name that two products share. A profile holds at most 500 products, each with at most 50 aliases and 20 CPE names. Without the file the profile is empty, nothing matches, and the dashboard is a plain reader.
+- The file is private: it lists what its owner runs. A message about a mistake names the place, such as `product 2 aliases 3`, and repeats neither a value nor a key of the file. A profile that is printed says how many products it holds and not which.
+
 ### Relevance score
 
-A weighted sum of independent signals. Weights and thresholds live in your profile; the values below are examples.
+A weighted sum of independent signals. The weights and the thresholds are those of the profile; the table gives the key of each weight and its default.
 
-| Signal | Example weight |
-|---|---|
-| Stack alias in title (word-boundary match) | +40 |
-| Stack alias in excerpt | +20 |
-| Mentioned CVE affects a profile CPE `vendor:product` | +40 |
-| Mentioned CVE is in CISA KEV | +30 |
-| EPSS ≥ 0.5 / CVSS ≥ 9.0 | +15 / +10 |
-| Source tier 1 (official advisory, CERT) | +10 |
-| Tag `postmortem` or category `analysis` | +10 |
-| Muted keyword | −100 |
+| Signal | Key in `weights` | Default |
+|---|---|---|
+| Stack alias in title (word-boundary match) | `alias_in_title` | +40 |
+| Stack alias in excerpt | `alias_in_excerpt` | +20 |
+| Mentioned CVE affects a profile product | `affected_product` | +40 |
+| Mentioned CVE is in CISA KEV | `kev` | +30 |
+| EPSS ≥ 0.5 / CVSS ≥ 9.0 | `epss` / `cvss` | +15 / +10 |
+| Source tier 1 (official advisory, CERT) | `tier_1` | +10 |
+| Tag `postmortem` or category `analysis` | `postmortem_or_analysis` | +10 |
+| Muted keyword | `muted` | −100 |
 
-`score ≥ priority_threshold` → pinned in the dashboard's Priority group; `≥ feed_threshold` → shown in the feed; otherwise stored only. Every item carries `reasons`, for example `["stack: terraform (title)", "CVE-2026-1234 in KEV", "EPSS 0.91"]`, and the dashboard shows them.
+A score at or above `thresholds.priority` pins the item in the dashboard's Priority group; one at or above `thresholds.feed` shows it in the feed; otherwise it is stored only. Every item carries `reasons`, for example `["stack: terraform (title)", "CVE-2026-1234 in KEV", "EPSS 0.91"]`, and the dashboard shows them.
 
 A category floor keeps the news use case intact: items from `news`, `analysis` and `postmortem` sources appear in the feed even with no stack match, ranked below matched items.
 
@@ -384,4 +411,4 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | Secret leakage into the image | `.dockerignore` is an allow-list; secrets arrive at run time only. |
 | Tampered or vulnerable image | Digest-pinned base images; release images are scanned, signed and published with an SBOM and build provenance. |
 | Data loss | One SQLite file on a named volume; documented backup command. |
-| Leaks in logs | Structured logs; the profile, credentials and session IDs are never logged. |
+| Leaks in logs | Structured logs; the profile, credentials and session IDs are never logged. A message about a mistake in the profile or in the sources file names the line or the entry and repeats no value of the file: a feed address can carry a token, and the profile is the operator's stack. Of the profile it repeats no key either. One reader for both files builds plain data only and quotes nothing of what it could not read. |

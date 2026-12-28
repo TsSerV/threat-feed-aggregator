@@ -1,16 +1,44 @@
-# What you run, and how loud the dashboard should be. Copy this folder to config/ and edit the copy.
-# The products below are examples; replace them with your own. Your copy is git-ignored.
-# Draft format until the first release; docs/architecture.md, section 5, describes the scoring.
+# What you run, and how loud the dashboard should be. Copy this folder to config/ (git-ignored)
+# and edit the copy. The worker checks the file and names the place of a mistake without
+# repeating what the file says, so nothing of your stack reaches a log.
+# Ranking is not there yet: the file is checked and read once it is. Without the file the
+# dashboard is a plain reader. docs/architecture.md, section 5, describes the scoring.
+#
+# products        what you run. An article that names one, or a CVE that affects one, rises.
+#   name          what the dashboard calls the product. It is matched too, as a whole word,
+#                 whatever its case.
+#   aliases       other names it goes by, such as k8s. Optional.
+#   cpe           the names NVD files it under, as vendor:product in lower case. Optional, and
+#                 a list, because vendors change: nginx is f5:nginx and, in older records,
+#                 nginx:nginx. Look a product up at https://nvd.nist.gov/products/cpe/search
+# muted_keywords  words that push an article down, such as webinar.
+# thresholds      the score from which an article is pinned as a priority, and the score from
+#                 which it is shown at all. News and analysis are always shown.
+# weights         what each signal adds to the score.
+#
+# A name that YAML would read as a number, a date, yes or no goes in quotes: '1.10', 'no'.
+# The products below are examples; replace them with your own.
 products:
   - name: Terraform
-    aliases: [terraform]
-    cpe: hashicorp:terraform
+    cpe: [hashicorp:terraform]
   - name: Kubernetes
-    aliases: [kubernetes, k8s]
-    cpe: kubernetes:kubernetes
+    aliases: [k8s]
+    cpe: [kubernetes:kubernetes]
 
 muted_keywords: []
 
+# The values below are the defaults: leave a key out and it keeps its value.
 thresholds:
   priority: 70
   feed: 20
+
+weights:
+  alias_in_title: 40          # a name or an alias in the title
+  alias_in_excerpt: 20        # ... or in the excerpt
+  affected_product: 40        # a CVE the article names affects one of your products
+  kev: 30                     # ... or is known to be exploited (CISA KEV)
+  epss: 15                    # ... or has an EPSS score of 0.5 or more
+  cvss: 10                    # ... or a CVSS score of 9.0 or more
+  tier_1: 10                  # the source is a tier 1 feed in sources.yaml
+  postmortem_or_analysis: 10  # a post-mortem, or a source of the category analysis
+  muted: -100                 # a muted keyword in the title or the excerpt

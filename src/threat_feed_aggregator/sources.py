@@ -5,11 +5,9 @@ with a message that says where it is, instead of showing up later as a feed that
 polled. docs/architecture.md, section 3, describes the format.
 """
 
-from collections.abc import Hashable
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-import yaml
 from pydantic import (
     AfterValidator,
     AnyUrl,
@@ -24,6 +22,8 @@ from pydantic import (
     field_validator,
 )
 from pydantic_core import PydanticCustomError
+
+from threat_feed_aggregator import safe_yaml
 
 SOURCES_FILE = "sources.yaml"
 
@@ -51,6 +51,8 @@ LOOKUP_ADAPTER = "nvd_api"
 # The category of every source that gives signals, and of no source that gives items: an
 # item of this category would be an article filed under data.
 SIGNALS_CATEGORY = "vuln-data"
+# The tier of a source that does not say it is official.
+OTHER_TIER = 2
 
 
 def _without_credentials(url: AnyUrl) -> AnyUrl:
@@ -86,6 +88,9 @@ class Source(BaseModel):
     enabled: bool = True
     # The lower bound keeps a typing mistake from hammering someone's server.
     poll_minutes: Annotated[int, Field(ge=5, le=24 * 60)] = 60
+    # 1 for a source that speaks officially: a CERT, or a vendor about its own products.
+    # Ranking gives the items of such a source more weight.
+    tier: Annotated[int, Field(ge=1, le=OTHER_TIER)] = OTHER_TIER
 
     @field_validator("category")
     @classmethod
@@ -106,6 +111,20 @@ class Source(BaseModel):
             "should be vuln-data for the {adapter} adapter",
             {"adapter": adapter},
         )
+
+    @field_validator("tier")
+    @classmethod
+    def _is_for_a_feed(cls, tier: int, info: ValidationInfo) -> int:
+        # Asked only for a tier that the file gives. A source of signals has no items to
+        # rank, so the key would sit there and do nothing.
+        adapter = info.data.get("adapter")
+        if adapter is not None and KINDS[adapter] == "signals":
+            raise PydanticCustomError(
+                "tier_adapter",
+                "is for a feed, and the {adapter} adapter reads vulnerability data",
+                {"adapter": adapter},
+            )
+        return tier
 
     @property
     def kind(self) -> Kind:
@@ -133,9 +152,9 @@ def load_sources(config_dir: Path) -> tuple[Source, ...]:
 
     # from None below: the original errors quote the file, and a feed URL can carry a token.
     try:
-        data = _parse(text)
-    except yaml.YAMLError as error:
-        raise SourcesError(path, [_describe_yaml_error(error)]) from None
+        data = safe_yaml.parse(text)
+    except safe_yaml.YamlError as error:
+        raise SourcesError(path, [str(error)]) from None
     try:
         sources = _SOURCES.validate_python(data)
     except ValidationError as error:
@@ -164,42 +183,6 @@ def load_sources(config_dir: Path) -> tuple[Source, ...]:
 
 _SOURCES = TypeAdapter(list[Source])
 _SOURCE_ID = TypeAdapter(SourceId)
-
-
-class _Loader(yaml.SafeLoader):
-    """Builds plain data only, like SafeLoader, and refuses a key that is given twice.
-
-    YAML keeps the last of two equal keys. A second `enabled: true` further down an entry
-    would switch a source back on without anyone noticing.
-    """
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, Any]:
-        seen: set[Hashable] = set()
-        for key_node, _value_node in node.value:
-            key = self.construct_object(key_node, deep=True)
-            # A key that cannot be hashed is rejected by SafeLoader itself, just below.
-            if isinstance(key, Hashable):
-                if key in seen:
-                    raise yaml.constructor.ConstructorError(
-                        None, None, "a key appears twice in one entry", key_node.start_mark
-                    )
-                seen.add(key)
-        return super().construct_mapping(node, deep)
-
-
-def _parse(text: str) -> object:
-    loader = _Loader(text)
-    try:
-        return loader.get_single_data()
-    finally:
-        loader.dispose()
-
-
-def _describe_yaml_error(error: yaml.YAMLError) -> str:
-    # str(error) includes lines of the file. The problem and its line do not.
-    if isinstance(error, yaml.MarkedYAMLError) and error.problem_mark is not None:
-        return f"line {error.problem_mark.line + 1}: {error.problem or 'not valid YAML'}"
-    return "not valid YAML"
 
 
 # Pydantic's wording, where it would puzzle someone editing a YAML file.
