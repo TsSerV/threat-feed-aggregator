@@ -3,7 +3,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import Connection, Engine, func, inspect, select
+from sqlalchemy import Connection, Engine, func, inspect, select, update
 from sqlalchemy.exc import StatementError
 
 from threat_feed_aggregator.database import create_database_engine, migrate
@@ -17,8 +17,8 @@ from threat_feed_aggregator.store import (
     latest_success,
     load_cves_named_since,
     load_cves_of,
+    load_day,
     load_items_naming,
-    load_items_since,
     load_source_states,
     save_source_state,
     store_entries,
@@ -400,49 +400,118 @@ def test_saving_state_is_part_of_the_callers_transaction(engine: Engine) -> None
 # What the dashboard reads
 
 
-def test_items_newer_than_a_moment_are_read_newest_first(connection: Connection) -> None:
+def rank(connection: Connection, **ranks: tuple[int, str]) -> None:
+    """Give stored items a score and a band, as the worker would, by the last part of their
+    address.
+    """
+    for name, (score, band) in ranks.items():
+        connection.execute(
+            update(Item)
+            .where(Item.url == f"https://example.com/{name}")
+            .values(score=score, band=band)
+        )
+
+
+def names(items: list[Item]) -> list[str]:
+    return [item.url.rpartition("/")[2] for item in items]
+
+
+def test_the_items_of_a_time_are_read_newest_first_while_none_is_scored(
+    connection: Connection,
+) -> None:
     ages = {"old": 30, "edge": 24, "morning": 5, "now": 0, "noon": 2}
     batch = [entry(name, published_at=NOW - timedelta(hours=hours)) for name, hours in ages.items()]
     store_entries(connection, CERT, batch, now=NOW)
 
-    items, total = load_items_since(connection, NOW - timedelta(hours=24), limit=10)
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10)
 
     # An item published at the moment itself is not newer than it.
-    assert [item.url.rpartition("/")[2] for item in items] == ["now", "noon", "morning"]
-    assert total == 3
-    assert items[0].published_at == NOW
-    assert items[0].published_at.tzinfo is UTC
-    assert (items[0].title, items[0].source_id, items[0].category) == (
-        "Title",
-        "cert-example",
-        "gov",
+    assert names(day.items) == ["now", "noon", "morning"]
+    assert (day.total, day.left_out) == (3, 0)
+    first = day.items[0]
+    assert first.published_at == NOW
+    assert first.published_at.tzinfo is UTC
+    assert (first.title, first.source_id, first.category) == ("Title", "cert-example", "gov")
+    assert (first.score, first.band, first.reasons) == (0, "feed", [])
+
+
+def test_priorities_come_first_and_then_the_higher_score_and_then_the_newer(
+    connection: Connection,
+) -> None:
+    ages = {"a": 1, "b": 5, "c": 0, "d": 20, "e": 0.5, "f": 2, "g": 3}
+    batch = [entry(name, published_at=NOW - timedelta(hours=hours)) for name, hours in ages.items()]
+    store_entries(connection, CERT, batch, now=NOW)
+    rank(
+        connection,
+        a=(40, "feed"),
+        b=(70, "priority"),
+        c=(0, "feed"),
+        d=(95, "priority"),
+        e=(40, "feed"),
+        # A priority by thresholds of its own, with a lower score than an item of the feed.
+        f=(30, "priority"),
+        g=(-100, "feed"),
     )
 
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10)
 
-def test_only_the_newest_items_are_read_and_the_rest_are_counted(connection: Connection) -> None:
+    assert names(day.items) == ["d", "b", "f", "e", "a", "c", "g"]
+    assert (day.total, day.left_out) == (7, 0)
+
+
+def test_an_item_that_is_stored_only_is_left_out_and_counted(connection: Connection) -> None:
+    batch = [entry(name, published_at=NOW - timedelta(hours=1)) for name in "abcd"]
+    store_entries(
+        connection, CERT, [*batch, entry("old", published_at=NOW - timedelta(days=3))], now=NOW
+    )
+    rank(connection, a=(10, "stored"), b=(40, "feed"), c=(0, "stored"), old=(0, "stored"))
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10)
+
+    assert names(day.items) == ["b", "d"]
+    # Of the time asked for: the one from three days ago is not counted either way.
+    assert (day.total, day.left_out) == (2, 2)
+
+
+def test_a_band_that_nobody_knows_is_shown_like_the_feed(connection: Connection) -> None:
+    # Only "stored" hides an item. A row that some other release wrote is not lost from sight.
+    store_entries(connection, CERT, [entry("a"), entry("b")], now=NOW)
+    rank(connection, a=(5, "something-else"), b=(0, "feed"))
+
+    day = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
+
+    assert names(day.items) == ["a", "b"]
+    assert (day.total, day.left_out) == (2, 0)
+
+
+def test_only_the_first_items_are_read_and_the_rest_are_counted(connection: Connection) -> None:
     batch = [
         entry(str(minute), published_at=NOW - timedelta(minutes=minute)) for minute in range(30)
     ]
     store_entries(connection, CERT, batch, now=NOW)
+    rank(connection, **{"29": (70, "priority"), "28": (50, "feed"), "27": (0, "stored")})
 
-    items, total = load_items_since(connection, NOW - timedelta(hours=1), limit=5)
+    day = load_day(connection, NOW - timedelta(hours=1), limit=5)
 
-    assert [item.url.rpartition("/")[2] for item in items] == ["0", "1", "2", "3", "4"]
-    assert total == 30
+    # The limit cuts the end of the order, so a priority is the last to go.
+    assert names(day.items) == ["29", "28", "0", "1", "2"]
+    assert (day.total, day.left_out) == (29, 1)
 
 
-def test_items_published_at_the_same_moment_keep_one_order(connection: Connection) -> None:
+def test_items_that_rank_alike_keep_one_order(connection: Connection) -> None:
     store_entries(connection, CERT, [entry(name) for name in "cab"], now=NOW)
 
-    first, _total = load_items_since(connection, EARLIER - timedelta(hours=1), limit=10)
-    second, _total = load_items_since(connection, EARLIER - timedelta(hours=1), limit=10)
+    first = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
+    second = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
 
-    assert [item.id for item in first] == [item.id for item in second]
-    assert len(first) == 3
+    assert [item.id for item in first.items] == [item.id for item in second.items]
+    assert len(first.items) == 3
 
 
-def test_no_items_is_an_empty_list(connection: Connection) -> None:
-    assert load_items_since(connection, EARLIER, limit=10) == ([], 0)
+def test_a_time_without_items_is_an_empty_day(connection: Connection) -> None:
+    day = load_day(connection, EARLIER, limit=10)
+
+    assert (day.items, day.total, day.left_out) == ([], 0, 0)
 
 
 def test_the_latest_success_is_the_newest_of_the_sources_of_one_kind(

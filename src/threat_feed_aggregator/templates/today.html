@@ -9,14 +9,33 @@
 {% if notice %}
 <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
-{% if rows %}
+{% if priority or feed %}
 <p class="summary">{{ summary }} Links open in a new tab.</p>
 {{ keys() }}
-<ul class="items">
-{% for row in rows %}
+{% if priority %}
+<p class="group" id="group-priority">Priority</p>
+<ul class="items" aria-labelledby="group-priority">
+{% for row in priority %}
 {{ item(row) }}
 {% endfor %}
 </ul>
+{% endif %}
+{% if feed %}
+{# The rest has a name only where something stands above it. #}
+{% if priority %}
+<p class="group" id="group-feed">Feed</p>
+<ul class="items" aria-labelledby="group-feed">
+{% else %}
+<ul class="items">
+{% endif %}
+{% for row in feed %}
+{{ item(row) }}
+{% endfor %}
+</ul>
+{% endif %}
+{% elif all_left_out %}
+{# Before the next state: where items are stored, a source has been read. #}
+<p class="empty">{{ all_left_out }}</p>
 {% elif never_read %}
 <p class="empty">No source has been read yet. The worker reads the sources soon after it starts.</p>
 {% else %}

@@ -366,6 +366,22 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
         # News is in the feed whatever it scores.
         "A story without a CVE": (0, "feed", []),
     }
+    # And Today shows it: the two priorities first, the higher score before the other, each
+    # with its reasons, and the story that names nothing in the feed below them.
+    assert (
+        today.index('id="group-priority"')
+        < today.index("Attackers exploit")
+        < today.index("Patch round-up")
+        < today.index('id="group-feed"')
+        < today.index("A story without a CVE")
+    )
+    assert (
+        '<p class="reasons"><span class="score">Score 80</span> '
+        f'<span class="reason">{affects[0]}</span> <span class="reason">{affects[1]}</span> '
+        f'<span class="reason">{affects[2]}</span></p>'
+    ) in today
+    assert '<span class="score">Score 120</span>' in today
+    assert today.count('<p class="reasons">') == 2
     lines = [json.loads(line) for line in log.splitlines()]
     [profile] = [line for line in lines if line["event"] == "profile loaded"]
     assert (profile["products"], profile["muted_keywords"]) == (1, 0)
