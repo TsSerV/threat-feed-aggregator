@@ -10,6 +10,9 @@
 #   url           an https address, without a user name or a password.
 #   category      gov, news, analysis, postmortem or vendor for a feed. vuln-data for a source
 #                 that gives no articles and says something about CVEs instead.
+#   tier          1 for a feed that speaks officially: a CERT, or a vendor about its own
+#                 products. Ranking will give its articles more weight. Default: 2. A source
+#                 of the category vuln-data has no tier.
 #   enabled       false keeps the entry and stops polling it. Default: true.
 #   poll_minutes  minutes between polls, from 5 to 1440. Default: 60. For nvd_api: how soon
 #                 NVD is asked about the same CVE again, at the earliest.
@@ -50,6 +53,7 @@
   adapter: rss
   url: https://cert.gov.ua/api/articles/rss
   category: gov
+  tier: 1
   enabled: true
   poll_minutes: 60
 
@@ -59,5 +63,6 @@
   adapter: rss
   url: https://aws.amazon.com/security/security-bulletins/rss/feed/
   category: vendor
+  tier: 1
   enabled: true
   poll_minutes: 60

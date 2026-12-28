@@ -87,6 +87,12 @@ def test_the_example_file_is_valid() -> None:
     assert str(kev.url) == (
         "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
     )
+    # A CERT and a vendor about its own services speak officially. A news site does not.
+    assert {source.id: source.tier for source in sources if source.kind == "items"} == {
+        "bleepingcomputer": 2,
+        "cert-ua": 1,
+        "aws-bulletins": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -173,6 +179,46 @@ def test_the_category_has_to_fit_what_the_adapter_reads(
     text: str, problem: str, tmp_path: Path
 ) -> None:
     assert rejection(tmp_path, text).problems == [problem]
+
+
+def test_a_source_is_of_the_second_tier_unless_it_says_otherwise(tmp_path: Path) -> None:
+    [source] = load_sources(write(tmp_path, CERT_UA))
+    [official] = load_sources(write(tmp_path, CERT_UA + "  tier: 1\n"))
+    [plain] = load_sources(write(tmp_path, CERT_UA + "  tier: 2\n"))
+
+    assert (source.tier, official.tier, plain.tier) == (2, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "tier", ["0", "3", "-1", "'1'", "1.0", "1.5", "high", "true", "[1]", "", "100"]
+)
+def test_a_tier_is_one_or_two(tier: str, tmp_path: Path) -> None:
+    error = rejection(tmp_path, CERT_UA + f"  tier: {tier}\n")
+
+    [problem] = error.problems
+    assert problem.startswith("source 1 (cert-ua) tier: ")
+
+
+@pytest.mark.parametrize("tier", [1, 2])
+@pytest.mark.parametrize("adapter", ["kev_json", "epss_csv", "nvd_api"])
+def test_only_a_feed_has_a_tier(adapter: str, tier: int, tmp_path: Path) -> None:
+    # Such a source gives no items to rank, so the key would sit there and do nothing.
+    text = (
+        f"- id: data\n  adapter: {adapter}\n  url: https://data.example/file\n"
+        f"  category: vuln-data\n  tier: {tier}\n"
+    )
+
+    assert rejection(tmp_path, text).problems == [
+        f"source 1 (data) tier: is for a feed, and the {adapter} adapter reads vulnerability data"
+    ]
+
+
+def test_a_tier_on_an_unknown_adapter_is_not_a_second_problem(tmp_path: Path) -> None:
+    text = CERT_UA.replace("adapter: rss", "adapter: msrc_cvrf") + "  tier: 1\n"
+
+    [problem] = rejection(tmp_path, text).problems
+
+    assert problem.startswith("source 1 (cert-ua) adapter: ")
 
 
 def test_every_problem_is_reported_with_its_entry(tmp_path: Path) -> None:
