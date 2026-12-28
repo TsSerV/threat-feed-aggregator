@@ -10,8 +10,9 @@ import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, Row, func, select
 from sqlalchemy.dialects.sqlite import insert
 
 from threat_feed_aggregator.models import Item, ItemCve, SourceState
@@ -86,22 +87,40 @@ def save_source_state(connection: Connection, state: SourceState) -> None:
 
 
 @dataclass(frozen=True)
+class Others:
+    """The items of a cluster beside the one that stands for it."""
+
+    # The first of them, in the order of the page.
+    items: list[Item]
+    # How many there are in all.
+    total: int
+
+
+@dataclass(frozen=True)
 class Day:
     """The items of a stretch of time, as the dashboard shows them."""
 
-    # In the order of the page: the priorities, then the rest; in each the higher score
-    # first, and of equal scores the newer item.
+    # One for each row, in the order of the page: the priorities, then the rest; in each the
+    # higher score first, and of equal scores the newer item. Of the items of a cluster, the
+    # one that comes first in this order stands for them all.
     items: list[Item]
-    # How many items of that time are shown in all, which is more than `items` holds when the
-    # limit cut the list.
+    # The rest of a cluster, by the id of the item that stands for it. An item that stands
+    # for itself alone is not in here.
+    others: dict[str, Others]
+    # How many items of that time are shown in all, with a row of their own or under
+    # another. More than the rows stand for when the limit cut the list.
     total: int
     # How many more are stored only, and not shown.
     left_out: int
 
 
-def load_day(connection: Connection, moment: datetime, *, limit: int) -> Day:
-    """The items published after a moment that are not stored only, ranked, and how many
-    there are of each kind.
+def load_day(connection: Connection, moment: datetime, *, limit: int, others: int = 0) -> Day:
+    """The items published after a moment that are not stored only, ranked, one row for each
+    cluster, and how many items there are of each kind.
+
+    `limit` is how many rows are read, and `others` how many more items of each cluster.
+    Only the items of that time make a cluster here: an older item about the same CVE is
+    neither a row nor one of the others.
     """
     newer = Item.published_at > moment
     # Only one band hides an item. Any other is shown, so that a row is never lost from sight
@@ -109,16 +128,40 @@ def load_day(connection: Connection, moment: datetime, *, limit: int) -> Day:
     shown = Item.band != STORED
     total = connection.scalar(select(func.count()).select_from(Item).where(newer, shown)) or 0
     left_out = connection.scalar(select(func.count()).select_from(Item).where(newer, ~shown)) or 0
-    ranked = (
-        select(Item)
-        .where(newer, shown)
-        # The id settles the order of items that rank alike.
-        .order_by(
-            (Item.band == PRIORITY).desc(), Item.score.desc(), Item.published_at.desc(), Item.id
+
+    # An item without a cluster is a story of its own. A cluster is named after an item that
+    # is in it, so the id of an item without one is the name of no cluster.
+    story = func.coalesce(Item.cluster_id, Item.id)
+    # The id settles the order of items that rank alike.
+    order = (Item.band == PRIORITY).desc(), Item.score.desc(), Item.published_at.desc(), Item.id
+    numbered = (
+        select(
+            *Item.__table__.columns,
+            story.label("story"),
+            func.row_number().over(partition_by=story, order_by=order).label("place"),
+            func.count().over(partition_by=story).label("size"),
         )
+        .where(newer, shown)
+        .subquery()
     )
-    rows = connection.execute(ranked.limit(limit))
-    return Day(items=[Item(**row._mapping) for row in rows], total=total, left_out=left_out)
+    of = numbered.c
+    ranked = (of.band == PRIORITY).desc(), of.score.desc(), of.published_at.desc(), of.id
+    rows = connection.execute(
+        select(numbered).where(of.place == 1).order_by(*ranked).limit(limit)
+    ).all()
+
+    stories = {row.story: row.id for row in rows if row.size > 1}
+    rest = {row.id: Others(items=[], total=row.size - 1) for row in rows if row.size > 1}
+    if stories:
+        more = select(numbered).where(of.story.in_(stories), of.place > 1, of.place <= others + 1)
+        for row in connection.execute(more.order_by(of.place)):
+            rest[stories[row.story]].items.append(_item(row))
+    return Day(items=[_item(row) for row in rows], others=rest, total=total, left_out=left_out)
+
+
+def _item(row: Row[Any]) -> Item:
+    """The item in a row that has its columns among others."""
+    return Item(**{column.name: row._mapping[column.name] for column in Item.__table__.columns})
 
 
 def latest_success(connection: Connection, kind: str) -> datetime | None:
@@ -129,23 +172,28 @@ def latest_success(connection: Connection, kind: str) -> datetime | None:
 
 
 @dataclass(frozen=True)
-class NamedCve:
-    """A CVE and the stored items that name it."""
+class NamedCves:
+    """The CVEs that the same stored items name, and those items: one CVE, or several where
+    whatever names one of them names them all, as a bulletin about four does.
+    """
 
-    cve_id: str
-    # The newest of them, newest first.
+    # In the order of the page.
+    cve_ids: list[str]
+    # The newest of the items, newest first.
     items: list[Item]
-    # How many items name it in all.
+    # How many items name them in all.
     total: int
 
 
 def load_cves_named_since(
     connection: Connection, moment: datetime, *, limit: int, items_per_cve: int
-) -> tuple[list[NamedCve], int]:
+) -> tuple[list[NamedCves], int]:
     """The CVEs that an item published after a moment names, and how many there are in all.
 
     The CVE that was named last comes first. Each comes with the newest items that name it,
-    also the ones from before the moment.
+    also the ones from before the moment. CVEs that the same items name come as one group,
+    where the first of them stands. `limit` is how many CVEs are read, in however many
+    groups.
     """
     last_named = func.max(Item.published_at)
     lately = (
@@ -174,9 +222,22 @@ def load_cves_named_since(
     top = select(numbered).where(numbered.c.place <= items_per_cve).order_by(numbered.c.place)
     items: dict[str, list[Item]] = {cve_id: [] for cve_id in totals}
     for row in connection.execute(top):
-        fields = {column.name: row._mapping[column.name] for column in Item.__table__.columns}
-        items[row.cve_id].append(Item(**fields))
-    return [NamedCve(cve_id, items[cve_id], total) for cve_id, total in totals.items()], count
+        items[row.cve_id].append(_item(row))
+
+    # Every item that names each of them, and not only the ones that were read: two CVEs can
+    # share their newest items and differ in an older one.
+    named_by: dict[str, set[str]] = {cve_id: set() for cve_id in totals}
+    mentions = select(ItemCve.cve_id, ItemCve.item_id).where(ItemCve.cve_id.in_(totals))
+    for row in connection.execute(mentions):
+        named_by[row.cve_id].add(row.item_id)
+    groups: dict[frozenset[str], NamedCves] = {}
+    for cve_id, total in totals.items():
+        same = groups.get(frozenset(named_by[cve_id]))
+        if same is None:
+            groups[frozenset(named_by[cve_id])] = NamedCves([cve_id], items[cve_id], total)
+        else:
+            same.cve_ids.append(cve_id)
+    return list(groups.values()), count
 
 
 def load_items_naming(connection: Connection, cve_id: str, *, limit: int) -> tuple[list[Item], int]:

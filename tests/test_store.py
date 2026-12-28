@@ -13,6 +13,8 @@ from threat_feed_aggregator.rss import Entry
 from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.store import (
+    Day,
+    NamedCves,
     item_id,
     latest_success,
     load_cves_named_since,
@@ -505,13 +507,196 @@ def test_items_that_rank_alike_keep_one_order(connection: Connection) -> None:
     second = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
 
     assert [item.id for item in first.items] == [item.id for item in second.items]
+    # The id settles it, whatever order the database would give by itself.
+    assert [item.id for item in first.items] == sorted(item.id for item in first.items)
     assert len(first.items) == 3
 
 
 def test_a_time_without_items_is_an_empty_day(connection: Connection) -> None:
     day = load_day(connection, EARLIER, limit=10)
 
-    assert (day.items, day.total, day.left_out) == ([], 0, 0)
+    assert (day.items, day.others, day.total, day.left_out) == ([], {}, 0, 0)
+
+
+# Clusters in what the dashboard reads
+
+
+def cluster(connection: Connection, name: str, *item_names: str) -> None:
+    """Put stored items into one cluster, as the worker would."""
+    urls = [f"https://example.com/{item}" for item in item_names]
+    connection.execute(update(Item).where(Item.url.in_(urls)).values(cluster_id=name))
+
+
+def others(day: Day) -> dict[str, tuple[list[str], int]]:
+    """The other items of each row that has any and how many there are in all, by the last
+    part of the addresses.
+    """
+    rows = {item.id: item.url.rpartition("/")[2] for item in day.items}
+    return {rows[row]: (names(rest.items), rest.total) for row, rest in day.others.items()}
+
+
+def hours_ago(**ages: float) -> list[CleanEntry]:
+    return [entry(name, published_at=NOW - timedelta(hours=hours)) for name, hours in ages.items()]
+
+
+def test_the_items_of_a_cluster_are_one_row_under_the_one_that_ranks_best(
+    connection: Connection,
+) -> None:
+    store_entries(connection, CERT, hours_ago(a=5, b=4, c=3, d=2, e=1), now=NOW)
+    rank(connection, a=(40, "feed"), b=(70, "feed"), c=(40, "feed"), d=(10, "feed"))
+    cluster(connection, "story", "a", "b", "c", "d")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    # The row of the story stands where its best item ranks, and the others are listed in
+    # the order of the page: the higher score, then the newer.
+    assert names(day.items) == ["b", "e"]
+    assert others(day) == {"b": (["c", "a", "d"], 3)}
+    # Every item of the time is counted, with or without a row.
+    assert (day.total, day.left_out) == (5, 0)
+
+
+def test_a_priority_stands_for_its_cluster_whatever_the_scores(connection: Connection) -> None:
+    store_entries(connection, CERT, hours_ago(a=5, b=1, c=2), now=NOW)
+    rank(connection, a=(30, "priority"), b=(60, "feed"), c=(50, "feed"))
+    cluster(connection, "story", "a", "b")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    assert names(day.items) == ["a", "c"]
+    assert others(day) == {"a": (["b"], 1)}
+
+
+def test_of_items_that_rank_alike_the_newer_stands_for_the_cluster(
+    connection: Connection,
+) -> None:
+    store_entries(connection, CERT, hours_ago(first=9, second=5, third=1), now=NOW)
+    cluster(connection, "story", "first", "second", "third")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    assert names(day.items) == ["third"]
+    assert others(day) == {"third": (["second", "first"], 2)}
+
+
+def test_only_the_first_of_the_others_are_read_and_all_are_counted(
+    connection: Connection,
+) -> None:
+    batch = [entry(str(hour), published_at=NOW - timedelta(hours=hour)) for hour in range(1, 9)]
+    store_entries(connection, CERT, batch, now=NOW)
+    cluster(connection, "story", *(str(hour) for hour in range(1, 9)))
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=3)
+
+    assert names(day.items) == ["1"]
+    assert others(day) == {"1": (["2", "3", "4"], 7)}
+
+
+def test_as_many_others_as_are_asked_for_are_all_read(connection: Connection) -> None:
+    store_entries(connection, CERT, hours_ago(a=1, b=2, c=3, d=4), now=NOW)
+    cluster(connection, "story", "a", "b", "c", "d")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=3)
+
+    assert others(day) == {"a": (["b", "c", "d"], 3)}
+
+
+def test_no_others_are_read_unless_asked_for_and_they_are_still_counted(
+    connection: Connection,
+) -> None:
+    store_entries(connection, CERT, hours_ago(a=1, b=2), now=NOW)
+    cluster(connection, "story", "a", "b")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10)
+
+    assert names(day.items) == ["a"]
+    assert others(day) == {"a": ([], 1)}
+
+
+def test_an_item_of_a_cluster_from_before_the_time_is_not_among_the_others(
+    connection: Connection,
+) -> None:
+    store_entries(connection, CERT, hours_ago(new=1, also=2, old=30), now=NOW)
+    cluster(connection, "story", "new", "also", "old")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    assert others(day) == {"new": (["also"], 1)}
+    assert day.total == 2
+
+
+def test_an_item_of_a_cluster_that_is_stored_only_is_not_among_the_others(
+    connection: Connection,
+) -> None:
+    store_entries(connection, CERT, hours_ago(a=1, b=2, c=3), now=NOW)
+    rank(connection, a=(90, "stored"), c=(0, "stored"))
+    cluster(connection, "story", "a", "b", "c")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    # Not even the one with the highest score stands for the cluster while it is hidden.
+    assert names(day.items) == ["b"]
+    assert day.others == {}
+    assert (day.total, day.left_out) == (1, 2)
+
+
+def test_the_limit_counts_rows_and_not_items(connection: Connection) -> None:
+    ages = {f"{story}{copy}": story + copy / 10 for story in range(1, 5) for copy in range(3)}
+    store_entries(connection, CERT, hours_ago(**ages), now=NOW)
+    for story in range(1, 5):
+        cluster(connection, f"story-{story}", *(f"{story}{copy}" for copy in range(3)))
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=2, others=1)
+
+    assert names(day.items) == ["10", "20"]
+    # Only the others of the rows that were read.
+    assert others(day) == {"10": (["11"], 2), "20": (["21"], 2)}
+    assert day.total == 12
+
+
+def test_rows_that_rank_alike_are_in_the_order_of_their_ids(connection: Connection) -> None:
+    store_entries(connection, CERT, [entry(name) for name in "cab"], now=NOW)
+    in_order = sorted(connection.scalars(select(Item.id)))
+    # Clusters of one, named against the order of the ids: the name of a cluster decides
+    # nothing about where its row stands.
+    for name, item in zip("zyx", in_order, strict=True):
+        connection.execute(update(Item).where(Item.id == item).values(cluster_id=name))
+
+    day = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
+
+    assert [item.id for item in day.items] == in_order
+
+
+def test_items_without_a_cluster_are_each_a_row(connection: Connection) -> None:
+    store_entries(connection, CERT, hours_ago(a=1, b=2, c=3), now=NOW)
+    cluster(connection, "story", "c")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    # A cluster of one is a row like any other.
+    assert names(day.items) == ["a", "b", "c"]
+    assert day.others == {}
+
+
+def test_a_row_comes_back_as_the_item_it_is(connection: Connection) -> None:
+    store_entries(connection, CERT, hours_ago(a=1, b=2), now=NOW)
+    rank(connection, a=(40, "feed"))
+    cluster(connection, "story", "a", "b")
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10, others=5)
+
+    [row], [other] = day.items, day.others[day.items[0].id].items
+    assert (row.title, row.source_id, row.score, row.band, row.cluster_id) == (
+        "Title",
+        "cert-example",
+        40,
+        "feed",
+        "story",
+    )
+    assert row.published_at == NOW - timedelta(hours=1)
+    assert row.published_at.tzinfo is UTC
+    assert (other.url, other.excerpt) == ("https://example.com/b", "Excerpt of b")
+    assert other.published_at.tzinfo is UTC
 
 
 def test_the_latest_success_is_the_newest_of_the_sources_of_one_kind(
@@ -553,6 +738,11 @@ def paths(items: list[Item]) -> list[str]:
     return [item.url.rpartition("/")[2] for item in items]
 
 
+def ids(groups: list[NamedCves]) -> list[list[str]]:
+    """The CVEs of each group, as short as they can be told apart: the year and the number."""
+    return [[cve_id.removeprefix("CVE-") for cve_id in group.cve_ids] for group in groups]
+
+
 def test_the_cves_named_lately_come_with_their_items_latest_first(connection: Connection) -> None:
     batch = [
         named("old", 300, "CVE-2026-1000", "CVE-2025-5000"),
@@ -569,7 +759,7 @@ def test_the_cves_named_lately_come_with_their_items_latest_first(connection: Co
 
     # The CVE that was named last comes first. One named only before the moment, or at the
     # moment itself, is left out.
-    assert [cve.cve_id for cve in cves] == ["CVE-2026-1000", "CVE-2026-2000"]
+    assert ids(cves) == [["2026-1000"], ["2026-2000"]]
     assert total == 2
     # Every item that names it is there, also one from before the moment, newest first.
     assert paths(cves[0].items) == ["today", "old"]
@@ -590,7 +780,7 @@ def test_only_the_cves_named_last_are_read_and_the_rest_are_counted(
         connection, NOW - timedelta(days=7), limit=4, items_per_cve=5
     )
 
-    assert [cve.cve_id for cve in cves] == [f"CVE-2026-{1000 + hour}" for hour in range(1, 5)]
+    assert ids(cves) == [[f"2026-{1000 + hour}"] for hour in range(1, 5)]
     assert total == 30
 
 
@@ -603,22 +793,135 @@ def test_a_cve_comes_with_its_newest_items_and_a_count_of_all(connection: Connec
         connection, NOW - timedelta(days=7), limit=10, items_per_cve=3
     )
 
-    assert [(cve.cve_id, paths(cve.items), cve.total) for cve in cves] == [
-        ("CVE-2026-1000", ["1", "2", "3"], 12),
-        ("CVE-2026-2000", ["other"], 1),
+    assert [(cve.cve_ids, paths(cve.items), cve.total) for cve in cves] == [
+        (["CVE-2026-1000"], ["1", "2", "3"], 12),
+        (["CVE-2026-2000"], ["other"], 1),
     ]
 
 
 def test_cves_named_at_the_same_moment_keep_one_order(connection: Connection) -> None:
-    together = named("roundup", 1, "CVE-2026-3000", "CVE-2025-1000", "CVE-2026-2000")
-    store_entries(connection, CERT, [together], now=NOW)
+    batch = [
+        named("c", 1, "CVE-2026-3000"),
+        named("a", 1, "CVE-2025-1000"),
+        named("b", 1, "CVE-2026-2000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
 
     cves, total = load_cves_named_since(
         connection, NOW - timedelta(days=7), limit=10, items_per_cve=5
     )
 
-    assert [cve.cve_id for cve in cves] == ["CVE-2025-1000", "CVE-2026-2000", "CVE-2026-3000"]
+    assert ids(cves) == [["2025-1000"], ["2026-2000"], ["2026-3000"]]
     assert total == 3
+
+
+# CVEs that the same items name
+
+
+def week(connection: Connection, *, limit: int = 10, items_per_cve: int = 5) -> list[NamedCves]:
+    groups, _total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=limit, items_per_cve=items_per_cve
+    )
+    return groups
+
+
+def test_the_cves_that_one_item_names_come_together(connection: Connection) -> None:
+    bulletin = named("bulletin", 1, "CVE-2026-3000", "CVE-2025-1000", "CVE-2026-2000")
+    store_entries(connection, CERT, [bulletin, named("other", 2, "CVE-2026-4000")], now=NOW)
+
+    cves, total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=10, items_per_cve=5
+    )
+
+    # One group, its CVEs in the order of the page, and the item once.
+    assert ids(cves) == [["2025-1000", "2026-2000", "2026-3000"], ["2026-4000"]]
+    assert (paths(cves[0].items), cves[0].total) == (["bulletin"], 1)
+    # Every CVE is counted, whatever group it is in.
+    assert total == 4
+
+
+def test_the_cves_that_the_same_items_name_come_together(connection: Connection) -> None:
+    batch = [
+        named("first", 5, "CVE-2026-1000", "CVE-2026-2000"),
+        named("second", 2, "CVE-2026-2000", "CVE-2026-1000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    [both] = week(connection)
+
+    assert (both.cve_ids, paths(both.items), both.total) == (
+        ["CVE-2026-1000", "CVE-2026-2000"],
+        ["second", "first"],
+        2,
+    )
+
+
+def test_a_cve_that_another_item_names_too_stands_alone(connection: Connection) -> None:
+    batch = [
+        named("bulletin", 5, "CVE-2026-1000", "CVE-2026-2000", "CVE-2026-3000"),
+        named("story", 2, "CVE-2026-2000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    cves = week(connection)
+
+    assert ids(cves) == [["2026-2000"], ["2026-1000", "2026-3000"]]
+    assert [paths(group.items) for group in cves] == [["story", "bulletin"], ["bulletin"]]
+
+
+def test_cves_with_as_many_items_and_not_the_same_ones_stand_apart(
+    connection: Connection,
+) -> None:
+    batch = [
+        named("shared", 1, "CVE-2026-1000", "CVE-2026-2000"),
+        named("one", 3, "CVE-2026-1000"),
+        named("two", 3, "CVE-2026-2000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    # The item that is read is the same for both, and so is the count. The items that were
+    # not read decide.
+    cves = week(connection, items_per_cve=1)
+
+    assert ids(cves) == [["2026-1000"], ["2026-2000"]]
+    assert [(paths(group.items), group.total) for group in cves] == [(["shared"], 2)] * 2
+
+
+def test_an_item_from_before_the_time_keeps_cves_apart_too(connection: Connection) -> None:
+    batch = [
+        named("bulletin", 1, "CVE-2026-1000", "CVE-2026-2000"),
+        named("old", 500, "CVE-2026-2000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    assert ids(week(connection)) == [["2026-1000"], ["2026-2000"]]
+
+
+def test_a_group_stands_where_the_first_of_its_cves_does(connection: Connection) -> None:
+    batch = [
+        named("pair", 1, "CVE-2026-1000", "CVE-2026-3000"),
+        named("single", 1, "CVE-2026-2000"),
+        named("older", 9, "CVE-2026-0500"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    assert ids(week(connection)) == [["2026-1000", "2026-3000"], ["2026-2000"], ["2026-0500"]]
+
+
+def test_the_limit_counts_cves_and_not_groups(connection: Connection) -> None:
+    batch = [
+        named("bulletin", 1, *(f"CVE-2026-{number}" for number in range(1000, 1005))),
+        named("older", 2, "CVE-2026-2000"),
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+
+    cves, total = load_cves_named_since(
+        connection, NOW - timedelta(days=7), limit=3, items_per_cve=5
+    )
+
+    # The group is cut where the list is.
+    assert ids(cves) == [["2026-1000", "2026-1001", "2026-1002"]]
+    assert total == 6
 
 
 def test_no_cve_named_is_an_empty_list(connection: Connection) -> None:
