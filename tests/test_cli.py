@@ -46,9 +46,24 @@ def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> Non
     capsys.readouterr()
 
     assert main(["worker", "--once"]) == 0
-    loaded, *failed = log_lines(capsys)
+    loaded, profile, *failed = log_lines(capsys)
     assert loaded["event"] == "sources loaded"
     assert loaded["role"] == "worker"
+    # The example profile: how much it holds, and nothing of what.
+    assert (profile["event"], profile["products"], profile["muted_keywords"]) == (
+        "profile loaded",
+        2,
+        0,
+    )
+    assert set(profile) == {
+        "event",
+        "level",
+        "logger",
+        "muted_keywords",
+        "products",
+        "role",
+        "timestamp",
+    }
     # conftest.py switches the network off, and a source that fails is not a role that fails.
     # All but NVD fail: with no item stored, there is no CVE to ask it about.
     assert len(failed) == loaded["enabled"] - 1 > 0
@@ -95,6 +110,25 @@ def test_a_rejected_sources_file_stops_the_worker_with_the_problems(
     assert line["file"] == str(tmp_path / "sources.yaml")
     assert "source 1 url: required" in line["problems"]
     assert "exception" not in line
+
+
+def test_a_rejected_profile_stops_the_worker_with_the_problems(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "sources.yaml").write_text("[]")
+    (tmp_path / "profile.yaml").write_text("products:\n  - name: hunter2\n    cpe: hunter2\n")
+
+    assert main(["worker", "--once"]) == 2
+    loaded, line = log_lines(capsys)
+    assert loaded["event"] == "sources loaded"
+    assert line["event"] == "profile rejected"
+    assert line["level"] == "error"
+    assert line["file"] == str(tmp_path / "profile.yaml")
+    assert line["problems"] == ["product 1 cpe: should be a list"]
+    assert "exception" not in line
+    # The file is the operator's stack. Nothing of it is in what was printed.
+    assert "hunter2" not in json.dumps([loaded, line])
 
 
 def test_only_the_worker_needs_the_configuration(

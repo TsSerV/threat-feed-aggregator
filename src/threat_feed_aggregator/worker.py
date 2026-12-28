@@ -8,14 +8,21 @@ off without a restart.
 
 NVD is not polled as a whole. At the end of a cycle it is asked about a few of the CVEs that
 items name, one request for each, at a pace that stays under the limit of its API.
+
+Last in a cycle the items are scored against the profile: the new ones, and those whose
+score can have changed. Every item is scored again when the worker starts, when the profile
+or the tier of a source changes, and when a catalog of vulnerability data was read anew.
+The profile is read again on every turn of the loop, like the sources file.
 """
 
 import asyncio
 import signal
 import time
-from collections.abc import Awaitable, Callable, Sequence
+import traceback
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import structlog
@@ -33,6 +40,9 @@ from threat_feed_aggregator.fetcher import (
 )
 from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import normalise
+from threat_feed_aggregator.profile import Profile, ProfileError, load_profile
+from threat_feed_aggregator.ranking import score_all, score_some
+from threat_feed_aggregator.scoring import Scorer
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import (
     Due,
@@ -194,23 +204,32 @@ async def serve(settings: Settings, *, once: bool, stop: asyncio.Event) -> None:
     # worker on the last good one: see _reload.
     sources: Sequence[Source] = load_sources(settings.config_dir)
     log.info("sources loaded", **_count(sources))
+    # The same holds for the profile. How much it holds is said, and never what: a file under
+    # another name reads as a profile of nothing, and this line is where that shows.
+    ranking = Ranking(load_profile(settings.config_dir))
+    log.info("profile loaded", **_size(ranking.profile))
     engine = create_database_engine(settings)
     key = settings.nvd_api_key.get_secret_value() if settings.nvd_api_key else None
     lookups = NvdLookups.with_key(key)
+
+    def cycle() -> Awaitable[None]:
+        return run_cycle(engine, sources, now=datetime.now(UTC), lookups=lookups, ranking=ranking)
+
     try:
         if once:
-            await run_cycle(engine, sources, now=datetime.now(UTC), lookups=lookups)
+            await cycle()
             return
         heartbeat = asyncio.create_task(_beat(settings))
         try:
             reported: list[str] = []
+            rejected: list[str] = []
             while True:
-                cycle = run_cycle(engine, sources, now=datetime.now(UTC), lookups=lookups)
-                if await _stopped_during(cycle, stop):
+                if await _stopped_during(cycle(), stop):
                     break
                 if await _stopped_during(asyncio.sleep(TICK_SECONDS), stop):
                     break
                 sources = _reload(settings, sources, reported)
+                ranking.use(_reload_profile(settings, ranking.profile, rejected))
         finally:
             heartbeat.cancel()
         log.info("worker stopped")
@@ -256,45 +275,149 @@ def _count(sources: Sequence[Source]) -> dict[str, int]:
     return {"total": len(sources), "enabled": sum(source.enabled for source in sources)}
 
 
+def _reload_profile(settings: Settings, current: Profile, reported: list[str]) -> Profile:
+    """Read the profile again. A file that is rejected leaves the worker on what it has."""
+    try:
+        profile = load_profile(settings.config_dir)
+    except ProfileError as error:
+        # Said once, not on every turn of the loop. The problems name places in the file and
+        # repeat nothing of it.
+        if error.problems != reported:
+            reported[:] = error.problems
+            log.error("profile rejected", file=str(error.path), problems=error.problems)
+        return current
+    reported.clear()
+    if profile != current:
+        log.info("profile reloaded", **_size(profile))
+    return profile
+
+
+def _size(profile: Profile) -> dict[str, int]:
+    return {"products": len(profile.products), "muted_keywords": len(profile.muted_keywords)}
+
+
+class Ranking:
+    """What the worker keeps about scoring: the profile it read last, and what the last pass
+    over every item was made with.
+    """
+
+    def __init__(self, profile: Profile) -> None:
+        self.profile = profile
+        self._scorer = Scorer(profile)
+        # The tier of each source at the last pass over every item. Nothing before the first
+        # such pass of this process, and after a pass that failed: every item is then due.
+        # A release can change the rules, and a start of the worker is when that shows.
+        self._tiers: dict[str, int] | None = None
+
+    def use(self, profile: Profile) -> None:
+        """Score with this profile from now on. Another profile than before makes every item
+        due again.
+        """
+        if profile != self.profile:
+            self.profile, self._scorer, self._tiers = profile, Scorer(profile), None
+
+    def score(
+        self,
+        engine: Engine,
+        sources: Sequence[Source],
+        *,
+        now: datetime,
+        fresh_signals: bool,
+        cves: Collection[str],
+    ) -> None:
+        """Score what a cycle can have changed: the items it stored, which were first seen at
+        `now`, and the items that name one of `cves`. Every item where the cycle read a
+        catalog of vulnerability data anew, or where the tiers are not what they were.
+
+        A failure is logged here, never raised, and made up for with the next cycle.
+        """
+        tiers = {source.id: source.tier for source in sources}
+        all_items = fresh_signals or tiers != self._tiers
+        try:
+            with engine.begin() as connection:
+                if all_items:
+                    done = score_all(connection, self._scorer, tiers)
+                else:
+                    done = score_some(connection, self._scorer, tiers, since=now, cves=cves)
+        except Exception as error:
+            # Where it happened and what kind of error it was, and not what it said: the
+            # message of an error can hold what it was about, and a statement that failed
+            # holds the row. Both name the operator's products here.
+            self._tiers = None
+            log.error("scoring failed", error=type(error).__name__, at=_where(error))
+            return
+        self._tiers = tiers
+        if done.scored:
+            log.info("items scored", scored=done.scored, changed=done.changed, all_items=all_items)
+
+
+def _where(error: BaseException) -> str:
+    """The place in the code where an error was raised, as `file.py:12 in function`."""
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return "unknown"
+    return f"{Path(frames[-1].filename).name}:{frames[-1].lineno} in {frames[-1].name}"
+
+
 async def run_cycle(
     engine: Engine,
     sources: Sequence[Source],
     *,
     now: datetime,
     lookups: NvdLookups | None = None,
+    ranking: Ranking | None = None,
 ) -> None:
     """Poll every enabled source that is due at `now`, a few at a time.
 
-    The sources whose document is large come after those, one by one: see POLLED_ALONE. Last
-    of all NVD is asked about the CVEs that items name, the items of this cycle among them.
-    `lookups` is what the worker keeps about its questions to NVD; without it they start anew.
+    The sources whose document is large come after those, one by one: see POLLED_ALONE. Then
+    the items are scored, when no fetch is in flight that the work could hold up. Last of
+    all NVD is asked about the CVEs that items name, the items of this cycle among them, and
+    the items that name a CVE it answered about are scored once more.
+    `lookups` is what the worker keeps about its questions to NVD; without it they start
+    anew. `ranking` is what it keeps about scoring; without it nothing is scored.
     """
     with engine.connect() as connection:
         states = load_source_states(connection)
     limit = asyncio.Semaphore(MAX_CONCURRENT)
 
-    async def poll_in_turn(source: Source) -> None:
+    async def poll_in_turn(source: Source) -> bool:
         async with limit:
-            await poll(engine, source, states.get(source.id), now=now)
+            return await poll(engine, source, states.get(source.id), now=now)
 
     due = [source for source in sources if source.enabled and _is_due(states.get(source.id), now)]
     apart = POLLED_ALONE | {LOOKUP_ADAPTER}
-    await asyncio.gather(*(poll_in_turn(source) for source in due if source.adapter not in apart))
+    together = [source for source in due if source.adapter not in apart]
+    read = await asyncio.gather(*(poll_in_turn(source) for source in together))
+    # A catalog of vulnerability data that was read anew can change the score of any item.
+    fresh_signals = any(
+        fresh and source.kind == "signals" for source, fresh in zip(together, read, strict=True)
+    )
     for source in due:
         if source.adapter in POLLED_ALONE:
-            await poll(engine, source, states.get(source.id), now=now)
+            fresh = await poll(engine, source, states.get(source.id), now=now)
+            fresh_signals = fresh_signals or (fresh and source.kind == "signals")
+    # Before NVD is asked: its questions take half a minute, and a new item should not be
+    # without a score for that long.
+    if ranking is not None:
+        ranking.score(engine, sources, now=now, fresh_signals=fresh_signals, cves=())
+    found: list[str] = []
     for source in due:
         if source.adapter == LOOKUP_ADAPTER:
             lookups = lookups or NvdLookups.with_key(None)
-            await look_up(engine, source, states.get(source.id), lookups, now=now)
+            found += await look_up(engine, source, states.get(source.id), lookups, now=now)
+    if ranking is not None and found:
+        ranking.score(engine, sources, now=now, fresh_signals=False, cves=found)
 
 
 def _is_due(state: SourceState | None, now: datetime) -> bool:
     return state is None or state.next_poll_at is None or state.next_poll_at <= now
 
 
-async def poll(engine: Engine, source: Source, state: SourceState | None, *, now: datetime) -> None:
-    """Poll one source and remember how it went. A failure is recorded here, never raised."""
+async def poll(engine: Engine, source: Source, state: SourceState | None, *, now: datetime) -> bool:
+    """Poll one source and remember how it went, and say whether it gave something to store:
+    not when it failed, and not when it had not changed. A failure is recorded here, never
+    raised.
+    """
     previous = state or SourceState(source_id=source.id, consecutive_failures=0)
     try:
         fetched = await fetch(
@@ -327,16 +450,16 @@ async def poll(engine: Engine, source: Source, state: SourceState | None, *, now
             )
     except SOURCE_ERRORS as error:
         _record_failure(engine, source, previous, str(error), now)
-        return
+        return False
     except Exception:
         # One source must not stop the others, whatever went wrong with it.
         log.exception("source failed unexpectedly", source=source.id)
         _record_failure(engine, source, previous, "unexpected error", now)
-        return
+        return False
+    not_modified = isinstance(fetched, NotModified)
     # The source is named by its id. Its address can carry a token, and is never logged.
-    log.info(
-        "source polled", source=source.id, **counts, not_modified=isinstance(fetched, NotModified)
-    )
+    log.info("source polled", source=source.id, **counts, not_modified=not_modified)
+    return not not_modified
 
 
 def _save_nothing(_connection: Connection) -> dict[str, int | str]:
@@ -351,9 +474,9 @@ async def look_up(
     lookups: NvdLookups,
     *,
     now: datetime,
-) -> None:
-    """Ask NVD about the CVEs that are due, as many as one cycle may. A failure is recorded
-    here, never raised.
+) -> list[str]:
+    """Ask NVD about the CVEs that are due, as many as one cycle may, and give the CVEs whose
+    record was stored. A failure is recorded here, never raised.
 
     Each answer is saved by itself, with the note that NVD was asked, so what was found
     before a failure stays. A failure ends the questions of this cycle and pauses them. The
@@ -367,9 +490,10 @@ async def look_up(
             connection, now=now, active_since=now - NVD_ACTIVE, limit=lookups.per_cycle
         )
     if not due:
-        return
+        return []
     headers = {"apiKey": lookups.key} if lookups.key else None
-    found = unknown = 0
+    found: list[str] = []
+    unknown = 0
     asking = due[0]
     try:
         for cve in due:
@@ -377,9 +501,10 @@ async def look_up(
             await lookups.wait_for_turn()
             # No validators: NVD sends none, so there is nothing to compare a later answer with.
             fetched = await fetch(_lookup_address(str(source.url), cve.cve_id), headers=headers)
-            record = _read_answer(engine, source, cve, fetched, now)
-            found += record is not None
-            unknown += record is None
+            if _read_answer(engine, source, cve, fetched, now) is None:
+                unknown += 1
+            else:
+                found.append(cve.cve_id)
     except SOURCE_ERRORS as error:
         _set_aside(engine, source, asking, now)
         _record_failure(
@@ -389,17 +514,17 @@ async def look_up(
             str(error),
             now,
             first_wait=NVD_RETRY_MINUTES,
-            asked=found + unknown,
-            found=found,
+            asked=len(found) + unknown,
+            found=len(found),
         )
-        return
+        return found
     except Exception:
         log.exception("source failed unexpectedly", source=source.id)
         _set_aside(engine, source, asking, now)
         _record_failure(
             engine, source, previous, "unexpected error", now, first_wait=NVD_RETRY_MINUTES
         )
-        return
+        return found
     with engine.begin() as connection:
         save_source_state(
             connection,
@@ -419,11 +544,12 @@ async def look_up(
     log.info(
         "source polled",
         source=source.id,
-        asked=found + unknown,
-        found=found,
+        asked=len(found) + unknown,
+        found=len(found),
         unknown=unknown,
-        left=waiting - found - unknown,
+        left=waiting - len(found) - unknown,
     )
+    return found
 
 
 def _read_answer(

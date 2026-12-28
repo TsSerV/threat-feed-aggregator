@@ -359,3 +359,61 @@ def test_an_item_keeps_its_mentions_when_tags_arrive(settings: Settings, engine:
     with engine.begin() as connection:
         connection.execute(text("DELETE FROM items"))
     assert mentions(engine) == []
+
+
+def scores_of(engine: Engine) -> dict[str, tuple[int, str, str, int]]:
+    with engine.connect() as connection:
+        rows = connection.execute(text("SELECT id, score, reasons, band, stack FROM items"))
+        return {row.id: (row.score, row.reasons, row.band, row.stack) for row in rows}
+
+
+def test_items_stored_before_scores_existed_stay_in_the_feed(
+    settings: Settings, engine: Engine
+) -> None:
+    # The migration cannot read the profile, so it scores nothing. Until the worker has, an
+    # item is shown as it was before: in the feed, with no score and no reason.
+    migrate_to(engine, "0008")
+    add_item(engine, "a", "Patch for CVE-2026-1000", "CWE-79")
+    add_item(engine, "b", "Nothing to patch this week")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO item_cves VALUES ('a', 'CVE-2026-1000', 0)"))
+
+    migrate(settings)
+
+    assert scores_of(engine) == {"a": (0, "[]", "feed", 0), "b": (0, "[]", "feed", 0)}
+    # Added in place: the mentions and the tags are what they were.
+    assert mentions(engine) == [("a", "CVE-2026-1000")]
+    assert tags_of(engine) == {"a": [], "b": []}
+
+
+def test_an_item_stored_without_a_score_has_the_score_of_nothing(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate(settings)
+    add_item(engine, "a", "A title")
+
+    assert scores_of(engine) == {"a": (0, "[]", "feed", 0)}
+
+
+@pytest.mark.parametrize("column", ["score", "reasons", "band", "stack"])
+def test_what_an_item_scores_is_never_missing(
+    column: str, settings: Settings, engine: Engine
+) -> None:
+    migrate(settings)
+    add_item(engine, "a", "A title")
+
+    with pytest.raises(IntegrityError, match=column), engine.begin() as connection:
+        connection.execute(text(f"UPDATE items SET {column} = NULL"))  # noqa: S608 - a name from the list above
+
+
+def test_the_items_with_the_highest_score_are_found_through_an_index(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate(settings)
+
+    with engine.connect() as connection:
+        plan = connection.execute(
+            text("EXPLAIN QUERY PLAN SELECT id FROM items ORDER BY score DESC LIMIT 10")
+        ).all()
+
+    assert "ix_items_score" in str(plan)

@@ -10,6 +10,7 @@ import structlog
 from threat_feed_aggregator import __version__, web, worker
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.logs import configure_logging
+from threat_feed_aggregator.profile import ProfileError
 from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
 from threat_feed_aggregator.sources import SourcesError
 
@@ -84,6 +85,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SourcesError as error:
         # The operator's mistake, like a wrong setting: say what to fix, without a traceback.
         log.error("sources file rejected", file=str(error.path), problems=error.problems)
+        return 2
+    except ProfileError as error:
+        # The same. The problems name places in the file and repeat nothing of it.
+        log.error("profile rejected", file=str(error.path), problems=error.problems)
         return 2
     except Exception:
         # Python would print a bare traceback, outside the log format.
