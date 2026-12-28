@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -102,6 +103,7 @@ def entry(
     minutes_ago: float = 60,
     url: str | None = None,
     cves: tuple[str, ...] = (),
+    tags: tuple[str, ...] = (),
 ) -> CleanEntry:
     return CleanEntry(
         title=title,
@@ -109,6 +111,7 @@ def entry(
         excerpt=excerpt,
         published_at=NOW - timedelta(minutes=minutes_ago),
         cves=cves,
+        tags=tags,
     )
 
 
@@ -536,6 +539,83 @@ def test_every_page_leads_to_both_views_and_marks_the_one_it_belongs_to(
 
 
 # CVEs on an item
+
+
+def shown_tags(page: str) -> list[str]:
+    return re.findall(r'<span class="tag">([^<]*)</span>', page)
+
+
+def test_an_item_shows_its_tags(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", tags=("postmortem", "CWE-89")), entry("b"))
+
+    page = client.get("/").text
+
+    assert page.count('<p class="tags">') == 1
+    assert (
+        '<p class="tags"><span class="tag">postmortem</span> <span class="tag">CWE-89</span></p>'
+    ) in page
+
+
+def test_an_item_with_many_tags_shows_the_first_and_counts_the_rest(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(tags=("postmortem", *(f"CWE-{number}" for number in range(100, 109)))))
+
+    page = client.get("/").text
+
+    assert shown_tags(page) == ["postmortem", "CWE-100", "CWE-101", "CWE-102", "CWE-103"]
+    assert '<span class="tag">CWE-103</span> <span class="chips-more">+5 more</span></p>' in page
+
+
+def test_exactly_as_many_tags_as_fit_are_all_shown(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(tags=tuple(f"CWE-{number}" for number in range(100, 105))))
+
+    page = client.get("/").text
+
+    assert shown_tags(page) == [f"CWE-{number}" for number in range(100, 105)]
+    assert "chips-more" not in page
+
+
+def test_the_tags_stand_between_the_excerpt_and_the_cves(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(excerpt="Patch now.", tags=("CWE-79",), cves=("CVE-2026-1000",)))
+
+    page = client.get("/").text
+
+    assert (
+        page.index('<p class="item-excerpt">')
+        < page.index('<p class="tags">')
+        < page.index('<p class="chips">')
+    )
+
+
+def test_the_items_on_the_page_of_a_cve_show_their_tags(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", tags=("postmortem",), cves=("CVE-2026-1000",)))
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert '<p class="tags"><span class="tag">postmortem</span></p>' in page
+
+
+def test_the_list_of_cves_shows_no_tags(app: FastAPI, client: Browser) -> None:
+    # Its rows are a title and a site each, and nothing else of the item.
+    add_items(app, entry("a", tags=("postmortem",), cves=("CVE-2026-1000",)))
+
+    page = client.get("/vulnerabilities").text
+
+    assert "CVE-2026-1000" in page
+    assert shown_tags(page) == []
+    assert "postmortem" not in page
+
+
+def test_a_tag_is_shown_as_text_whatever_it_says(app: FastAPI, client: Browser) -> None:
+    # The worker makes tags of a fixed kind. The page does not rely on that.
+    add_items(app, entry(tags=("<script>alert(1)</script>", '"><img src=x onerror=alert(2)>')))
+
+    page = client.get("/").text
+
+    assert "<script>alert" not in page
+    assert "<img" not in page
+    assert '<span class="tag">&lt;script&gt;alert(1)&lt;/script&gt;</span>' in page
 
 
 def test_an_item_shows_the_cves_it_names_as_links_to_their_pages(

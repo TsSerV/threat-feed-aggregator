@@ -91,7 +91,7 @@ def feed_that_names_cves(now: datetime) -> bytes:
             now,
             f"Attackers exploit {KNOWN} in Barracuda gateways",
             "https://news.example/2026/barracuda",
-            "<p>Patch now.</p>",
+            "<p>A command injection (<b>CWE-78</b>). Patch now.</p>",
             hours_ago=2,
         ),
         # Named in the text alone, the unknown one first, in lower case and with the hyphen
@@ -249,6 +249,9 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
     assert f'<p class="chips">{exploited}</p>' in today
     assert f'<p class="chips">{exploited} {plain}</p>' in today
     assert today.count('<p class="chips">') == 2
+    # And the weakness that the first one names is its tag.
+    assert '<p class="tags"><span class="tag">CWE-78</span></p>' in today
+    assert today.count('<p class="tags">') == 1
 
     # Vulnerabilities: both CVEs, the one named last first, each with what is known about it.
     listed = page("/vulnerabilities")

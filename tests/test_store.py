@@ -54,6 +54,7 @@ def entry(
     title: str = "Title",
     published_at: datetime = EARLIER,
     cves: tuple[str, ...] = (),
+    tags: tuple[str, ...] = (),
 ) -> CleanEntry:
     return CleanEntry(
         title=title,
@@ -61,6 +62,7 @@ def entry(
         excerpt=f"Excerpt of {path}",
         published_at=published_at,
         cves=cves,
+        tags=tags,
     )
 
 
@@ -94,6 +96,7 @@ def test_an_entry_becomes_an_item(connection: Connection) -> None:
     assert item.excerpt == "Excerpt of a"
     assert item.published_at == EARLIER
     assert item.first_seen_at == NOW
+    assert item.tags == []
 
 
 def test_the_id_is_the_hash_of_the_link() -> None:
@@ -191,6 +194,50 @@ def test_of_two_copies_in_one_batch_the_first_gives_the_mentions(connection: Con
     assert store_entries(connection, CERT, batch, now=NOW) == 1
 
     assert mentions(connection) == [("a", "CVE-2026-1000")]
+
+
+def test_the_tags_of_an_entry_are_stored_with_it_in_their_order(connection: Connection) -> None:
+    batch = [
+        entry("a", tags=("postmortem", "CWE-89", "CWE-20")),
+        entry("b"),
+        entry("c", tags=("CWE-79",)),
+    ]
+
+    store_entries(connection, CERT, batch, now=NOW)
+
+    assert [item.tags for item in stored(connection)] == [
+        ["postmortem", "CWE-89", "CWE-20"],
+        [],
+        ["CWE-79"],
+    ]
+
+
+def test_a_second_copy_of_an_item_keeps_the_tags_of_the_first(connection: Connection) -> None:
+    store_entries(connection, CERT, [entry("a", tags=("CWE-79",)), entry("b")], now=NOW)
+
+    again = [entry("a", tags=("postmortem",)), entry("b", tags=("postmortem",))]
+    assert store_entries(connection, NEWS, again, now=NOW) == 0
+
+    assert [item.tags for item in stored(connection)] == [["CWE-79"], []]
+
+
+def test_of_two_copies_in_one_batch_the_first_gives_the_tags(connection: Connection) -> None:
+    batch = [
+        entry("a", title="First", tags=("CWE-79",)),
+        entry("a", title="Second", tags=("CWE-89",)),
+    ]
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 1
+
+    assert [(item.title, item.tags) for item in stored(connection)] == [("First", ["CWE-79"])]
+
+
+def test_tags_are_stored_as_data_whatever_they_say(connection: Connection) -> None:
+    hostile = ("'; DROP TABLE items; --", '"]', "\\", "\u2028", "<b>")
+
+    store_entries(connection, CERT, [entry("a", tags=hostile)], now=NOW)
+
+    assert [item.tags for item in stored(connection)] == [list(hostile)]
 
 
 def test_a_cve_named_twice_by_one_entry_is_one_mention(connection: Connection) -> None:

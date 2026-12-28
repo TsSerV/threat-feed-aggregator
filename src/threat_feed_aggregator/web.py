@@ -83,6 +83,9 @@ ITEMS_PER_CVE = 3
 # An item shows this many of the CVEs it names and counts the rest. The ones known to be
 # exploited come first, then the order in which the item names them.
 MAX_CHIPS = 3
+# How many tags an item row shows before it counts the rest. A list of the weaknesses of a
+# year names dozens.
+MAX_TAGS = 5
 # Every source is tried at least once a day, so a day without one success is an outage.
 STALE_AFTER = timedelta(hours=24)
 
@@ -191,6 +194,9 @@ class Row:
     published: str
     published_title: str
     age: str
+    # The first of its tags: what the article is, and the weaknesses it names.
+    tags: tuple[str, ...] = ()
+    more_tags: int = 0
     # Some of the CVEs it names, which a CVE's own page gives without that CVE.
     chips: tuple[Chip, ...] = ()
     more_cves: int = 0
@@ -235,6 +241,8 @@ def _row(
         published=item.published_at.isoformat(),
         published_title=f"{item.published_at:%Y-%m-%d %H:%M} UTC",
         age=_age(now - item.published_at),
+        tags=tuple(item.tags[:MAX_TAGS]),
+        more_tags=max(len(item.tags) - MAX_TAGS, 0),
         chips=tuple(Chip(cve_id, cve_id in exploited) for cve_id in ordered[:MAX_CHIPS]),
         more_cves=max(len(cves) - MAX_CHIPS, 0),
     )

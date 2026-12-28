@@ -522,6 +522,78 @@ def test_the_title_and_the_text_do_not_run_into_one_id() -> None:
     assert clean(title="Advisory for CVE-2026-", summary="1234 is the build number.").cves == ()
 
 
+# Tags
+
+
+def test_an_entry_that_says_nothing_of_the_kind_has_no_tags() -> None:
+    assert clean().tags == ()
+
+
+def test_tags_come_from_the_title_and_from_the_text() -> None:
+    result = clean(
+        title="Post-mortem: the injection of 3 December",
+        summary="<p>It was <b>CWE-89</b>, helped by CWE-20.</p>",
+    )
+
+    assert result.tags == ("postmortem", "CWE-89", "CWE-20")
+
+
+def test_a_weakness_named_past_the_end_of_the_excerpt_is_still_found() -> None:
+    result = clean(summary="word " * 300 + "and CWE-79 at the very end.")
+
+    assert "CWE-79" not in result.excerpt
+    assert result.tags == ("CWE-79",)
+
+
+def test_a_keyword_past_the_end_of_the_title_is_still_found() -> None:
+    result = clean(title="word " * 100 + "post-mortem", summary="")
+
+    assert "mortem" not in result.title
+    assert result.tags == ("postmortem",)
+
+
+def test_the_text_alone_does_not_make_a_post_mortem() -> None:
+    assert clean(summary="A post-mortem will follow. The root cause is unknown.").tags == ()
+
+
+@pytest.mark.parametrize(
+    ("title", "summary"),
+    [
+        ("Title", "Fixed: CWE-<b>79</b>"),
+        ("Title", "Fixed: <a href='https://example.com/x'>CWE-79</a>."),
+        ("Title", "Fixed: CWE&#45;79"),
+        ("Title", "Fixed: CWE-\u00ad79"),  # a soft hyphen, where a browser may break the line
+        ("Fixed: <i>CWE</i>-79", ""),
+    ],
+)
+def test_a_weakness_is_read_as_a_browser_would_show_it(title: str, summary: str) -> None:
+    assert clean(title=title, summary=summary).tags == ("CWE-79",)
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Post&#45;mortem of the outage", "<b>Post</b>-mortem of the outage", "Post\u200b-mortem"],
+)
+def test_a_keyword_is_read_as_a_browser_would_show_it(title: str) -> None:
+    assert clean(title=title, summary="").tags == ("postmortem",)
+
+
+@pytest.mark.parametrize(
+    ("title", "summary"),
+    [
+        ("Title", "<script>var id = 'CWE-79';</script>Nothing to see."),
+        ("Title", "<a href='https://example.com/CWE-79'>the advisory</a>"),
+        ("Title", "<!-- CWE-79 -->An update."),
+        ("Title", "<p>CWE-</p><p>79</p>"),
+        ("An update<script>// post-mortem</script>", ""),
+        ("An update<!-- post-mortem -->", ""),
+        ("An update", "<p>Root</p><p>cause</p>"),
+    ],
+)
+def test_a_tag_that_a_reader_would_not_see_is_not_found(title: str, summary: str) -> None:
+    assert clean(title=title, summary=summary).tags == ()
+
+
 def test_the_ids_of_one_entry_are_bounded_across_title_and_text() -> None:
     title = " ".join(f"CVE-2026-{number}" for number in range(1000, 1030))
     summary = " ".join(f"CVE-2025-{number}" for number in range(1000, 1100))

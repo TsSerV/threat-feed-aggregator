@@ -30,6 +30,7 @@ What works today:
 - It stores every article once, as plain text with a clean link, whatever the feed sent.
 - The dashboard shows the last 24 hours, newest first, in a light or a dark theme.
 - It finds the CVEs that articles name, and shows which articles name each.
+- It tags an article with the weaknesses (CWE ids) it names, and a post-mortem as one.
 - It marks the CVEs that are known to be exploited, from the CISA KEV catalog, and shows
   their [EPSS](https://www.first.org/epss/) score from FIRST: the estimated chance of
   exploitation in the next 30 days.

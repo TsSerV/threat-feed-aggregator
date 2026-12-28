@@ -10,6 +10,9 @@
 {% if row.excerpt %}
 <p class="item-excerpt">{{ row.excerpt }}</p>
 {% endif %}
+{% if row.tags %}
+<p class="tags">{% for tag in row.tags %}{% if not loop.first %} {% endif %}<span class="tag">{{ tag }}</span>{% endfor %}{% if row.more_tags %} <span class="chips-more">+{{ row.more_tags }} more</span>{% endif %}</p>
+{% endif %}
 {% if row.chips %}
 <p class="chips">{% for chip in row.chips %}{% if not loop.first %} {% endif %}<a class="chip{% if chip.kev %} chip-kev{% endif %}" href="/vulnerabilities/{{ chip.cve_id|urlencode }}">{{ chip.cve_id }}{% if chip.kev %} <span class="chip-mark">KEV</span>{% endif %}</a>{% endfor %}{% if row.more_cves %} <span class="chips-more">+{{ row.more_cves }} more</span>{% endif %}</p>
 {% endif %}

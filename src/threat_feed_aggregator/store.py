@@ -44,6 +44,7 @@ def store_entries(
             "excerpt": entry.excerpt,
             "published_at": entry.published_at,
             "first_seen_at": now,
+            "tags": list(entry.tags),
         }
         for entry in entries
     ]

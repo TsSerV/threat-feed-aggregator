@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -113,7 +114,8 @@ def add_item(engine: Engine, name: str, title: str, excerpt: str = "") -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "INSERT INTO items VALUES (:id, 'news', 'news', :title, :url, :excerpt,"
+                "INSERT INTO items (id, source_id, category, title, url, excerpt, published_at,"
+                " first_seen_at) VALUES (:id, 'news', 'news', :title, :url, :excerpt,"
                 " '2026-12-18 09:00:00', '2026-12-18 09:00:00')"
             ),
             {"id": name, "title": title, "url": f"https://example.com/{name}", "excerpt": excerpt},
@@ -272,3 +274,88 @@ def test_the_mentions_of_a_cve_are_found_through_an_index(
     assert "USING" in plan[0].detail
     assert "INDEX" in plan[0].detail
     assert "SCAN" not in plan[0].detail
+
+
+def tags_of(engine: Engine) -> dict[str, list[str]]:
+    with engine.connect() as connection:
+        rows = connection.execute(text("SELECT id, tags FROM items ORDER BY id"))
+        return {row.id: json.loads(row.tags) for row in rows}
+
+
+def test_items_stored_before_tags_existed_get_theirs(settings: Settings, engine: Engine) -> None:
+    migrate_to(engine, "0007")
+    add_item(engine, "plain", "Nothing to patch this week", "A quiet week.")
+    add_item(engine, "kind", "Post-mortem of the outage", "It took three hours.")
+    add_item(engine, "weakness", "An injection in Example", "cwe\u201189 and CWE-20, then CWE-89.")
+    add_item(engine, "both", "Root cause: CWE-79 in the portal", "CWE-079, CWE-12345 and CWE-352.")
+    add_item(engine, "text-only", "An update", "A post-mortem will follow.")
+    add_item(engine, "written", "No id", "CWE-7\u0669, Cwe\u201322 and XCWE-5.")
+    add_item(engine, "many", "Top", " ".join(f"CWE-{number}" for number in range(100, 180)))
+
+    migrate(settings)
+
+    found = tags_of(engine)
+    assert found.pop("many") == [f"CWE-{number}" for number in range(100, 130)]
+    assert found == {
+        "plain": [],
+        "kind": ["postmortem"],
+        # In one form, however they were written, each once, in the order of the item.
+        "weakness": ["CWE-89", "CWE-20"],
+        # What the title says the article is, then the ids, those of the title first.
+        "both": ["postmortem", "CWE-79", "CWE-352"],
+        # The text alone does not make a post-mortem.
+        "text-only": [],
+        # A digit of another script ends an id, and a longer word holds none.
+        "written": ["CWE-7", "CWE-22"],
+    }
+
+
+def test_a_tag_that_was_cut_off_with_the_text_is_not_guessed(
+    settings: Settings, engine: Engine
+) -> None:
+    # A stored text that is exactly as long as its limit was cut in the middle of a word. What
+    # stands before the mark can be the start of something longer: CWE-79 of CWE-798, and
+    # "incident report" of "incident reporting".
+    cut_title = "a" * 283 + " incident report\u2026"
+    cut_excerpt = "CWE-20 " + "a" * 485 + " CWE-79\u2026"
+    assert (len(cut_title), len(cut_excerpt)) == (300, 500)
+    migrate_to(engine, "0007")
+    add_item(engine, "cut-excerpt", "A title", cut_excerpt)
+    add_item(engine, "cut-title", cut_title, "No id here.")
+    # Shorter than the limit: cut after a whole word, or written this way by the author.
+    add_item(engine, "whole", "The incident report\u2026", "It was CWE-79\u2026")
+
+    migrate(settings)
+
+    assert tags_of(engine) == {
+        "cut-excerpt": ["CWE-20"],
+        "cut-title": [],
+        "whole": ["postmortem", "CWE-79"],
+    }
+
+
+def test_an_item_stored_without_tags_has_none(settings: Settings, engine: Engine) -> None:
+    migrate(settings)
+    add_item(engine, "a", "Post-mortem of the outage", "CWE-79")
+
+    # Never a missing value, and nothing is found for a row that the worker did not store.
+    assert tags_of(engine) == {"a": []}
+    with pytest.raises(IntegrityError, match="tags"), engine.begin() as connection:
+        connection.execute(text("UPDATE items SET tags = NULL"))
+
+
+def test_an_item_keeps_its_mentions_when_tags_arrive(settings: Settings, engine: Engine) -> None:
+    # A table that is built anew to get a column loses what points at its rows: SQLite
+    # empties it before dropping it, and the mentions go with their items.
+    migrate_to(engine, "0007")
+    add_item(engine, "a", "Patch for CVE-2026-1000", "CWE-79")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO item_cves VALUES ('a', 'CVE-2026-1000', 0)"))
+
+    migrate(settings)
+
+    assert mentions(engine) == [("a", "CVE-2026-1000")]
+    assert tags_of(engine) == {"a": ["CWE-79"]}
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM items"))
+    assert mentions(engine) == []
