@@ -48,7 +48,7 @@ docker build --tag threat-feed-aggregator:dev .
 docker run --rm --read-only --cap-drop ALL threat-feed-aggregator:dev tfa --version
 ```
 
-Run the three roles the way the quick start will:
+Run the three roles the way the quick start does:
 
 ```sh
 cp -r config.example config

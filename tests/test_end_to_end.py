@@ -1,11 +1,13 @@
 """One entry, followed from a feed to the page, through the commands an operator runs.
 
 Only the network is replaced. Everything else is the real thing: the sources file, the
-commands, the database file and the page.
+commands, the database file and the pages.
 """
 
 import asyncio
+import gzip
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
@@ -18,6 +20,8 @@ from threat_feed_aggregator.cli import main
 from threat_feed_aggregator.fetcher import Fetched, NotModified
 from threat_feed_aggregator.settings import load_settings
 
+FIXTURES = Path(__file__).parent / "fixtures"
+
 SOURCES = """\
 - id: example-news
   adapter: rss
@@ -25,44 +29,109 @@ SOURCES = """\
   category: news
 """
 
+# The three sources of vulnerability data, each with its own adapter, in front of the feed
+# whose CVEs they are about: the order of the work is the worker's, not the file's.
+SOURCES_WITH_SIGNALS = (
+    """\
+- id: nvd
+  adapter: nvd_api
+  url: https://nvd.example/rest/json/cves/2.0
+  category: vuln-data
+- id: first-epss
+  adapter: epss_csv
+  url: https://epss.example/epss_scores-current.csv.gz
+  category: vuln-data
+- id: cisa-kev
+  adapter: kev_json
+  url: https://kev.example/known_exploited_vulnerabilities.json
+  category: vuln-data
+"""
+    + SOURCES
+)
+
+# In the three fixtures: in the catalog of CISA, with a score of FIRST and a record at NVD.
+KNOWN = "CVE-2026-151754"
+# In none of them, and NVD answers that it has no such record.
+UNKNOWN = "CVE-2026-9999999"
+# The shape of a key of NVD, and plain enough that no scanner for secrets takes it for one.
+KEY = "11111111-2222-4333-8444-555555555555"
+
+
+def entry(now: datetime, title: str, link: str, description: str, hours_ago: float) -> str:
+    date = format_datetime(now - timedelta(hours=hours_ago))
+    return (
+        f"<item><title>{title}</title><link>{link}</link>"
+        f"<description><![CDATA[{description}]]></description><pubDate>{date}</pubDate></item>"
+    )
+
+
+def rss(*entries: str) -> bytes:
+    return f'<rss version="2.0"><channel>{"".join(entries)}</channel></rss>'.encode()
+
 
 def feed(now: datetime) -> bytes:
-    def item(title: str, link: str, description: str, hours_ago: float) -> str:
-        date = format_datetime(now - timedelta(hours=hours_ago))
-        return (
-            f"<item><title>{title}</title><link>{link}</link>"
-            f"<description><![CDATA[{description}]]></description><pubDate>{date}</pubDate></item>"
-        )
-
-    items = [
-        item(
+    return rss(
+        entry(
+            now,
             "Attackers exploit a flaw in Example Server",
             "https://News.Example/2026/flaw?utm_source=rss#comments",
             "<p>A <b>critical</b> flaw is exploited in the wild.</p><script>alert(1)</script>",
             hours_ago=2,
         ),
-        item("An older story", "https://news.example/2026/older", "From this morning.", 9),
-        item("Last week's story", "https://news.example/2026/last-week", "Old news.", 7 * 24),
-        item("A link into someone's network", "https://192.168.1.1/admin", "Not an article.", 1),
-        item("Not https", "http://news.example/2026/plain", "Left out.", 1),
-    ]
-    return f'<rss version="2.0"><channel>{"".join(items)}</channel></rss>'.encode()
+        entry(now, "An older story", "https://news.example/2026/older", "From this morning.", 9),
+        entry(now, "Last week's story", "https://news.example/2026/last-week", "Old news.", 168),
+        entry(now, "A link into someone's network", "https://192.168.1.1/admin", "No article.", 1),
+        entry(now, "Not https", "http://news.example/2026/plain", "Left out.", 1),
+    )
 
 
-def page(path: str = "/") -> str:
+def feed_that_names_cves(now: datetime) -> bytes:
+    return rss(
+        entry(
+            now,
+            f"Attackers exploit {KNOWN} in Barracuda gateways",
+            "https://news.example/2026/barracuda",
+            "<p>Patch now.</p>",
+            hours_ago=2,
+        ),
+        # Named in the text alone, the unknown one first, in lower case and with the hyphen
+        # that does not break a line, as a page that was typeset writes it.
+        entry(
+            now,
+            "Patch round-up",
+            "https://news.example/2026/round-up",
+            f"<p>Fixes for cve\u20112026\u20119999999 and for <code>{KNOWN}</code>.</p>",
+            hours_ago=5,
+        ),
+        entry(now, "A story without a CVE", "https://news.example/2026/plain", "No id.", 6),
+    )
+
+
+def get(path: str) -> httpx.Response:
     app = web.create_app(load_settings())
 
-    async def get() -> str:
+    async def ask() -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1:8000"
         ) as client:
-            return (await client.get(path)).text
+            return await client.get(path)
 
     try:
-        return asyncio.run(get())
+        return asyncio.run(ask())
     finally:
         app.state.engine.dispose()
+
+
+def page(path: str = "/") -> str:
+    return get(path).text
+
+
+def card(html: str, cve_id: str) -> str:
+    """What the list of vulnerabilities says about one CVE."""
+    start = html.index(f'<h2 class="cve-title"><a href="/vulnerabilities/{cve_id}">')
+    end = html.find('<li class="cve">', start)
+    return html[start:] if end == -1 else html[start:end]
 
 
 def test_an_entry_goes_from_the_feed_to_the_page(
@@ -123,3 +192,143 @@ def test_an_entry_goes_from_the_feed_to_the_page(
     assert main(["worker", "--once"]) == 0
     assert asked == [None]
     assert page() == html
+
+
+def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "sources.yaml").write_text(SOURCES_WITH_SIGNALS)
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(config))
+    # With a key the second question to NVD waits two thirds of a second, and not seven.
+    monkeypatch.setenv("TFA_NVD_API_KEY", KEY)
+    news = "https://news.example/feed"
+    catalog = "https://kev.example/known_exploited_vulnerabilities.json"
+    scores = "https://epss.example/epss_scores-current.csv.gz"
+    record = "https://nvd.example/rest/json/cves/2.0?cveId="
+    # What each address answers: the files as CISA, FIRST and NVD sent them.
+    answers = {
+        news: lambda: feed_that_names_cves(datetime.now(UTC)),
+        catalog: (FIXTURES / "kev" / "catalog.json").read_bytes,
+        scores: lambda: gzip.compress((FIXTURES / "epss" / "scores.csv").read_bytes()),
+        record + KNOWN: (FIXTURES / "nvd" / f"{KNOWN}.json").read_bytes,
+        record + UNKNOWN: (FIXTURES / "nvd" / f"{UNKNOWN}.json").read_bytes,
+    }
+    asked: list[tuple[str, Mapping[str, str] | None]] = []
+
+    async def fetch(
+        url: str, *, headers: Mapping[str, str] | None = None, **_options: object
+    ) -> Fetched | NotModified:
+        asked.append((url, headers))
+        return Fetched(body=answers[url](), etag=None, last_modified=None, content_type=None)
+
+    monkeypatch.setattr(worker, "fetch", fetch)
+
+    assert main(["migrate"]) == 0
+    assert main(["worker", "--once"]) == 0
+
+    # One round is enough. The feed and the catalog come first, then the scores, alone, and
+    # NVD last, about the CVEs that the feed named in this same round, the newest mention
+    # first. The key goes to NVD and to nobody else.
+    assert sorted(asked[:2]) == [(catalog, None), (news, None)]
+    assert asked[2:] == [
+        (scores, None),
+        (record + KNOWN, {"apiKey": KEY}),
+        (record + UNKNOWN, {"apiKey": KEY}),
+    ]
+
+    # Today: the CVEs of an item lead to their pages. The one that is known to be exploited
+    # is marked and comes first, though the item names it second.
+    exploited = (
+        f'<a class="chip chip-kev" href="/vulnerabilities/{KNOWN}">'
+        f'{KNOWN} <span class="chip-mark">KEV</span></a>'
+    )
+    plain = f'<a class="chip" href="/vulnerabilities/{UNKNOWN}">{UNKNOWN}</a>'
+    today = page()
+    assert f'<p class="chips">{exploited}</p>' in today
+    assert f'<p class="chips">{exploited} {plain}</p>' in today
+    assert today.count('<p class="chips">') == 2
+
+    # Vulnerabilities: both CVEs, the one named last first, each with what is known about it.
+    listed = page("/vulnerabilities")
+    assert "2 CVEs named in the last 7 days." in listed
+    assert listed.index(f">{KNOWN}</a></h2>") < listed.index(f">{UNKNOWN}</a></h2>")
+    signals = (
+        '<p class="cve-name">Barracuda Email Security Gateway OS Command Injection'
+        " Vulnerability</p>",
+        '<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since'
+        ' <time datetime="2026-12-17">2026-12-17</time></p>',
+        '<p class="cve-epss">EPSS 2.2% · 84th percentile</p>',
+        '<p class="cve-cvss">CVSS 9.8 critical · v3.1 · NVD</p>',
+    )
+    known = card(listed, KNOWN)
+    for line in signals:
+        assert line in known
+    assert "2 items · last named" in known
+    assert "Attackers exploit" in known
+    assert "Patch round-up" in known
+    # Nothing is said about a CVE that none of the three knows.
+    unknown = card(listed, UNKNOWN)
+    for name in ("cve-name", "cve-kev", "cve-epss", "cve-cvss", "Attackers exploit"):
+        assert name not in unknown
+    assert "1 item · last named" in unknown
+    assert "Patch round-up" in unknown
+
+    # The page of the CVE: the same, and what NVD says about it beyond the score.
+    detail = page(f"/vulnerabilities/{KNOWN}")
+    for line in signals:
+        assert line in detail
+    assert '<p class="cve-description">Improper neutralization of special elements' in detail
+    assert (
+        '<p class="cve-facts">Published <time datetime="2026-12-16">2026-12-16</time> · '
+        '<span class="cve-vector">CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H</span></p>'
+    ) in detail
+    assert "2 items name it." in detail
+    assert detail.index("Attackers exploit") < detail.index("Patch round-up")
+    # A CVE that an item names has a page whatever is known about it. One that only the
+    # catalog names has none.
+    bare = get(f"/vulnerabilities/{UNKNOWN}")
+    assert bare.status_code == 200
+    assert "1 item names it." in bare.text
+    for name in ("cve-name", "cve-kev", "cve-epss", "cve-cvss", "cve-description", "cve-facts"):
+        assert name not in bare.text
+    assert get("/vulnerabilities/CVE-2019-8394").status_code == 404
+
+    # The log says what each source gave, and the key is in no line of it and on no page.
+    log = capsys.readouterr().err
+    polled = {
+        line["source"]: line
+        for line in map(json.loads, log.splitlines())
+        if line["event"] == "source polled"
+    }
+    assert list(polled)[2:] == ["first-epss", "nvd"]
+    assert {key: polled["example-news"][key] for key in ("read", "dropped", "new")} == {
+        "read": 3,
+        "dropped": 0,
+        "new": 3,
+    }
+    assert {key: polled["cisa-kev"][key] for key in ("read", "skipped", "added")} == {
+        "read": 9,
+        "skipped": 0,
+        "added": 9,
+    }
+    assert {key: polled["first-epss"][key] for key in ("read", "skipped", "score_date")} == {
+        "read": 12,
+        "skipped": 0,
+        "score_date": "2026-12-18",
+    }
+    assert {key: polled["nvd"][key] for key in ("asked", "found", "unknown", "left")} == {
+        "asked": 2,
+        "found": 1,
+        "unknown": 1,
+        "left": 0,
+    }
+    for text in (log, today, listed, detail, bare.text):
+        assert KEY not in text
+
+    # A second round has nothing that is due: it asks nobody and changes no page.
+    assert main(["worker", "--once"]) == 0
+    assert len(asked) == 5
+    assert page("/vulnerabilities") == listed
+    assert page(f"/vulnerabilities/{KNOWN}") == detail

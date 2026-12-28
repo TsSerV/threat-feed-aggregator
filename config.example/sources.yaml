@@ -52,3 +52,12 @@
   category: gov
   enabled: true
   poll_minutes: 60
+
+# Nearly every bulletin of AWS names a CVE, so the Vulnerabilities page has CVEs to show from
+# the first minute, whatever the news of the week is about.
+- id: aws-bulletins
+  adapter: rss
+  url: https://aws.amazon.com/security/security-bulletins/rss/feed/
+  category: vendor
+  enabled: true
+  poll_minutes: 60
