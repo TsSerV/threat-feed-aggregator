@@ -59,7 +59,7 @@ One image, three commands:
 | Role | Command | Responsibility | Network |
 |---|---|---|---|
 | `migrate` | `tfa migrate` | Applies database migrations, then exits. The other roles start only if it succeeds. | none |
-| `worker` | `tfa worker` | In-process scheduler. For each due source: safe fetch → adapter → normalise → deduplicate → store → score. Re-scores items when a CVE's signals change. | outbound only; publishes no port |
+| `worker` | `tfa worker` | In-process scheduler. For each due source: safe fetch → adapter → normalise → deduplicate → store → score. Scores items again when the profile, the tier of a source or what is known about a CVE changes (§5). | outbound only; publishes no port |
 | `web` | `tfa web` | Serves the dashboard, login, read state and bookmarks. Never fetches anything from the internet. | inbound only |
 
 **Trust boundaries**
@@ -132,7 +132,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 
 | Table | Key columns |
 |---|---|
-| `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `first_seen_at` - `tags` is a list: what the article is by its title, such as `postmortem`, then the CWE ids that the title and the text name, in the order they were found, at most 30 (§5). Most items have none. |
+| `items` | `id` (sha256 of canonical URL), `source_id`, `category`, `tags`, `title`, `url`, `published_at`, `excerpt` (plain text, ≤ 500 chars), `cluster_id`, `score`, `reasons`, `band`, `stack`, `first_seen_at` - `score`, `reasons`, `band` (`priority`, `feed` or `stored`) and `stack` (the item matches the stack) are what scoring gave the item with the profile the worker read last (§5). The band is stored, so that `web` never reads the profile or its thresholds. An item that the worker has not scored yet has the score of nothing and is in the feed. `tags` is a list: what the article is by its title, such as `postmortem`, then the CWE ids that the title and the text name, in the order they were found, at most 30 (§5). Most items have none. |
 | `kev_entries` | `cve_id`, `date_added`, `name`, `ransomware` - the CISA catalog of Known Exploited Vulnerabilities as the last read gave it. The table is the catalog: a new one takes its place whole, in one transaction, so an entry that CISA takes out is gone. |
 | `nvd_records` | `cve_id`, `status`, `published_at`, `description`, `cvss_score`, `cvss_version`, `cvss_vector`, `cvss_source`, `products` - what NVD says about a CVE it was asked about, as its last answer gave it. A record can carry several CVSS scores that disagree, and one is kept, by a fixed rule: NVD's own, then that of the vendor that assigned the CVE (its CNA), then anyone else's; of one party's scores the one by the newest version of the standard; of several that are left the highest. It is kept with its version and with whose it is, so a page can say both. NVD scores every CVE it analyses the same way, which is why its score comes first; since 2024 it analyses few new CVEs, and most of them have the vendor's score alone. `products` is a list of vendor and product names, at most 100: the names of the CPEs that NVD assigned first, then the vendor's own words. It is stored before anything reads it, because having it later would mean asking NVD about every CVE again, at a few requests a minute. |
 | `nvd_lookups` | `cve_id`, `first_asked_at`, `next_ask_at` - when NVD was first asked about a CVE and when it is to be asked again. A CVE has a row whether NVD knew it or not, which `nvd_records` cannot say: without the row, a CVE that NVD has no record of would be asked about in every cycle. |
@@ -241,7 +241,9 @@ A score at or above `thresholds.priority` pins the item in the dashboard's Prior
 
 The score is a pure function of the item, of what is known about the CVEs it names and of the profile: the same input gives the same score and the same reasons in the same order. A file of made-up items with the score of each is kept with the tests, so that a rule that changes shows as a diff of that file.
 
-Changing the profile re-scores stored items on the next worker cycle.
+**When items are scored.** `worker` scores, and it alone reads the profile. The items of a cycle are scored when the sources of that cycle have been read, before NVD is asked, so a new item has its score within seconds. When NVD has answered, the items that name a CVE it answered about are scored once more. Every stored item is scored again when the worker starts, since a release can change the rules; when the profile changes, which the worker notices within a turn of its loop, as it does for the sources file; when the tier of a source changes; and when the KEV catalog or the EPSS scores were read anew. Only the items whose score, reasons or band came out differently are written.
+
+A pass over every item takes about 4 s for 50,000 items, which is 180 days at the most this is built for, and it runs when no fetch is in flight. The items of one cycle take a few hundredths of a second. A pass that fails is said in the log, with the place in the code and the kind of error and not with what the error said, and the next cycle scores every item.
 
 ---
 
@@ -436,4 +438,4 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 | Secret leakage into the image | `.dockerignore` is an allow-list; secrets arrive at run time only. |
 | Tampered or vulnerable image | Digest-pinned base images; release images are scanned, signed and published with an SBOM and build provenance. |
 | Data loss | One SQLite file on a named volume; documented backup command. |
-| Leaks in logs | Structured logs; the profile, credentials and session IDs are never logged. A message about a mistake in the profile or in the sources file names the line or the entry and repeats no value of the file: a feed address can carry a token, and the profile is the operator's stack. Of the profile it repeats no key either. One reader for both files builds plain data only and quotes nothing of what it could not read. |
+| Leaks in logs | Structured logs; the profile, credentials and session IDs are never logged. Of the profile the log says how many products and muted keywords it holds. The reasons of a score name the operator's products: they are stored for the dashboard, a score that is printed leaves them out, and a pass of scoring that fails is logged without the message of its error, which could hold a row of the database. A message about a mistake in the profile or in the sources file names the line or the entry and repeats no value of the file: a feed address can carry a token, and the profile is the operator's stack. Of the profile it repeats no key either. One reader for both files builds plain data only and quotes nothing of what it could not read. |

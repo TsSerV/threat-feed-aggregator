@@ -14,10 +14,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from threat_feed_aggregator import web, worker
 from threat_feed_aggregator.cli import main
+from threat_feed_aggregator.database import create_database_engine
 from threat_feed_aggregator.fetcher import Fetched, NotModified
+from threat_feed_aggregator.models import Item
 from threat_feed_aggregator.settings import load_settings
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -48,6 +51,13 @@ SOURCES_WITH_SIGNALS = (
 """
     + SOURCES
 )
+
+# A made-up stack of one product, the one that the feed below writes about.
+PROFILE = """\
+products:
+  - name: Email Security Gateway
+    aliases: [Barracuda]
+"""
 
 # In the three fixtures: in the catalog of CISA, with a score of FIRST and a record at NVD.
 KNOWN = "CVE-2026-151754"
@@ -127,6 +137,17 @@ def page(path: str = "/") -> str:
     return get(path).text
 
 
+def rated() -> dict[str, tuple[int, str, list[str]]]:
+    """What each stored item scores, by its title."""
+    engine = create_database_engine(load_settings())
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(select(Item.title, Item.score, Item.band, Item.reasons))
+            return {row.title: (row.score, row.band, row.reasons) for row in rows}
+    finally:
+        engine.dispose()
+
+
 def card(html: str, cve_id: str) -> str:
     """What the list of vulnerabilities says about one CVE."""
     start = html.index(f'<h2 class="cve-title"><a href="/vulnerabilities/{cve_id}">')
@@ -200,6 +221,7 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
     config = tmp_path / "config"
     config.mkdir()
     (config / "sources.yaml").write_text(SOURCES_WITH_SIGNALS)
+    (config / "profile.yaml").write_text(PROFILE)
     monkeypatch.setenv("TFA_CONFIG_DIR", str(config))
     # With a key the second question to NVD waits two thirds of a second, and not seven.
     monkeypatch.setenv("TFA_NVD_API_KEY", KEY)
@@ -330,8 +352,38 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
     for text in (log, today, listed, detail, bare.text):
         assert KEY not in text
 
+    # The worker read the profile and scored the items of the round at its end, with what
+    # the three sources had said by then. The stack is named in the title of one item, and a
+    # CVE that both items name affects it by the words of its vendor in NVD's record.
+    affects = [f"{KNOWN} affects Email Security Gateway", f"{KNOWN} in KEV", f"{KNOWN} CVSS 9.8"]
+    assert rated() == {
+        f"Attackers exploit {KNOWN} in Barracuda gateways": (
+            40 + 40 + 30 + 10,
+            "priority",
+            ["stack: Email Security Gateway (title)", *affects],
+        ),
+        "Patch round-up": (40 + 30 + 10, "priority", affects),
+        # News is in the feed whatever it scores.
+        "A story without a CVE": (0, "feed", []),
+    }
+    lines = [json.loads(line) for line in log.splitlines()]
+    [profile] = [line for line in lines if line["event"] == "profile loaded"]
+    assert (profile["products"], profile["muted_keywords"]) == (1, 0)
+    # Twice in this round: when the items were stored, with what KEV and EPSS say, and when
+    # NVD had answered, for what its record adds.
+    passes = [line for line in lines if line["event"] == "items scored"]
+    assert [(line["scored"], line["changed"], line["all_items"]) for line in passes] == [
+        (3, 2, True),
+        (3, 2, False),
+    ]
+    # What was scored is in the database, for the dashboard. The log has none of the stack.
+    assert "Security Gateway" not in log
+    assert "Barracuda" not in log
+
     # A second round has nothing that is due: it asks nobody and changes no page.
+    before = rated()
     assert main(["worker", "--once"]) == 0
     assert len(asked) == 5
     assert page("/vulnerabilities") == listed
     assert page(f"/vulnerabilities/{KNOWN}") == detail
+    assert rated() == before

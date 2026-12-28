@@ -23,6 +23,7 @@ also matches "Azure Key Vault", and a name the vendor writes with a version in i
 What is found here names the operator's stack, so it is never logged.
 """
 
+import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -73,10 +74,15 @@ class _Names:
                 name = _Name(folded, owner, ends_a_word=_in_a_word(folded[-1]))
                 _start, first_word = next(_words(folded))
                 self._by_first_word.setdefault(first_word, []).append(name)
+        self._first_words = frozenset(self._by_first_word)
 
     def owners_in(self, folded: str) -> set[int]:
         """Whose names stand in a folded text as whole words."""
         found: set[int] = set()
+        # Most texts hold the first word of no name at all, and that is told without looking
+        # at the words one by one.
+        if self._first_words.isdisjoint(_STARTS.findall(folded)):
+            return found
         for start, word in _words(folded):
             for name in self._by_first_word.get(word, ()):
                 end = start + len(name.folded)
@@ -89,24 +95,19 @@ class _Names:
         return found
 
 
+# Where a name can start, and what starts there: a word, or one sign that does not stand right
+# after a word. In a pattern a word character is a letter or a digit of any script or an
+# underscore, which is what _in_a_word says. The pattern is fixed: no name is ever part of one.
+_STARTS = re.compile(r"\w+|(?<!\w)[^\w\s]")
+
+
 def _words(folded: str) -> Iterator[tuple[int, str]]:
     """Every place where a name can start, with what starts there: a word, or one sign. A
-    name starts where the character before is not part of a word.
+    name starts where the character before is not part of a word, so a sign right after a
+    word starts nothing, or .net would be found in "example.net".
     """
-    position, after_a_word = 0, False
-    while position < len(folded):
-        end = position
-        while end < len(folded) and _in_a_word(folded[end]):
-            end += 1
-        if end > position:
-            yield position, folded[position:end]
-            position, after_a_word = end, True
-        else:
-            # A sign stands for itself: a name such as .net starts with one. Right after a
-            # word it starts nothing, or .net would be found in "example.net".
-            if not after_a_word:
-                yield position, folded[position]
-            position, after_a_word = position + 1, False
+    for found in _STARTS.finditer(folded):
+        yield found.start(), found.group()
 
 
 class Matcher:

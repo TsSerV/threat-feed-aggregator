@@ -31,6 +31,8 @@ from threat_feed_aggregator.models import (
     SourceState,
 )
 from threat_feed_aggregator.normalise import CleanEntry
+from threat_feed_aggregator.profile import Profile, ProfileError
+from threat_feed_aggregator.ranking import score_all, score_some
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import save_nvd_lookup
 from threat_feed_aggregator.sources import Source, SourcesError
@@ -143,8 +145,13 @@ def cycle(
     *sources: Source,
     now: datetime = NOW,
     lookups: worker.NvdLookups | None = None,
+    ranking: worker.Ranking | None = None,
 ) -> None:
-    asyncio.run(worker.run_cycle(engine, list(sources), now=now, lookups=lookups or quickly()))
+    asyncio.run(
+        worker.run_cycle(
+            engine, list(sources), now=now, lookups=lookups or quickly(), ranking=ranking
+        )
+    )
 
 
 def quickly(key: str | None = None, per_cycle: int = 5, spacing: float = 0.0) -> worker.NvdLookups:
@@ -1863,3 +1870,464 @@ def test_the_process_stops_cleanly_on_sigterm(settings: Settings) -> None:
     assert process.returncode == 0
     assert '"event": "worker stopped"' in err.splitlines()[-1]
     assert not worker.is_alive(settings)
+
+
+# Scoring
+
+# A made-up stack. The feeds of these tests call their items "Story <path>", so a product
+# named after a path is found in the title of that item.
+OWN_PRODUCT = "zephyrine"
+STACK: dict[str, Any] = {
+    "products": [{"name": "Terraform"}, {"name": OWN_PRODUCT}],
+    "muted_keywords": ["webinar"],
+}
+FOUND = (40, "feed", ["stack: Terraform (title)"])
+NOTHING: tuple[int, str, list[str]] = (0, "feed", [])
+
+
+def ranking(**changes: Any) -> worker.Ranking:
+    return worker.Ranking(Profile.model_validate({**STACK, **changes}))
+
+
+def ranked(engine: Engine) -> dict[str, tuple[int, str, list[str]]]:
+    """What each item scores, by the last part of its address."""
+    with engine.connect() as connection:
+        rows = connection.execute(select(Item.url, Item.score, Item.band, Item.reasons)).all()
+    return {row.url.rpartition("/")[2]: (row.score, row.band, row.reasons) for row in rows}
+
+
+def keep(
+    engine: Engine, path: str, title: str = "Title", *numbers: int, now: datetime = NOW
+) -> None:
+    """Store an item of the feed alpha, as an earlier cycle would have, that names
+    CVE-2026-<number> each.
+    """
+    entry = CleanEntry(
+        title=title,
+        url=f"https://example.com/{path}",
+        excerpt="",
+        published_at=now,
+        cves=tuple(f"CVE-2026-{number}" for number in numbers),
+    )
+    with engine.begin() as connection:
+        store_entries(connection, source(), [entry], now=now)
+
+
+def passes(logs: Logs) -> list[tuple[int, int, bool]]:
+    """Each pass of scoring: how many items it looked at, how many it wrote, and whether it
+    took every item.
+    """
+    return [
+        (line["scored"], line["changed"], line["all_items"])
+        for line in events(logs, "items scored")
+    ]
+
+
+def test_a_new_item_is_scored_in_the_cycle_that_stores_it(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["alpha"] = feed("terraform", "other")
+
+    cycle(engine, source(), ranking=ranking())
+
+    assert ranked(engine) == {"terraform": FOUND, "other": NOTHING}
+    assert events(logs, "items scored") == [
+        {"event": "items scored", "log_level": "info", "scored": 2, "changed": 1, "all_items": True}
+    ]
+
+
+def test_a_cycle_that_is_given_no_ranking_scores_nothing(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["alpha"] = feed("terraform")
+
+    cycle(engine, source())
+
+    assert ranked(engine) == {"terraform": NOTHING}
+    assert events(logs, "items scored") == []
+
+
+def test_the_first_cycle_scores_what_was_stored_before_it(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    # By an earlier run of the worker, or before there were scores at all.
+    keep(engine, "old", "A flaw in Terraform", now=NOW - timedelta(days=3))
+    feeds.answers["alpha"] = feed("new")
+
+    cycle(engine, source(), ranking=ranking())
+
+    assert ranked(engine) == {"old": FOUND, "new": NOTHING}
+    assert passes(logs) == [(2, 1, True)]
+
+
+def test_a_later_cycle_scores_what_it_brought_and_no_more(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    own = ranking()
+    feeds.answers["alpha"] = feed("terraform")
+    cycle(engine, source(), ranking=own)
+    feeds.answers["alpha"] = feed("terraform", "webinar", "other")
+
+    cycle(engine, source(), now=NOW + timedelta(hours=2), ranking=own)
+
+    assert ranked(engine) == {
+        "terraform": FOUND,
+        "webinar": (-100, "stored", ["muted: webinar"]),
+        "other": NOTHING,
+    }
+    # The two new ones were looked at, and the one that scores something was written.
+    assert passes(logs) == [(1, 1, True), (2, 1, False)]
+
+
+def test_a_cycle_that_brings_nothing_scores_nothing(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    own = ranking()
+    cycle(engine, source(), ranking=own)
+
+    # Not due, then due and unchanged, then due with what is stored already.
+    cycle(engine, source(), now=NOW + timedelta(minutes=1), ranking=own)
+    feeds.answers["alpha"] = NotModified()
+    cycle(engine, source(), now=NOW + timedelta(hours=2), ranking=own)
+    feeds.answers["alpha"] = feed("alpha")
+    cycle(engine, source(), now=NOW + timedelta(hours=4), ranking=own)
+
+    assert len(feeds.polled) == 3
+    assert passes(logs) == [(1, 0, True)]
+
+
+def test_a_changed_profile_scores_every_item_again(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    own = ranking()
+    feeds.answers["alpha"] = feed("terraform", "vault")
+    cycle(engine, source(), ranking=own)
+
+    own.use(Profile.model_validate({"products": [{"name": "Vault"}]}))
+    cycle(engine, source(), now=NOW + timedelta(minutes=1), ranking=own)
+
+    assert ranked(engine) == {
+        "terraform": NOTHING,
+        "vault": (40, "feed", ["stack: Vault (title)"]),
+    }
+    assert passes(logs) == [(2, 1, True), (2, 2, True)]
+
+
+def test_the_same_profile_again_is_no_reason_to_score(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    own = ranking()
+    cycle(engine, source(), ranking=own)
+
+    own.use(Profile.model_validate(STACK))
+    cycle(engine, source(), now=NOW + timedelta(minutes=1), ranking=own)
+
+    assert passes(logs) == [(1, 0, True)]
+
+
+def test_a_changed_tier_scores_every_item_again(engine: Engine, feeds: Feeds, logs: Logs) -> None:
+    own = ranking()
+    feeds.answers["alpha"] = feed("terraform")
+    cycle(engine, source(), ranking=own)
+
+    # The operator marks the feed as official. Its items are not fetched again for that.
+    cycle(engine, source(tier=1), now=NOW + timedelta(minutes=1), ranking=own)
+    cycle(engine, source(tier=1), now=NOW + timedelta(minutes=2), ranking=own)
+
+    assert feeds.polled == ["alpha"]
+    assert ranked(engine) == {
+        "terraform": (50, "feed", ["stack: Terraform (title)", "official source"])
+    }
+    assert passes(logs) == [(1, 1, True), (1, 1, True)]
+
+
+def test_a_catalog_that_was_read_scores_every_item_again(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    keep(engine, "old", "Title", 1000, now=NOW - timedelta(days=1))
+    keep(engine, "other", "Title", 2000, now=NOW - timedelta(days=1))
+    own = ranking()
+    remember(engine, "kev", next_poll_at=NOW + timedelta(minutes=30))
+    cycle(engine, source(), kev_source(), ranking=own)
+    feeds.answers["kev"] = catalog(1000)
+
+    cycle(engine, source(), kev_source(), now=NOW + timedelta(hours=1), ranking=own)
+
+    assert ranked(engine)["old"] == (30, "feed", ["CVE-2026-1000 in KEV"])
+    assert ranked(engine)["other"] == NOTHING
+    assert passes(logs)[1:] == [(3, 1, True)]
+
+
+def test_a_catalog_that_has_not_changed_is_no_reason_to_score(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    keep(engine, "old", "Title", 1000)
+    own = ranking()
+    feeds.answers["kev"] = catalog(1000)
+    cycle(engine, kev_source(), ranking=own)
+
+    feeds.answers["kev"] = NotModified()
+    cycle(engine, kev_source(), now=NOW + timedelta(hours=2), ranking=own)
+    feeds.answers["kev"] = FetchError("HTTP 503")
+    cycle(engine, kev_source(), now=NOW + timedelta(hours=4), ranking=own)
+
+    assert feeds.polled == ["kev", "kev", "kev"]
+    assert passes(logs) == [(1, 1, True)]
+
+
+def test_scores_that_were_read_score_every_item_again(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    keep(engine, "old", "Title", 1003, now=NOW - timedelta(days=1))
+    own = ranking()
+    remember(engine, "epss", next_poll_at=NOW + timedelta(minutes=30))
+    cycle(engine, epss_source(), ranking=own)
+    # The stand-in file gives this CVE a score of 0.5.
+    feeds.answers["epss"] = scores(1003)
+
+    cycle(engine, epss_source(), now=NOW + timedelta(hours=1), ranking=own)
+
+    assert ranked(engine)["old"] == (15, "feed", ["CVE-2026-1003 EPSS 50%"])
+    assert passes(logs) == [(1, 0, True), (1, 1, True)]
+
+
+def test_a_record_of_nvd_scores_the_items_that_name_its_cve(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    keep(engine, "named", "Title", 1000, now=NOW - timedelta(hours=1))
+    keep(engine, "other", "Title", now=NOW - timedelta(hours=1))
+    own = ranking()
+    remember(engine, "nvd", next_poll_at=NOW + timedelta(minutes=30))
+    cycle(engine, nvd_source(), ranking=own)
+
+    cycle(engine, nvd_source(), now=NOW + timedelta(hours=1), ranking=own)
+
+    assert nvd.asked == ["CVE-2026-1000"]
+    assert ranked(engine) == {"named": (10, "feed", ["CVE-2026-1000 CVSS 9.8"]), "other": NOTHING}
+    # The one item that names the CVE, and not the other.
+    assert passes(logs) == [(2, 0, True), (1, 1, False)]
+
+
+def test_the_items_of_a_cycle_are_scored_before_nvd_is_asked(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    # The questions to NVD take half a minute, and a new item should not wait that long.
+    feeds.answers["alpha"] = (
+        b"<rss><channel><item><title>Terraform and CVE-2026-1000</title>"
+        b"<link>https://example.com/terraform</link></item></channel></rss>"
+    )
+    seen: list[tuple[int, str, list[str]]] = []
+    feeds.on_call = lambda name: seen.append(ranked(engine)["terraform"]) if name == "nvd" else None
+
+    cycle(engine, source(), nvd_source(), ranking=ranking())
+
+    assert seen == [FOUND]
+    # And again when NVD has answered, for what its record adds.
+    assert ranked(engine)["terraform"] == (
+        50,
+        "feed",
+        ["stack: Terraform (title)", "CVE-2026-1000 CVSS 9.8"],
+    )
+    assert passes(logs) == [(1, 1, True), (1, 1, False)]
+
+
+def test_a_cve_that_nvd_does_not_know_is_no_reason_to_score(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    keep(engine, "named", "Title", 1000, now=NOW - timedelta(hours=1))
+    own = ranking()
+    remember(engine, "nvd", next_poll_at=NOW + timedelta(minutes=30))
+    cycle(engine, nvd_source(), ranking=own)
+    nvd.answers["CVE-2026-1000"] = NO_RECORD
+
+    cycle(engine, nvd_source(), now=NOW + timedelta(hours=1), ranking=own)
+
+    assert nvd.asked == ["CVE-2026-1000"]
+    assert passes(logs) == [(1, 0, True)]
+
+
+def test_what_nvd_answered_before_it_failed_is_scored(
+    engine: Engine, feeds: Feeds, nvd: Nvd, logs: Logs
+) -> None:
+    keep(engine, "first", "Title", 2000, now=NOW - timedelta(hours=1))
+    keep(engine, "second", "Title", 1000, now=NOW - timedelta(hours=2))
+    own = ranking()
+    remember(engine, "nvd", next_poll_at=NOW + timedelta(minutes=30))
+    cycle(engine, nvd_source(), ranking=own)
+    nvd.answers["CVE-2026-1000"] = FetchError("HTTP 503")
+
+    cycle(engine, nvd_source(), now=NOW + timedelta(hours=1), ranking=own)
+
+    assert nvd.asked == ["CVE-2026-2000", "CVE-2026-1000"]
+    assert ranked(engine) == {"first": (10, "feed", ["CVE-2026-2000 CVSS 9.8"]), "second": NOTHING}
+    assert passes(logs)[1:] == [(1, 1, False)]
+
+
+@pytest.mark.parametrize("everything", [True, False])
+def test_scoring_that_fails_says_where_and_not_what_and_is_made_up_for(
+    everything: bool,
+    engine: Engine,
+    feeds: Feeds,
+    logs: Logs,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own = ranking()
+    if not everything:
+        cycle(engine, source(), now=NOW - timedelta(hours=2), ranking=own)
+    feeds.answers["alpha"] = feed("alpha", "terraform", OWN_PRODUCT)
+    before = len(events(logs, "items scored"))
+
+    def fail(*_arguments: object, **_options: object) -> None:
+        # What a failure says can hold what it was about: a name, or a row of the database.
+        raise RuntimeError(f"cannot score the item about {OWN_PRODUCT}")
+
+    monkeypatch.setattr(worker, "score_all" if everything else "score_some", fail)
+    cycle(engine, source(), ranking=own)
+
+    # The cycle went on, and the items are stored with the score of nothing.
+    assert ranked(engine)["terraform"] == NOTHING
+    [failed] = events(logs, "scoring failed")
+    assert failed == {
+        "event": "scoring failed",
+        "log_level": "error",
+        "error": "RuntimeError",
+        "at": failed["at"],
+    }
+    assert failed["at"].startswith("test_worker.py:")
+    assert failed["at"].endswith(" in fail")
+    assert OWN_PRODUCT not in str(logs)
+
+    # The next cycle scores every item, whatever it brings itself.
+    monkeypatch.setattr(worker, "score_all", score_all)
+    monkeypatch.setattr(worker, "score_some", score_some)
+    cycle(engine, source(), now=NOW + timedelta(minutes=1), ranking=own)
+
+    assert ranked(engine)["terraform"] == FOUND
+    assert ranked(engine)[OWN_PRODUCT] == (40, "feed", [f"stack: {OWN_PRODUCT} (title)"])
+    assert passes(logs)[before:] == [(3, 2, True)]
+
+
+def test_the_log_of_a_cycle_says_nothing_of_the_stack(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    feeds.answers["alpha"] = feed(OWN_PRODUCT, "webinar")
+
+    cycle(engine, source(), ranking=ranking())
+
+    assert ranked(engine)[OWN_PRODUCT] == (40, "feed", [f"stack: {OWN_PRODUCT} (title)"])
+    assert OWN_PRODUCT not in str(logs)
+    assert "webinar" not in str(logs)
+    [scored_line] = events(logs, "items scored")
+    assert set(scored_line) == {"event", "log_level", "scored", "changed", "all_items"}
+
+
+# The profile
+
+
+def write_profile(settings: Settings, text: str) -> None:
+    (settings.config_dir / "profile.yaml").write_text(text)
+
+
+def test_the_worker_scores_with_the_profile_it_finds(
+    settings: Settings, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    write_sources(settings, "alpha")
+    write_profile(settings, f"products:\n  - name: Story\n  - name: {OWN_PRODUCT}\n")
+
+    worker.run(settings, once=True)
+
+    assert ranked(engine) == {"alpha": (40, "feed", ["stack: Story (title)"])}
+    assert events(logs, "profile loaded") == [
+        {"event": "profile loaded", "log_level": "info", "products": 2, "muted_keywords": 0}
+    ]
+    assert OWN_PRODUCT not in str(logs)
+
+
+def test_without_a_profile_the_worker_scores_against_an_empty_one(
+    settings: Settings, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    write_sources(settings, "alpha")
+
+    worker.run(settings, once=True)
+
+    assert ranked(engine) == {"alpha": NOTHING}
+    # Said, so that a file under another name shows as a profile of nothing.
+    assert events(logs, "profile loaded") == [
+        {"event": "profile loaded", "log_level": "info", "products": 0, "muted_keywords": 0}
+    ]
+    assert passes(logs) == [(1, 0, True)]
+
+
+def test_it_does_not_start_with_a_rejected_profile(settings: Settings, feeds: Feeds) -> None:
+    write_sources(settings, "alpha")
+    write_profile(settings, "products: 7\n")
+
+    with pytest.raises(ProfileError):
+        worker.run(settings, once=True)
+
+    assert feeds.calls == []
+
+
+@pytest.mark.usefixtures("quick")
+def test_the_loop_picks_up_a_changed_profile(
+    settings: Settings, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    write_sources(settings, "alpha")
+
+    async def scenario(_stop: asyncio.Event) -> None:
+        await until(lambda: len(passes(logs)) == 1)
+        assert ranked(engine) == {"alpha": NOTHING}
+        await asyncio.sleep(0.1)  # many turns of the loop with nothing to do
+        write_profile(settings, "products:\n  - name: Story\nmuted_keywords: [webinar]\n")
+        await until(lambda: ranked(engine)["alpha"][0] == 40)
+        await asyncio.sleep(0.1)
+
+    serving(settings, scenario)
+
+    # Fetched once and scored twice: when the worker started, and with the new profile.
+    assert feeds.polled == ["alpha"]
+    assert passes(logs) == [(1, 0, True), (1, 1, True)]
+    assert events(logs, "profile reloaded") == [
+        {"event": "profile reloaded", "log_level": "info", "products": 1, "muted_keywords": 1}
+    ]
+
+
+@pytest.mark.usefixtures("quick")
+def test_a_broken_profile_is_reported_once_and_the_last_good_one_is_kept(
+    settings: Settings, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    write_sources(settings, "alpha")
+    write_profile(settings, "products:\n  - name: Story\n")
+
+    def rejections() -> int:
+        return len(events(logs, "profile rejected"))
+
+    async def scenario(_stop: asyncio.Event) -> None:
+        await until(lambda: ranked(engine).get("alpha", NOTHING)[0] == 40)
+        write_profile(settings, f"products:\n  - name: {OWN_PRODUCT}\n    alias: [x]\n")
+        await until(lambda: rejections() == 1)
+        await asyncio.sleep(0.1)  # many more turns of the loop with the same broken file
+        # A new item is scored with the last good profile.
+        feeds.answers["alpha"] = feed("alpha", "beta")
+        remember(engine, "alpha", next_poll_at=None)
+        await until(lambda: ranked(engine).get("beta", NOTHING)[0] == 40)
+        # The same problem is reported again when it comes back after a good file.
+        write_profile(settings, "products: []\n")
+        await until(lambda: ranked(engine)["beta"][0] == 0)
+        write_profile(settings, f"products:\n  - name: {OWN_PRODUCT}\n    alias: [x]\n")
+        await until(lambda: rejections() == 2)
+        # A file that is gone is no problem: it is an empty profile.
+        (settings.config_dir / "profile.yaml").unlink()
+        await asyncio.sleep(0.1)
+
+    serving(settings, scenario)
+
+    first, again = events(logs, "profile rejected")
+    assert first == {
+        "event": "profile rejected",
+        "log_level": "error",
+        "file": str(settings.config_dir / "profile.yaml"),
+        "problems": ["product 1: unknown key; a product has name, aliases and cpe"],
+    }
+    assert again == first
+    assert OWN_PRODUCT not in str(logs)

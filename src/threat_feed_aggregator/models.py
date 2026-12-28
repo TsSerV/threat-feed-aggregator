@@ -6,7 +6,16 @@ A column or table is added, with its migration, together with the code that uses
 from datetime import UTC, date, datetime
 from typing import Any, ClassVar
 
-from sqlalchemy import JSON, DateTime, Dialect, ForeignKey, MetaData, String, TypeDecorator
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    Dialect,
+    ForeignKey,
+    MetaData,
+    String,
+    TypeDecorator,
+    false,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -59,6 +68,18 @@ class Item(Base):
     # What the article is, such as postmortem, and the CWE ids it names, such as CWE-79, in
     # the order they were found. A list, and empty for most items.
     tags: Mapped[list[str]] = mapped_column(JSON, server_default="[]")
+    # How much the item matters to the operator, by the rules of scoring.py, with the profile
+    # the worker read last. What a row is given when it is stored is the score of nothing:
+    # the worker scores it at the end of the same cycle.
+    score: Mapped[int] = mapped_column(index=True, server_default="0")
+    # Why: one short line for every signal that was met. They name products of the profile,
+    # so they are as private as the profile is.
+    reasons: Mapped[list[str]] = mapped_column(JSON, server_default="[]")
+    # What the score means with the thresholds of the profile: priority, feed or stored. Kept
+    # here so that the dashboard never reads the profile.
+    band: Mapped[str] = mapped_column(server_default="feed")
+    # A product of the profile is named in the item, or affected by a CVE that it names.
+    stack: Mapped[bool] = mapped_column(server_default=false())
 
 
 class ItemCve(Base):
