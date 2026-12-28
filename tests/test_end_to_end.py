@@ -381,6 +381,10 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
         f'<span class="reason">{affects[2]}</span></p>'
     ) in today
     assert '<span class="score">Score 120</span>' in today
+    # The round-up names another CVE first, so it is a story of its own: the two that name
+    # the same CVE are two rows, and neither is listed under the other.
+    assert 'class="also"' not in today
+    assert today.count('class="item-title"') == 3
     assert today.count('<p class="reasons">') == 2
     lines = [json.loads(line) for line in log.splitlines()]
     [profile] = [line for line in lines if line["event"] == "profile loaded"]

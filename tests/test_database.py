@@ -417,3 +417,34 @@ def test_the_items_with_the_highest_score_are_found_through_an_index(
         ).all()
 
     assert "ix_items_score" in str(plan)
+
+
+def test_items_stored_before_clusters_existed_have_none_until_the_worker_runs(
+    settings: Settings, engine: Engine
+) -> None:
+    # The rule is the worker's. The migration makes the place and assigns nothing.
+    migrate_to(engine, "0009")
+    add_item(engine, "a", "Patch for CVE-2026-1000")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO item_cves VALUES ('a', 'CVE-2026-1000', 0)"))
+
+    migrate(settings)
+
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT id, cluster_id FROM items")).all() == [("a", None)]
+    # Added in place: the mentions and the scores are what they were.
+    assert mentions(engine) == [("a", "CVE-2026-1000")]
+    assert scores_of(engine) == {"a": (0, "[]", "feed", 0)}
+
+
+def test_the_items_of_a_cluster_are_found_through_an_index(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate(settings)
+
+    with engine.connect() as connection:
+        plan = connection.execute(
+            text("EXPLAIN QUERY PLAN SELECT id FROM items WHERE cluster_id = 'a'")
+        ).all()
+
+    assert "ix_items_cluster_id" in str(plan)

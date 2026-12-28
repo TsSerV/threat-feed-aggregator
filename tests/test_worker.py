@@ -16,9 +16,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import structlog
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, update
 
 from threat_feed_aggregator import worker
+from threat_feed_aggregator.clusters import assign_clusters
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.fetcher import DEFAULT_LIMITS, Fetched, FetchError, Limits, NotModified
 from threat_feed_aggregator.models import (
@@ -1932,7 +1933,14 @@ def test_a_new_item_is_scored_in_the_cycle_that_stores_it(
 
     assert ranked(engine) == {"terraform": FOUND, "other": NOTHING}
     assert events(logs, "items scored") == [
-        {"event": "items scored", "log_level": "info", "scored": 2, "changed": 1, "all_items": True}
+        {
+            "event": "items scored",
+            "log_level": "info",
+            "scored": 2,
+            "changed": 1,
+            "clustered": 0,
+            "all_items": True,
+        }
     ]
 
 
@@ -2218,7 +2226,14 @@ def test_the_log_of_a_cycle_says_nothing_of_the_stack(
     assert OWN_PRODUCT not in str(logs)
     assert "webinar" not in str(logs)
     [scored_line] = events(logs, "items scored")
-    assert set(scored_line) == {"event", "log_level", "scored", "changed", "all_items"}
+    assert set(scored_line) == {
+        "event",
+        "log_level",
+        "scored",
+        "changed",
+        "clustered",
+        "all_items",
+    }
 
 
 # The profile
@@ -2331,3 +2346,102 @@ def test_a_broken_profile_is_reported_once_and_the_last_good_one_is_kept(
     }
     assert again == first
     assert OWN_PRODUCT not in str(logs)
+
+
+# Clusters
+
+
+def clustered(engine: Engine) -> list[list[str]]:
+    """The items of each cluster, by the last part of their address."""
+    with engine.connect() as connection:
+        rows = connection.execute(
+            select(Item.url, Item.cluster_id).where(Item.cluster_id.is_not(None))
+        ).all()
+    groups: dict[str, list[str]] = {}
+    for row in rows:
+        groups.setdefault(row.cluster_id, []).append(row.url.rpartition("/")[2])
+    return sorted(sorted(names) for names in groups.values())
+
+
+def story(path: str, cve: int) -> bytes:
+    """A feed with one item, which names CVE-2026-<cve>."""
+    return (
+        f"<rss><channel><item><title>Story about CVE-2026-{cve}</title>"
+        f"<link>https://example.com/{path}</link></item></channel></rss>"
+    ).encode()
+
+
+def test_the_items_of_a_cycle_are_given_their_clusters(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    keep(engine, "old", "Title", 1000, now=NOW - timedelta(days=2))
+    keep(engine, "other", "Title", 2000, now=NOW - timedelta(days=2))
+    own = ranking()
+    cycle(engine, source(), source("beta"), now=NOW - timedelta(days=1), ranking=own)
+    assert clustered(engine) == [["old"], ["other"]]
+    # A mark on a story that the next cycle has no reason to look at.
+    with engine.begin() as connection:
+        marked = update(Item).where(Item.url == "https://example.com/other")
+        connection.execute(marked.values(cluster_id="left-alone"))
+    feeds.answers["alpha"] = story("new", 1000)
+    feeds.answers["beta"] = story("plain", 3000)
+
+    cycle(engine, source(), source("beta"), now=NOW + timedelta(hours=2), ranking=own)
+
+    # The new item joined the story that was there, and the other new one started its own.
+    assert clustered(engine) == [["new", "old"], ["other"], ["plain"]]
+    # The log says how many items were given a cluster, in each pass.
+    assert [line["clustered"] for line in events(logs, "items scored")] == [2, 2]
+    # Only the stories of the new items were worked out again.
+    with engine.connect() as connection:
+        assert "left-alone" in set(connection.scalars(select(Item.cluster_id)))
+
+
+def test_the_first_cycle_gives_every_stored_item_its_cluster(engine: Engine, feeds: Feeds) -> None:
+    # Stored by a release that had no clusters, or by a rule that has changed since.
+    keep(engine, "a", "Title", 1000, now=NOW - timedelta(days=30))
+    keep(engine, "b", "Title", 1000, now=NOW - timedelta(days=29))
+    keep(engine, "c", "Title", 2000, now=NOW - timedelta(days=3))
+    keep(engine, "plain", "Title", now=NOW - timedelta(days=3))
+    assert clustered(engine) == []
+
+    cycle(engine, ranking=ranking())
+
+    assert clustered(engine) == [["a", "b"], ["c"]]
+
+
+def test_a_cycle_without_a_ranking_gives_no_clusters(engine: Engine, feeds: Feeds) -> None:
+    feeds.answers["alpha"] = story("new", 1000)
+
+    cycle(engine, source())
+
+    assert clustered(engine) == []
+
+
+def test_clusters_that_fail_are_logged_like_scoring_and_made_up_for(
+    engine: Engine, feeds: Feeds, logs: Logs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    own = ranking()
+    feeds.answers["alpha"] = (
+        b"<rss><channel><item><title>Terraform and CVE-2026-1000</title>"
+        b"<link>https://example.com/terraform</link></item></channel></rss>"
+    )
+
+    def fail(*_arguments: object, **_options: object) -> None:
+        raise RuntimeError(f"cannot cluster {OWN_PRODUCT}")
+
+    monkeypatch.setattr(worker, "assign_clusters", fail)
+    cycle(engine, source(), ranking=own)
+
+    # Nothing of the pass was kept: the item has neither a cluster nor a score.
+    assert clustered(engine) == []
+    assert ranked(engine)["terraform"] == NOTHING
+    [failed] = events(logs, "scoring failed")
+    assert (failed["error"], failed["at"].endswith(" in fail")) == ("RuntimeError", True)
+    assert OWN_PRODUCT not in str(logs)
+
+    monkeypatch.setattr(worker, "assign_clusters", assign_clusters)
+    cycle(engine, source(), now=NOW + timedelta(minutes=1), ranking=own)
+
+    assert clustered(engine) == [["terraform"]]
+    assert ranked(engine)["terraform"] == FOUND

@@ -339,10 +339,36 @@ kbd {
   color: var(--muted);
 }
 
+/* The other items of a cluster, under the one that stands for them. Each name is a link,
+   as tall as a finger needs, and the paragraph takes its height from them. */
+
+.also {
+  margin: 0 0 -0.5rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.also a,
+.also .unlinked {
+  display: inline-block;
+  padding: 0.8rem 0;
+}
+
+.also a:visited {
+  color: var(--visited);
+}
+
 /* The list of CVEs, and the page of one */
 
 .cve-title {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* Under several CVEs the line about the items is about them all, so it stands apart from
+   what is known about the last. */
+.cve-title ~ .cve-title ~ .item-meta {
+  margin-top: 0.75rem;
 }
 
 .cve-items {

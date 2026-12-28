@@ -80,6 +80,10 @@ class Item(Base):
     band: Mapped[str] = mapped_column(server_default="feed")
     # A product of the profile is named in the item, or affected by a CVE that it names.
     stack: Mapped[bool] = mapped_column(server_default=false())
+    # The cluster of the item: the id of the earliest item that is about the same CVE, by the
+    # rule of clusters.py. Missing for an item that names no CVE, and until the worker has
+    # looked at the item.
+    cluster_id: Mapped[str | None] = mapped_column(String(64), index=True)
 
 
 class ItemCve(Base):

@@ -19,6 +19,10 @@
 {% if row.chips %}
 <p class="chips">{% for chip in row.chips %}{% if not loop.first %} {% endif %}<a class="chip{% if chip.kev %} chip-kev{% endif %}" href="/vulnerabilities/{{ chip.cve_id|urlencode }}">{{ chip.cve_id }}{% if chip.kev %} <span class="chip-mark">KEV</span>{% endif %}</a>{% endfor %}{% if row.more_cves %} <span class="chips-more">+{{ row.more_cves }} more</span>{% endif %}</p>
 {% endif %}
+{% if row.also %}
+{# The other items of its cluster. The title of each is what a pointer or a screen reader gets. #}
+<p class="also">{{ row.also }}: {% for other in row.others %}{% if not loop.first %}, {% endif %}{% if other.link %}<a href="{{ other.link }}" target="_blank" rel="noopener noreferrer" title="{{ other.title }}" aria-label="{{ other.name }}: {{ other.title }}">{{ other.name }}</a>{% else %}<span class="unlinked" title="{{ other.title }}">{{ other.name }}</span>{% endif %}{% endfor %}{% if row.more_others %} and {{ row.more_others }} more{% endif %}</p>
+{% endif %}
 </li>
 {% endmacro %}
 {# What is known about a CVE beyond its id, under its heading. #}

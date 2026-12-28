@@ -9,9 +9,10 @@ off without a restart.
 NVD is not polled as a whole. At the end of a cycle it is asked about a few of the CVEs that
 items name, one request for each, at a pace that stays under the limit of its API.
 
-Last in a cycle the items are scored against the profile: the new ones, and those whose
-score can have changed. Every item is scored again when the worker starts, when the profile
-or the tier of a source changes, and when a catalog of vulnerability data was read anew.
+Last in a cycle the items are given their clusters and scored against the profile: the new
+ones, and those whose score can have changed. Every item is looked at again when the worker
+starts, when the profile or the tier of a source changes, and when a catalog of
+vulnerability data was read anew.
 The profile is read again on every turn of the loop, like the sources file.
 """
 
@@ -29,6 +30,7 @@ import structlog
 from sqlalchemy import Connection, Engine
 
 from threat_feed_aggregator import epss, kev, nvd, rss
+from threat_feed_aggregator.clusters import assign_clusters
 from threat_feed_aggregator.database import create_database_engine
 from threat_feed_aggregator.fetcher import (
     DEFAULT_LIMITS,
@@ -335,9 +337,12 @@ class Ranking:
         all_items = fresh_signals or tiers != self._tiers
         try:
             with engine.begin() as connection:
+                # In one transaction with the scores: a pass is kept whole or not at all.
                 if all_items:
+                    clustered = assign_clusters(connection)
                     done = score_all(connection, self._scorer, tiers)
                 else:
+                    clustered = assign_clusters(connection, since=now)
                     done = score_some(connection, self._scorer, tiers, since=now, cves=cves)
         except Exception as error:
             # Where it happened and what kind of error it was, and not what it said: the
@@ -348,7 +353,13 @@ class Ranking:
             return
         self._tiers = tiers
         if done.scored:
-            log.info("items scored", scored=done.scored, changed=done.changed, all_items=all_items)
+            log.info(
+                "items scored",
+                scored=done.scored,
+                changed=done.changed,
+                clustered=clustered,
+                all_items=all_items,
+            )
 
 
 def _where(error: BaseException) -> str:

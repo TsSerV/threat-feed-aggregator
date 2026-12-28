@@ -32,6 +32,7 @@ What works today:
   products you list: what names one, or a CVE that affects one, comes first, with the
   reasons next to it.
 - It finds the CVEs that articles name, and shows which articles name each.
+- Articles about the same CVE are one row, with the other sites listed under it.
 - It tags an article with the weaknesses (CWE ids) it names, and a post-mortem as one.
 - It marks the CVEs that are known to be exploited, from the CISA KEV catalog, and shows
   their [EPSS](https://www.first.org/epss/) score from FIRST: the estimated chance of
@@ -42,7 +43,7 @@ What works today:
 
 What does not yet:
 
-- The same story from several sites as one row.
+- One row for the same story where the articles name no CVE.
 - Read state, search and older days.
 - A login. Until there is one, the dashboard is for your own machine only.
 

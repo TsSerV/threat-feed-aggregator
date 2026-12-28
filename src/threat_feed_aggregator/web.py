@@ -9,7 +9,7 @@ is loaded from another site, so the content security policy can refuse all of th
 
 import re
 import signal
-from collections.abc import AsyncIterator, Callable, Collection, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -37,7 +37,8 @@ from threat_feed_aggregator.scoring import PRIORITY
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
 from threat_feed_aggregator.store import (
-    NamedCve,
+    NamedCves,
+    Others,
     latest_success,
     load_cves_named_since,
     load_cves_of,
@@ -87,6 +88,8 @@ MAX_CHIPS = 3
 # How many tags an item row shows before it counts the rest. A list of the weaknesses of a
 # year names dozens.
 MAX_TAGS = 5
+# How many of the other items of a cluster a row names. The rest are counted.
+MAX_OTHERS = 5
 # Every source is tried at least once a day, so a day without one success is an outage.
 STALE_AFTER = timedelta(hours=24)
 
@@ -182,6 +185,19 @@ class CvssMark:
 
 
 @dataclass(frozen=True)
+class Other:
+    """Another item of a cluster, as the row that stands for the cluster names it. Every
+    string is text from a feed: templates escape it.
+    """
+
+    # The site of the article, or the id of its source where the address shows no site.
+    name: str
+    # Missing unless the address is https, whatever is in the database.
+    link: str | None
+    title: str
+
+
+@dataclass(frozen=True)
 class Row:
     """An item as the list shows it. Every string is text from a feed: templates escape it."""
 
@@ -205,11 +221,16 @@ class Row:
     # Some of the CVEs it names, which a CVE's own page gives without that CVE.
     chips: tuple[Chip, ...] = ()
     more_cves: int = 0
+    # Where the item stands for a cluster: how many other items are in it, in words, the
+    # first of them, and how many more there are than these.
+    also: str = ""
+    others: tuple[Other, ...] = ()
+    more_others: int = 0
 
 
 @dataclass(frozen=True)
-class Card:
-    """A CVE as the list of vulnerabilities shows it, with the newest items that name it."""
+class Named:
+    """A CVE as a card of the list of vulnerabilities names it, with what is known about it."""
 
     cve_id: str
     # What the vulnerability is called, when a source of vulnerability data says. Text from
@@ -221,25 +242,53 @@ class Card:
     epss: EpssMark | None
     # Missing unless NVD has a record of the CVE with a score in it.
     cvss: CvssMark | None
-    # How many items name it, in words.
+
+
+@dataclass(frozen=True)
+class Card:
+    """The CVEs that the same items name, as the list of vulnerabilities shows them: one
+    card, with the newest of those items once.
+    """
+
+    # The ones known to be exploited first, as among the chips of an item, and within each
+    # kind the order of the page.
+    cves: tuple[Named, ...]
+    # How many items name them, in words: "3 items".
     count: str
+    # The same, and that they name every CVE of the card where it has several.
+    named: str
     rows: list[Row]
     # There are more items than the rows show.
     more: bool
 
 
-def _row(
-    item: Item, now: datetime, cves: Sequence[str] = (), exploited: Collection[str] = ()
-) -> Row:
+def _link(item: Item) -> str | None:
+    """The address of an item where a page may link to it: https and nothing else."""
+    return item.url if urlsplit(item.url).scheme == "https" else None
+
+
+def _host(item: Item) -> str:
+    """The name of the site of an item, so the reader sees where a link leads before
+    following it. Empty where the address is not one of the web.
+    """
     address = urlsplit(item.url)
+    return (address.hostname or "") if address.scheme in {"http", "https"} else ""
+
+
+def _row(
+    item: Item,
+    now: datetime,
+    cves: Sequence[str] = (),
+    exploited: Collection[str] = (),
+    rest: Others | None = None,
+) -> Row:
     # A stable sort: within each group the order of the item is kept.
     ordered = sorted(cves, key=lambda cve_id: cve_id not in exploited)
-    is_https = address.scheme == "https"
+    others = rest.items if rest else []
     return Row(
         title=item.title,
-        link=item.url if is_https else None,
-        # The name of the site, so the reader sees where a link leads before following it.
-        host=(address.hostname or "") if address.scheme in {"http", "https"} else "",
+        link=_link(item),
+        host=_host(item),
         source=item.source_id,
         category=item.category,
         excerpt=item.excerpt,
@@ -252,6 +301,12 @@ def _row(
         more_tags=max(len(item.tags) - MAX_TAGS, 0),
         chips=tuple(Chip(cve_id, cve_id in exploited) for cve_id in ordered[:MAX_CHIPS]),
         more_cves=max(len(cves) - MAX_CHIPS, 0),
+        also=f"+{_count(rest.total, 'source')}" if rest else "",
+        others=tuple(
+            Other(name=_host(other) or other.source_id, link=_link(other), title=other.title)
+            for other in others
+        ),
+        more_others=rest.total - len(others) if rest else 0,
     )
 
 
@@ -303,22 +358,47 @@ def _cvss_mark(record: NvdRecord | None) -> CvssMark | None:
 
 
 def _card(
-    cve: NamedCve,
+    group: NamedCves,
     now: datetime,
-    entry: KevEntry | None,
-    score: EpssScore | None,
-    record: NvdRecord | None,
+    exploited: Mapping[str, KevEntry],
+    scores: Mapping[str, EpssScore],
+    records: Mapping[str, NvdRecord],
 ) -> Card:
+    # A stable sort: within each kind the order of the page is kept.
+    ordered = sorted(group.cve_ids, key=lambda cve_id: cve_id not in exploited)
     return Card(
-        cve_id=cve.cve_id,
+        cves=tuple(
+            _named(cve_id, exploited.get(cve_id), scores.get(cve_id), records.get(cve_id))
+            for cve_id in ordered
+        ),
+        count=_count(group.total, "item"),
+        named=_named_by(group.total, len(group.cve_ids)),
+        rows=[_row(item, now) for item in group.items],
+        more=group.total > len(group.items),
+    )
+
+
+def _named(
+    cve_id: str, entry: KevEntry | None, score: EpssScore | None, record: NvdRecord | None
+) -> Named:
+    return Named(
+        cve_id=cve_id,
         name=entry.name if entry else "",
         kev=_kev_mark(entry),
         epss=_epss_mark(score),
         cvss=_cvss_mark(record),
-        count=_count(cve.total, "item"),
-        rows=[_row(item, now) for item in cve.items],
-        more=cve.total > len(cve.items),
     )
+
+
+def _named_by(items: int, cves: int) -> str:
+    """How many items name the CVEs of a card, and that each names them all where the card
+    has more than one: the reason they share it.
+    """
+    count = _count(items, "item")
+    if cves == 1:
+        return count
+    verb = "names" if items == 1 else "name"
+    return f"{count} {verb} both" if cves == 2 else f"{count} {verb} all {cves}"
 
 
 def _count(number: int, noun: str) -> str:
@@ -420,20 +500,22 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
     def today(request: Request) -> Response:
         now = clock()
         with engine.connect() as connection:
-            day = load_day(connection, now - TODAY, limit=MAX_ITEMS)
+            day = load_day(connection, now - TODAY, limit=MAX_ITEMS, others=MAX_OTHERS)
             cves = load_cves_of(connection, [item.id for item in day.items])
             exploited = load_kev(connection, {cve for named in cves.values() for cve in named})
             read_at = latest_success(connection, "items")
         # The worker has ranked the day: the priorities come first in what was read.
         groups: dict[bool, list[Row]] = {True: [], False: []}
         for item in day.items:
-            row = _row(item, now, cves.get(item.id, ()), exploited)
+            row = _row(item, now, cves.get(item.id, ()), exploited, day.others.get(item.id))
             groups[item.band == PRIORITY].append(row)
+        # What the rows stand for: each item with a row, and the others of its cluster.
+        listed = len(day.items) + sum(rest.total for rest in day.others.values())
         context = {
             "view": "today",
             "priority": groups[True],
             "feed": groups[False],
-            "summary": _summary(len(day.items), day.total, day.left_out),
+            "summary": _summary(listed, day.total, day.left_out),
             "all_left_out": _all_left_out(day.left_out) if day.left_out else "",
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
@@ -447,23 +529,14 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             named, total = load_cves_named_since(
                 connection, now - RECENT, limit=MAX_CVES, items_per_cve=ITEMS_PER_CVE
             )
-            listed = [cve.cve_id for cve in named]
+            listed = [cve_id for group in named for cve_id in group.cve_ids]
             exploited, scores = load_kev(connection, listed), load_epss(connection, listed)
             records = load_nvd(connection, listed)
             read_at = latest_success(connection, "items")
         context = {
             "view": "vulnerabilities",
-            "cards": [
-                _card(
-                    cve,
-                    now,
-                    exploited.get(cve.cve_id),
-                    scores.get(cve.cve_id),
-                    records.get(cve.cve_id),
-                )
-                for cve in named
-            ],
-            "summary": _cves_summary(len(named), total),
+            "cards": [_card(group, now, exploited, scores, records) for group in named],
+            "summary": _cves_summary(len(listed), total),
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
         }

@@ -129,8 +129,25 @@ def rank(app: FastAPI, path: str, score: int, band: str, *reasons: str) -> None:
 
 
 def paths(page: str) -> list[str]:
-    """The items of a page, in its order, by the last part of their address."""
-    return re.findall(r'<a href="https://news\.example/([^"]+)"', page)
+    """The items that have a row of their own on a page, in its order, by the last part of
+    their address.
+    """
+    return re.findall(r'class="item-title"><a href="https://news\.example/([^"]+)"', page)
+
+
+def cluster(app: FastAPI, name: str, *item_paths: str) -> None:
+    """Put stored items into one cluster, as the worker would."""
+    cluster_urls(app, name, *(f"https://news.example/{path}" for path in item_paths))
+
+
+def cluster_urls(app: FastAPI, name: str, *urls: str) -> None:
+    with app.state.engine.begin() as connection:
+        connection.execute(update(Item).where(Item.url.in_(urls)).values(cluster_id=name))
+
+
+def also(page: str) -> list[str]:
+    """The lines that list the other items of a cluster, as text."""
+    return [re.sub(r"<[^>]+>", "", line) for line in re.findall(r'<p class="also">(.*?)</p>', page)]
 
 
 def sources_read(
@@ -559,6 +576,195 @@ def test_one_item_that_scores_too_low_is_said_in_the_singular(
     assert (
         "Nothing above the threshold in the last 24 hours: 1 item scores too low to be shown."
     ) in client.get("/").text
+
+
+# Clusters
+
+
+def test_a_story_that_several_items_tell_is_one_row(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("a", title="The first report", minutes_ago=30),
+        entry("b", title="A second report", minutes_ago=20),
+        entry("c", title="A third report", minutes_ago=10),
+        entry("d", title="Another story", minutes_ago=5),
+    )
+    rank(app, "a", 70, "feed")
+    rank(app, "b", 40, "feed")
+    cluster(app, "story", "a", "b", "c")
+
+    page = client.get("/").text
+
+    # The best ranked of the three stands for them, and the other story has its own row.
+    assert paths(page) == ["a", "d"]
+    assert (
+        '<p class="also">+2 sources: '
+        '<a href="https://news.example/b" target="_blank" rel="noopener noreferrer" '
+        'title="A second report" aria-label="news.example: A second report">news.example</a>, '
+        '<a href="https://news.example/c" target="_blank" rel="noopener noreferrer" '
+        'title="A third report" aria-label="news.example: A third report">news.example</a></p>'
+    ) in page
+    assert page.count('<p class="also">') == 1
+    # Every item of the day is counted, also the ones that have no row of their own.
+    assert '<p class="summary">4 items from the last 24 hours.' in page
+
+
+def test_one_more_source_is_said_in_the_singular(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b", minutes_ago=90))
+    cluster(app, "story", "a", "b")
+
+    assert also(client.get("/").text) == ["+1 source: news.example"]
+
+
+def test_the_other_sources_are_named_by_their_sites(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("a"),
+        entry("b", url="https://www.other.example/b", minutes_ago=70),
+        entry("c", url="https://third.example/2026/c?id=1", minutes_ago=80),
+    )
+    cluster(app, "story", "a")
+    cluster_urls(app, "story", "https://www.other.example/b", "https://third.example/2026/c?id=1")
+
+    page = client.get("/").text
+
+    assert also(page) == ["+2 sources: www.other.example, third.example"]
+    assert '<a href="https://third.example/2026/c?id=1" target="_blank"' in page
+
+
+def test_a_priority_stands_for_its_story_and_the_others_leave_the_feed(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        entry("advisory", minutes_ago=600),
+        entry("news", minutes_ago=5),
+        entry("other", minutes_ago=1),
+    )
+    rank(app, "advisory", 80, "priority")
+    rank(app, "news", 40, "feed")
+    cluster(app, "story", "advisory", "news")
+
+    page = client.get("/").text
+
+    priorities, _label, rest = page.partition('<p class="group" id="group-feed">Feed</p>')
+    assert paths(priorities) == ["advisory"]
+    assert also(priorities) == ["+1 source: news.example"]
+    assert paths(rest) == ["other"]
+    assert also(rest) == []
+
+
+def test_many_other_sources_are_counted_after_the_first(app: FastAPI, client: Browser) -> None:
+    names = [f"item-{number}" for number in range(9)]
+    add_items(app, *(entry(name, minutes_ago=number) for number, name in enumerate(names)))
+    cluster(app, "story", *names)
+
+    page = client.get("/").text
+
+    assert paths(page) == ["item-0"]
+    assert also(page) == [
+        "+8 sources: news.example, news.example, news.example, news.example, news.example"
+        " and 3 more"
+    ]
+    assert page.count('aria-label="news.example: Title"') == 5
+
+
+def test_exactly_as_many_other_sources_as_fit_are_all_named(app: FastAPI, client: Browser) -> None:
+    names = [f"item-{number}" for number in range(6)]
+    add_items(app, *(entry(name, minutes_ago=number) for number, name in enumerate(names)))
+    cluster(app, "story", *names)
+
+    [line] = also(client.get("/").text)
+
+    assert line.count("news.example") == 5
+    assert "more" not in line
+
+
+def test_items_without_a_cluster_are_each_a_row(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b", minutes_ago=70), entry("c", minutes_ago=80))
+    cluster(app, "story", "c")
+
+    page = client.get("/").text
+
+    # A cluster of one is a row like any other.
+    assert paths(page) == ["a", "b", "c"]
+    assert also(page) == []
+
+
+def test_an_item_of_a_story_that_is_stored_only_is_not_listed(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"), entry("b", minutes_ago=70))
+    rank(app, "b", 0, "stored")
+    cluster(app, "story", "a", "b")
+
+    page = client.get("/").text
+
+    assert paths(page) == ["a"]
+    assert also(page) == []
+
+
+def test_the_page_of_a_cve_gives_every_item_a_row(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-1000",)))
+    cluster(app, "story", "a", "b")
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert sorted(paths(page)) == ["a", "b"]
+    assert also(page) == []
+
+
+def test_another_source_is_linked_only_where_its_address_is_safe(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        entry("a"),
+        entry(title="Plain", url="http://plain.example/b", minutes_ago=70),
+        entry(title="Script", url="javascript:alert(1)", minutes_ago=80),
+    )
+    cluster(app, "story", "a")
+    cluster_urls(app, "story", "http://plain.example/b", "javascript:alert(1)")
+
+    page = client.get("/").text
+
+    # The site where the address has one to show, and else the id of the source.
+    assert (
+        '<p class="also">+2 sources: <span class="unlinked" title="Plain">plain.example</span>, '
+        '<span class="unlinked" title="Script">cert-example</span></p>'
+    ) in page
+    for piece in ("javascript:", "alert(1)", 'href="http://'):
+        assert piece not in page
+
+
+def test_a_cut_day_counts_the_items_its_rows_stand_for(app: FastAPI, client: Browser) -> None:
+    add_items(app, *(entry(str(number), minutes_ago=number) for number in range(205)))
+    # The first row stands for three items, so 200 rows stand for 202.
+    cluster(app, "story", "0", "100", "204")
+
+    page = client.get("/").text
+
+    shown = paths(page)
+    assert len(shown) == 200
+    assert shown[0] == "0"
+    # The hundredth item has no row of its own, so the list reaches one further.
+    assert shown[-1] == "200"
+    assert '<p class="summary">The first 202 of 205 items from the last 24 hours. ' in page
+
+
+def test_the_title_of_another_source_is_text_whatever_it_says(
+    app: FastAPI, client: Browser
+) -> None:
+    hostile = '"><script>alert(1)</script><a href="https://evil.example/'
+    add_items(app, entry("a"), entry("b", title=hostile, minutes_ago=70))
+    cluster(app, "story", "a", "b")
+
+    page = client.get("/").text
+
+    assert "<script>alert" not in page
+    assert 'href="https://evil.example/' not in page
+    assert also(page) == ["+1 source: news.example"]
+    assert "&#34;&gt;&lt;script&gt;" in page
 
 
 # The reasons of an item
@@ -1398,6 +1604,130 @@ def test_a_cve_named_often_shows_its_newest_items_and_leads_to_the_rest(
     assert (
         '<p class="cve-more"><a href="/vulnerabilities/CVE-2026-1000">All 5 items</a></p>' in page
     )
+
+
+# CVEs that the same items name
+
+
+def cards(page: str) -> list[list[str]]:
+    """The CVEs of each card of a page, in its order, by the year and the number."""
+    return [
+        re.findall(r'<h2 class="cve-title"><a href="/vulnerabilities/CVE-([^"]+)"', card)
+        for card in page.split('<li class="cve">')[1:]
+    ]
+
+
+def test_the_cves_that_one_article_names_are_one_card(app: FastAPI, client: Browser) -> None:
+    four = ("CVE-2026-1000", "CVE-2026-2000", "CVE-2026-3000", "CVE-2026-4000")
+    add_items(
+        app,
+        entry("bulletin", title="Four flaws in Example Server", minutes_ago=120, cves=four),
+        entry("other", minutes_ago=300, cves=("CVE-2026-5000",)),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    assert cards(page) == [["2026-1000", "2026-2000", "2026-3000", "2026-4000"], ["2026-5000"]]
+    # The article stands once, under the four.
+    assert page.count('href="https://news.example/bulletin"') == 1
+    assert (
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-4000">CVE-2026-4000</a></h2>\n'
+        '<p class="item-meta">1 item names all 4 · last named '
+        '<time datetime="2026-12-18T10:00:00+00:00" title="2026-12-18 10:00 UTC">2 h ago</time>'
+        "</p>\n"
+        '<ul class="cve-items">\n'
+        '<li><a href="https://news.example/bulletin" target="_blank" rel="noopener noreferrer">'
+        "Four flaws in Example Server</a>"
+    ) in page
+    assert '<p class="item-meta">1 item · last named ' in page
+    # CVEs are counted, whatever card they are on.
+    assert '<p class="summary">5 CVEs named in the last 7 days.</p>' in page
+
+
+def test_two_cves_that_the_same_articles_name_are_named_as_both(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        entry("a", cves=("CVE-2026-1000", "CVE-2026-2000")),
+        entry("b", minutes_ago=90, cves=("CVE-2026-2000", "CVE-2026-1000")),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    assert cards(page) == [["2026-1000", "2026-2000"]]
+    assert '<p class="item-meta">2 items name both · last named ' in page
+    assert page.count('<ul class="cve-items">') == 1
+
+
+def test_a_cve_that_another_article_names_too_has_a_card_of_its_own(
+    app: FastAPI, client: Browser
+) -> None:
+    three = ("CVE-2026-1000", "CVE-2026-2000", "CVE-2026-3000")
+    add_items(
+        app,
+        entry("bulletin", minutes_ago=120, cves=three),
+        entry("story", minutes_ago=30, cves=("CVE-2026-2000",)),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    assert cards(page) == [["2026-2000"], ["2026-1000", "2026-3000"]]
+    assert '<p class="item-meta">2 items · last named ' in page
+    assert '<p class="item-meta">1 item names both · last named ' in page
+
+
+def test_each_cve_of_a_card_says_what_is_known_about_it(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("bulletin", cves=("CVE-2026-1000", "CVE-2026-2000", "CVE-2026-3000")))
+    in_kev(app, 2000)
+
+    page = client.get("/vulnerabilities").text
+
+    # The one known to be exploited first, as among the chips of an item, and the others in
+    # the order they had.
+    assert cards(page) == [["2026-2000", "2026-1000", "2026-3000"]]
+    assert (
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-2000">CVE-2026-2000</a></h2>\n'
+        '<p class="cve-name">Example Server Code Injection Vulnerability</p>\n'
+        '<p class="cve-kev"><strong class="kev">Known exploited</strong> · in CISA KEV since '
+        '<time datetime="2026-12-01">2026-12-01</time></p>\n'
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-1000">CVE-2026-1000</a></h2>\n'
+        '<h2 class="cve-title"><a href="/vulnerabilities/CVE-2026-3000">CVE-2026-3000</a></h2>\n'
+        '<p class="item-meta">1 item names all 3 · last named '
+    ) in page
+    assert page.count('class="cve-kev"') == 1
+
+
+def test_a_card_of_several_cves_leads_to_all_its_items(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        *(
+            entry(str(n), minutes_ago=n, cves=("CVE-2026-2000", "CVE-2026-1000"))
+            for n in range(1, 6)
+        ),
+    )
+
+    page = client.get("/vulnerabilities").text
+
+    assert cards(page) == [["2026-1000", "2026-2000"]]
+    assert '<p class="item-meta">5 items name both · last named ' in page
+    # The page of any of them lists the same items. The link goes to the first.
+    assert (
+        '<p class="cve-more"><a href="/vulnerabilities/CVE-2026-1000">All 5 items</a></p>' in page
+    )
+    assert page.count('class="cve-more"') == 1
+
+
+def test_a_week_cut_inside_a_card_counts_the_cves_it_shows(app: FastAPI, client: Browser) -> None:
+    many = tuple(f"CVE-2026-{1000 + n}" for n in range(120))
+    add_items(app, entry("round-up", cves=many))
+
+    page = client.get("/vulnerabilities").text
+
+    [card] = cards(page)
+    assert len(card) == 100
+    assert '<p class="item-meta">1 item names all 100 · last named ' in page
+    assert '<p class="summary">The 100 named last of 120 CVEs named in the last 7 days.</p>' in page
 
 
 def test_a_very_long_week_is_cut_to_the_cves_named_last(app: FastAPI, client: Browser) -> None:
