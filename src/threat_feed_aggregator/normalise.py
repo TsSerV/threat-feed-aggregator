@@ -7,7 +7,8 @@ Everything in an entry comes from a server that is not trusted. After this step:
 - the link is an https address of a public site, in one canonical form, so that the same
   article is recognised when it comes back with another tracking tag;
 - the date is present and not in the future;
-- the CVE ids that the title and the text name are listed, each in one form.
+- the CVE ids that the title and the text name are listed, each in one form;
+- the tags say what the title shows the article to be, and which weaknesses it names.
 
 Nothing here makes a string safe to put into HTML as it is: templates still escape it.
 """
@@ -21,14 +22,15 @@ from urllib.parse import unquote_plus
 
 from pydantic_core import Url
 
-from threat_feed_aggregator import cve
+from threat_feed_aggregator import cve, tags
 from threat_feed_aggregator.rss import Entry
 
 MAX_TITLE = 300
 MAX_EXCERPT = 500
 MAX_URL = 2000
 # How much of a raw text is looked at. A summary can be a whole article with its markup. The
-# excerpt needs only the start of it, and CVE ids are looked for in this much and no further.
+# excerpt needs only the start of it, and CVE ids and tags are looked for in this much and no
+# further.
 MAX_RAW = 20_000
 
 # Elements that do not end a word: "CVE-<b>2026</b>-1234" is one word. Any other element
@@ -66,6 +68,8 @@ class CleanEntry:
     published_at: datetime
     # The CVE ids that the title and the text name, in the order they first appear.
     cves: tuple[str, ...] = ()
+    # What the article is, by its title, and then the CWE ids that the title and the text name.
+    tags: tuple[str, ...] = ()
 
 
 def normalise(entry: Entry, *, now: datetime) -> CleanEntry | None:
@@ -88,7 +92,15 @@ def normalise(entry: Entry, *, now: datetime) -> CleanEntry | None:
     # From the text before it was cut, so an id named late in a long summary is not lost. The
     # line break keeps the end of the title and the start of the text from reading as one id.
     cves = cve.find(f"{whole_title}\n{whole_text}")
-    return CleanEntry(title=title, url=url, excerpt=excerpt, published_at=published_at, cves=cves)
+    return CleanEntry(
+        title=title,
+        url=url,
+        excerpt=excerpt,
+        published_at=published_at,
+        cves=cves,
+        # From the whole title and text too, for the same reason.
+        tags=tags.find(whole_title, whole_text),
+    )
 
 
 def plain_text(raw: str, *, limit: int) -> str:

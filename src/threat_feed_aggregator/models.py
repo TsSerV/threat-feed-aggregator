@@ -56,6 +56,9 @@ class Item(Base):
     # When the source gives no usable date, the time the item was first seen.
     published_at: Mapped[datetime] = mapped_column(index=True)
     first_seen_at: Mapped[datetime]
+    # What the article is, such as postmortem, and the CWE ids it names, such as CWE-79, in
+    # the order they were found. A list, and empty for most items.
+    tags: Mapped[list[str]] = mapped_column(JSON, server_default="[]")
 
 
 class ItemCve(Base):
