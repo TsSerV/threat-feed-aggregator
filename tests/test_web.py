@@ -19,11 +19,12 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from sqlalchemy import update
 
 from threat_feed_aggregator import epss, nvd, web
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.kev import KnownExploited
-from threat_feed_aggregator.models import SourceState
+from threat_feed_aggregator.models import Item, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
@@ -118,6 +119,18 @@ def entry(
 def add_items(app: FastAPI, *entries: CleanEntry, source: Source = CERT) -> None:
     with app.state.engine.begin() as connection:
         store_entries(connection, source, list(entries), now=NOW)
+
+
+def rank(app: FastAPI, path: str, score: int, band: str, *reasons: str) -> None:
+    """Give a stored item a score, a band and reasons, as the worker would."""
+    ranked = update(Item).where(Item.url == f"https://news.example/{path}")
+    with app.state.engine.begin() as connection:
+        connection.execute(ranked.values(score=score, band=band, reasons=list(reasons)))
+
+
+def paths(page: str) -> list[str]:
+    """The items of a page, in its order, by the last part of their address."""
+    return re.findall(r'<a href="https://news\.example/([^"]+)"', page)
 
 
 def sources_read(
@@ -416,19 +429,230 @@ def test_only_an_https_address_becomes_a_link(app: FastAPI, client: Browser) -> 
     assert '<span class="item-host">news.example</span>' in page
 
 
-def test_a_very_long_day_is_cut_to_the_newest_items(app: FastAPI, client: Browser) -> None:
+def test_a_very_long_day_is_cut_at_its_end(app: FastAPI, client: Browser) -> None:
     add_items(app, *(entry(str(number), minutes_ago=number) for number in range(205)))
+    # The oldest of the day, and still the first on the page.
+    rank(app, "204", 70, "priority")
+    rank(app, "203", 30, "feed")
 
     page = client.get("/").text
 
-    links = [a["href"] for a in Markup(page).all("a") if (a["href"] or "").startswith("https://")]
-    assert len(links) == 200
-    assert links[0] == "https://news.example/0"
-    assert links[-1] == "https://news.example/199"
+    shown = paths(page)
+    assert len(shown) == 200
+    assert shown[:4] == ["204", "203", "0", "1"]
+    assert shown[-1] == "197"
     assert (
-        '<p class="summary">The newest 200 of 205 items from the last 24 hours. '
+        '<p class="summary">The first 200 of 205 items from the last 24 hours. '
         "Links open in a new tab.</p>"
     ) in page
+
+
+def test_the_priorities_come_first_as_a_group_of_their_own(app: FastAPI, client: Browser) -> None:
+    ages = {"a": 60, "b": 300, "c": 0, "d": 1200, "e": 30}
+    add_items(app, *(entry(path, minutes_ago=minutes) for path, minutes in ages.items()))
+    rank(app, "a", 40, "feed")
+    rank(app, "b", 70, "priority")
+    rank(app, "d", 95, "priority")
+    rank(app, "e", 40, "feed")
+
+    page = client.get("/").text
+
+    # The priorities by their score, then the rest by score and, where that is equal, by age.
+    assert paths(page) == ["d", "b", "e", "a", "c"]
+    priorities, _label, rest = page.partition('<p class="group" id="group-feed">Feed</p>')
+    assert '<p class="group" id="group-priority">Priority</p>' in priorities
+    assert '<ul class="items" aria-labelledby="group-priority">' in priorities
+    assert paths(priorities) == ["d", "b"]
+    assert '<ul class="items" aria-labelledby="group-feed">' in rest
+    assert paths(rest) == ["e", "a", "c"]
+    assert page.partition("<main")[2].count("<ul") == 2
+    assert '<p class="summary">5 items from the last 24 hours. Links open in a new tab.</p>' in page
+
+
+def test_a_day_without_a_priority_is_one_list_without_a_name(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b"))
+    rank(app, "a", 40, "feed")
+
+    page = client.get("/").text
+
+    assert paths(page) == ["a", "b"]
+    assert 'class="group"' not in page
+    assert "aria-labelledby" not in page
+    assert page.count('<ul class="items">') == 1
+
+
+def test_a_day_of_priorities_alone_has_no_second_list(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b"))
+    rank(app, "a", 70, "priority")
+    rank(app, "b", 90, "priority")
+
+    page = client.get("/").text
+
+    assert paths(page) == ["b", "a"]
+    assert '<p class="group" id="group-priority">Priority</p>' in page
+    assert "group-feed" not in page
+    assert page.partition("<main")[2].count("<ul") == 1
+
+
+@pytest.mark.parametrize(
+    ("hidden", "said"),
+    [
+        (("b",), "1 more scores too low to be shown."),
+        (("b", "c"), "2 more score too low to be shown."),
+    ],
+)
+def test_an_item_that_is_stored_only_is_not_on_the_page_and_is_counted(
+    hidden: tuple[str, ...], said: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"), entry("b"), entry("c", minutes_ago=5), entry("d", minutes_ago=9))
+    for path in hidden:
+        rank(app, path, 10, "stored", "official source")
+
+    page = client.get("/").text
+
+    assert set(paths(page)) == {"a", "b", "c", "d"} - set(hidden)
+    shown = 4 - len(hidden)
+    assert (
+        f'<p class="summary">{shown} items from the last 24 hours. {said} '
+        "Links open in a new tab.</p>"
+    ) in page
+    assert "official source" not in page
+
+
+def test_a_day_whose_items_all_score_too_low_says_so(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b"))
+    rank(app, "a", 0, "stored")
+    rank(app, "b", 10, "stored")
+    sources_read(app)
+
+    page = client.get("/").text
+
+    assert (
+        '<p class="empty">Nothing above the threshold in the last 24 hours: '
+        "2 items score too low to be shown.</p>"
+    ) in page
+    assert "<ul" not in page.partition("<main")[2]
+    assert "Nothing new" not in page
+    assert "summary" not in page
+
+
+def test_items_that_score_too_low_are_not_taken_for_a_worker_that_never_ran(
+    app: FastAPI, client: Browser
+) -> None:
+    # Nothing says that a source was read, and the items say that one was.
+    add_items(app, entry("a"))
+    rank(app, "a", 0, "stored")
+
+    page = client.get("/").text
+
+    assert "Nothing above the threshold in the last 24 hours" in page
+    assert "No source has been read yet" not in page
+
+
+def test_one_item_that_scores_too_low_is_said_in_the_singular(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    rank(app, "a", 0, "stored")
+    sources_read(app)
+
+    assert (
+        "Nothing above the threshold in the last 24 hours: 1 item scores too low to be shown."
+    ) in client.get("/").text
+
+
+# The reasons of an item
+
+
+def test_an_item_shows_its_score_and_why(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b"))
+    rank(app, "a", 70, "priority", "stack: Terraform (title and excerpt)", "official source")
+
+    page = client.get("/").text
+
+    assert page.count('<p class="reasons">') == 1
+    assert (
+        '<p class="reasons"><span class="score">Score 70</span> '
+        '<span class="reason">stack: Terraform (title and excerpt)</span> '
+        '<span class="reason">official source</span></p>'
+    ) in page
+
+
+def test_an_item_without_a_reason_shows_no_score(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    page = client.get("/").text
+
+    assert "reasons" not in page
+    assert "Score" not in page
+
+
+def test_a_score_below_nothing_is_shown_as_it_is(app: FastAPI, client: Browser) -> None:
+    # Shown because its category keeps it, or because it scores enough for the thresholds.
+    add_items(app, entry("a"))
+    rank(app, "a", -60, "feed", "stack: Vault (title)", "muted: webinar")
+
+    page = client.get("/").text
+
+    assert (
+        '<p class="reasons"><span class="score">Score -60</span> '
+        '<span class="reason">stack: Vault (title)</span> '
+        '<span class="reason">muted: webinar</span></p>'
+    ) in page
+
+
+def test_the_reasons_stand_between_the_excerpt_and_the_tags(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(excerpt="Patch now.", tags=("CWE-79",), cves=("CVE-2026-1000",)))
+    rank(app, "a", 30, "feed", "CVE-2026-1000 in KEV")
+
+    page = client.get("/").text
+
+    assert (
+        page.index('<p class="item-excerpt">')
+        < page.index('<p class="reasons">')
+        < page.index('<p class="tags">')
+        < page.index('<p class="chips">')
+    )
+
+
+def test_the_items_on_the_page_of_a_cve_show_their_reasons(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-1000",)))
+    rank(app, "a", 30, "feed", "CVE-2026-1000 in KEV")
+    # Every item that names the CVE is there, also one that Today leaves out.
+    rank(app, "b", 10, "stored", "official source")
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert (
+        '<p class="reasons"><span class="score">Score 30</span> '
+        '<span class="reason">CVE-2026-1000 in KEV</span></p>'
+    ) in page
+    assert '<span class="score">Score 10</span> <span class="reason">official source</span>' in page
+
+
+def test_the_list_of_cves_shows_no_reasons(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)))
+    rank(app, "a", 30, "feed", "CVE-2026-1000 in KEV")
+
+    page = client.get("/vulnerabilities").text
+
+    assert "CVE-2026-1000" in page
+    assert "reason" not in page
+    assert "Score" not in page
+
+
+def test_a_reason_is_shown_as_text_whatever_it_says(app: FastAPI, client: Browser) -> None:
+    # A reason names a product of the profile, in the operator's own words.
+    add_items(app, entry("a"))
+    rank(app, "a", 40, "feed", "stack: <script>alert(1)</script> (title)", '"><img src=x>')
+
+    page = client.get("/").text
+
+    assert "<script>alert" not in page
+    assert "<img" not in page
+    assert (
+        '<span class="reason">stack: &lt;script&gt;alert(1)&lt;/script&gt; (title)</span>' in page
+    )
 
 
 def test_a_day_without_news_says_so(app: FastAPI, client: Browser) -> None:

@@ -4,8 +4,8 @@
 # Threat Feed Aggregator
 
 Threat Feed Aggregator collects security news, analysis, post-mortems and vulnerability
-advisories from the sources you choose, and will rank them against the software you run. It
-is self-hosted and starts with one command. It uses no LLM: every item will show the rules
+advisories from the sources you choose, and ranks them against the software you run. It
+is self-hosted and starts with one command. It uses no LLM: every item shows the rules
 that put it in front of you.
 
 ## Why
@@ -22,13 +22,15 @@ run. Commercial tools filter it for teams, at team prices. This is the personal 
 
 ## Status
 
-Early, and already usable as a plain reader.
+Early, and already usable.
 
 What works today:
 
 - It reads the RSS and Atom feeds you list, a few at a time, each on its own schedule.
 - It stores every article once, as plain text with a clean link, whatever the feed sent.
-- The dashboard shows the last 24 hours, newest first, in a light or a dark theme.
+- The dashboard shows the last 24 hours in a light or a dark theme, ranked against the
+  products you list: what names one, or a CVE that affects one, comes first, with the
+  reasons next to it.
 - It finds the CVEs that articles name, and shows which articles name each.
 - It tags an article with the weaknesses (CWE ids) it names, and a post-mortem as one.
 - It marks the CVEs that are known to be exploited, from the CISA KEV catalog, and shows
@@ -40,7 +42,7 @@ What works today:
 
 What does not yet:
 
-- Ranking against your stack. The points under "Why" describe where this is going.
+- The same story from several sites as one row.
 - Read state, search and older days.
 - A login. Until there is one, the dashboard is for your own machine only.
 
@@ -66,8 +68,8 @@ severe it is (CVSS). The dashboard listens on your own machine only.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. The file is git-ignored, and the worker picks up a change
-within a minute or so. `config/profile.yaml` will describe the products you run, once
-ranking is there.
+within a minute or so. `config/profile.yaml` lists the products you run; the comments in
+it say how. Without it, the dashboard is a plain reader.
 
 The severity scores come from the NVD, which answers 5 requests in 30 seconds. The CVEs
 named last are asked about first and have their score within seconds; the older ones follow

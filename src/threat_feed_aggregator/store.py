@@ -16,6 +16,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from threat_feed_aggregator.models import Item, ItemCve, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
+from threat_feed_aggregator.scoring import PRIORITY, STORED
 from threat_feed_aggregator.sources import Source
 
 
@@ -84,16 +85,40 @@ def save_source_state(connection: Connection, state: SourceState) -> None:
     )
 
 
-def load_items_since(
-    connection: Connection, moment: datetime, *, limit: int
-) -> tuple[list[Item], int]:
-    """The newest items published after a moment, newest first, and how many there are in all."""
+@dataclass(frozen=True)
+class Day:
+    """The items of a stretch of time, as the dashboard shows them."""
+
+    # In the order of the page: the priorities, then the rest; in each the higher score
+    # first, and of equal scores the newer item.
+    items: list[Item]
+    # How many items of that time are shown in all, which is more than `items` holds when the
+    # limit cut the list.
+    total: int
+    # How many more are stored only, and not shown.
+    left_out: int
+
+
+def load_day(connection: Connection, moment: datetime, *, limit: int) -> Day:
+    """The items published after a moment that are not stored only, ranked, and how many
+    there are of each kind.
+    """
     newer = Item.published_at > moment
-    total = connection.scalar(select(func.count()).select_from(Item).where(newer)) or 0
-    # The id settles the order of items published at the same moment.
-    newest_first = select(Item).where(newer).order_by(Item.published_at.desc(), Item.id)
-    rows = connection.execute(newest_first.limit(limit))
-    return [Item(**row._mapping) for row in rows], total
+    # Only one band hides an item. Any other is shown, so that a row is never lost from sight
+    # because of a band this release does not know.
+    shown = Item.band != STORED
+    total = connection.scalar(select(func.count()).select_from(Item).where(newer, shown)) or 0
+    left_out = connection.scalar(select(func.count()).select_from(Item).where(newer, ~shown)) or 0
+    ranked = (
+        select(Item)
+        .where(newer, shown)
+        # The id settles the order of items that rank alike.
+        .order_by(
+            (Item.band == PRIORITY).desc(), Item.score.desc(), Item.published_at.desc(), Item.id
+        )
+    )
+    rows = connection.execute(ranked.limit(limit))
+    return Day(items=[Item(**row._mapping) for row in rows], total=total, left_out=left_out)
 
 
 def latest_success(connection: Connection, kind: str) -> datetime | None:

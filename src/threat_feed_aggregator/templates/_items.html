@@ -10,6 +10,9 @@
 {% if row.excerpt %}
 <p class="item-excerpt">{{ row.excerpt }}</p>
 {% endif %}
+{% if row.reasons %}
+<p class="reasons"><span class="score">Score {{ row.score }}</span>{% for reason in row.reasons %} <span class="reason">{{ reason }}</span>{% endfor %}</p>
+{% endif %}
 {% if row.tags %}
 <p class="tags">{% for tag in row.tags %}{% if not loop.first %} {% endif %}<span class="tag">{{ tag }}</span>{% endfor %}{% if row.more_tags %} <span class="chips-more">+{{ row.more_tags }} more</span>{% endif %}</p>
 {% endif %}

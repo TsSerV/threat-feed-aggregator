@@ -33,6 +33,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from threat_feed_aggregator.database import create_database_engine
 from threat_feed_aggregator.models import EpssScore, Item, KevEntry, NvdRecord
+from threat_feed_aggregator.scoring import PRIORITY
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
 from threat_feed_aggregator.store import (
@@ -40,8 +41,8 @@ from threat_feed_aggregator.store import (
     latest_success,
     load_cves_named_since,
     load_cves_of,
+    load_day,
     load_items_naming,
-    load_items_since,
 )
 
 log = structlog.stdlib.get_logger()
@@ -194,6 +195,10 @@ class Row:
     published: str
     published_title: str
     age: str
+    # What the item scores and why, as the worker left it. The reasons name products of the
+    # operator's profile and are text like any other: templates escape them.
+    score: int = 0
+    reasons: tuple[str, ...] = ()
     # The first of its tags: what the article is, and the weaknesses it names.
     tags: tuple[str, ...] = ()
     more_tags: int = 0
@@ -241,6 +246,8 @@ def _row(
         published=item.published_at.isoformat(),
         published_title=f"{item.published_at:%Y-%m-%d %H:%M} UTC",
         age=_age(now - item.published_at),
+        score=item.score,
+        reasons=tuple(item.reasons),
         tags=tuple(item.tags[:MAX_TAGS]),
         more_tags=max(len(item.tags) - MAX_TAGS, 0),
         chips=tuple(Chip(cve_id, cve_id in exploited) for cve_id in ordered[:MAX_CHIPS]),
@@ -328,10 +335,26 @@ def _age(age: timedelta) -> str:
     return f"{hours} h ago" if hours < 24 else f"{hours // 24} d ago"
 
 
-def _summary(shown: int, total: int) -> str:
+def _summary(shown: int, total: int, left_out: int) -> str:
+    """How many items of the day the page shows, and how many the worker put below the
+    threshold of the feed.
+    """
     if shown < total:
-        return f"The newest {shown} of {total} items from the last 24 hours."
-    return f"{_count(total, 'item')} from the last 24 hours."
+        summary = f"The first {shown} of {total} items from the last 24 hours."
+    else:
+        summary = f"{_count(total, 'item')} from the last 24 hours."
+    if left_out:
+        verb = "scores" if left_out == 1 else "score"
+        summary += f" {left_out} more {verb} too low to be shown."
+    return summary
+
+
+def _all_left_out(left_out: int) -> str:
+    verb = "scores" if left_out == 1 else "score"
+    return (
+        "Nothing above the threshold in the last 24 hours: "
+        f"{_count(left_out, 'item')} {verb} too low to be shown."
+    )
 
 
 def _cves_summary(shown: int, total: int) -> str:
@@ -397,14 +420,21 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
     def today(request: Request) -> Response:
         now = clock()
         with engine.connect() as connection:
-            items, total = load_items_since(connection, now - TODAY, limit=MAX_ITEMS)
-            cves = load_cves_of(connection, [item.id for item in items])
+            day = load_day(connection, now - TODAY, limit=MAX_ITEMS)
+            cves = load_cves_of(connection, [item.id for item in day.items])
             exploited = load_kev(connection, {cve for named in cves.values() for cve in named})
             read_at = latest_success(connection, "items")
+        # The worker has ranked the day: the priorities come first in what was read.
+        groups: dict[bool, list[Row]] = {True: [], False: []}
+        for item in day.items:
+            row = _row(item, now, cves.get(item.id, ()), exploited)
+            groups[item.band == PRIORITY].append(row)
         context = {
             "view": "today",
-            "rows": [_row(item, now, cves.get(item.id, ()), exploited) for item in items],
-            "summary": _summary(len(items), total),
+            "priority": groups[True],
+            "feed": groups[False],
+            "summary": _summary(len(day.items), day.total, day.left_out),
+            "all_left_out": _all_left_out(day.left_out) if day.left_out else "",
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
         }
