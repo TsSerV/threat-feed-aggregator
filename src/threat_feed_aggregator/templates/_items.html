@@ -1,13 +1,14 @@
-{# The row of an item, the same wherever items are listed. On the page of a CVE, `cve` is its
-   id: a button of the row names it, and the answer leads back to that page and not to Today. #}
-{% macro item(row, cve="") %}
+{# The row of an item, the same wherever items are listed. `back` is what a button of the row
+   adds to its address, so that the answer leads back to the page of the row: the id of a CVE
+   on its page, the view and its filters in the Feed view, and nothing on Today. #}
+{% macro item(row, back="") %}
 <li class="item{% if row.read %} read{% endif %}{% if row.bookmarked %} bookmarked{% endif %}" id="item-{{ row.id }}">
 {% if row.link %}
 <h2 class="item-title"><a href="{{ row.link }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a></h2>
 {% else %}
 <h2 class="item-title">{{ row.title }}</h2>
 {% endif %}
-<p class="item-meta">{% if row.host %}<span class="item-host">{{ row.host }}</span> · {% endif %}{{ row.source }} · {{ row.category }} · <time datetime="{{ row.published }}" title="{{ row.published_title }}">{{ row.age }}</time></p>
+<p class="item-meta">{% if row.host %}<span class="item-host">{{ row.host }}</span> · {% endif %}{{ row.source }} · {{ row.category }} · <time datetime="{{ row.published }}" title="{{ row.published_title }}">{{ row.age }}</time>{% if row.low %} · below the feed threshold{% endif %}</p>
 {% if row.excerpt %}
 <p class="item-excerpt">{{ row.excerpt }}</p>
 {% endif %}
@@ -15,7 +16,8 @@
 <p class="reasons"><span class="score">Score {{ row.score }}</span>{% for reason in row.reasons %} <span class="reason">{{ reason }}</span>{% endfor %}</p>
 {% endif %}
 {% if row.tags %}
-<p class="tags">{% for tag in row.tags %}{% if not loop.first %} {% endif %}<span class="tag">{{ tag }}</span>{% endfor %}{% if row.more_tags %} <span class="chips-more">+{{ row.more_tags }} more</span>{% endif %}</p>
+{# A tag leads to the Feed view of the items that have it. #}
+<p class="tags">{% for tag in row.tags %}{% if not loop.first %} {% endif %}{% if tag.link %}<a class="tag" href="{{ tag.link }}">{{ tag.name }}</a>{% else %}<span class="tag">{{ tag.name }}</span>{% endif %}{% endfor %}{% if row.more_tags %} <span class="chips-more">+{{ row.more_tags }} more</span>{% endif %}</p>
 {% endif %}
 {% if row.chips %}
 <p class="chips">{% for chip in row.chips %}{% if not loop.first %} {% endif %}<a class="chip{% if chip.kev %} chip-kev{% endif %}" href="/vulnerabilities/{{ chip.cve_id|urlencode }}">{{ chip.cve_id }}{% if chip.kev %} <span class="chip-mark">KEV</span>{% endif %}</a>{% endfor %}{% if row.more_cves %} <span class="chips-more">+{{ row.more_cves }} more</span>{% endif %}</p>
@@ -28,7 +30,6 @@
    The script swaps a button for its other state: it finds that label in data-other. #}
 {% set reading = ("unread", "Mark unread", "Mark read") if row.read else ("read", "Mark read", "Mark unread") %}
 {% set keeping = ("unbookmark", "Remove bookmark", "Bookmark") if row.bookmarked else ("bookmark", "Bookmark", "Remove bookmark") %}
-{% set back = ("?cve=" ~ cve|urlencode) if cve else "" %}
 <div class="state">
 <form class="mark-read" method="post" action="/items/{{ row.id }}/{{ reading[0] }}{{ back }}"><button type="submit" data-other="{{ reading[2] }}" aria-label="{{ reading[1] }}: {{ row.title }}">{{ reading[1] }}</button></form>
 <form class="mark-bookmark" method="post" action="/items/{{ row.id }}/{{ keeping[0] }}{{ back }}"><button type="submit" data-other="{{ keeping[2] }}" aria-label="{{ keeping[1] }}: {{ row.title }}">{{ keeping[1] }}</button></form>
@@ -55,7 +56,8 @@
 {% macro credit() %}
 <p class="credit">Known exploited: the CISA KEV catalog. EPSS: the estimated chance of exploitation in the next 30 days, from <a href="https://www.first.org/epss/" target="_blank" rel="noopener noreferrer">FIRST</a>. CVSS scores and descriptions: the NVD, which also passes on the scores of others. This product uses the NVD API but is not endorsed or certified by the NVD.</p>
 {% endmacro %}
-{# `marks` on a page whose rows have the buttons that the last two keys press. #}
-{% macro keys(marks=false) %}
-<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open{% if marks %}, <kbd>m</kbd> read or unread, <kbd>b</kbd> bookmark{% endif %}.</p>
+{# `marks` on a page whose rows have the buttons that two of the keys press, and `search` on
+   the page that has the search field. #}
+{% macro keys(marks=false, search=false) %}
+<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open{% if marks %}, <kbd>m</kbd> read or unread, <kbd>b</kbd> bookmark{% endif %}{% if search %}, <kbd>/</kbd> search{% endif %}.</p>
 {% endmacro %}

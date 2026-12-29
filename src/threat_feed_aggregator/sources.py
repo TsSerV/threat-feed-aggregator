@@ -27,10 +27,11 @@ from threat_feed_aggregator import safe_yaml
 
 SOURCES_FILE = "sources.yaml"
 
-# An id ends up in logs, in the database and later in dashboard addresses.
-type SourceId = Annotated[
-    str, StringConstraints(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)
-]
+# An id ends up in logs, in the database and in dashboard addresses, where the Feed view
+# takes one as a filter.
+SOURCE_ID = r"^[a-z0-9]+(-[a-z0-9]+)*$"
+MAX_ID_LENGTH = 64
+type SourceId = Annotated[str, StringConstraints(pattern=SOURCE_ID, max_length=MAX_ID_LENGTH)]
 
 # Only the adapters this release has. Any other name is rejected, so that a source cannot sit
 # in the file and never be polled.

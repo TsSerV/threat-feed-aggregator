@@ -140,6 +140,29 @@ def test_a_statement_waits_ten_seconds_for_a_lock(engine: Engine) -> None:
         assert connection.scalar(text("PRAGMA busy_timeout")) == 10_000
 
 
+@pytest.mark.parametrize("write_lock_at_begin", [True, False])
+def test_an_error_of_the_database_does_not_repeat_what_a_statement_was_given(
+    write_lock_at_begin: bool, settings: Settings
+) -> None:
+    # The message of an error is logged. What the reader searched for, the text of a feed
+    # and the reasons of a score are values of statements, and none of them belongs there.
+    engine = create_database_engine(settings, write_lock_at_begin=write_lock_at_begin)
+    try:
+        with engine.connect() as connection, pytest.raises(OperationalError) as failure:
+            connection.execute(
+                text("SELECT * FROM no_such_table WHERE a = :a AND b = :b"),
+                {"a": "what-was-searched-for", "b": 4242424242},
+            )
+    finally:
+        engine.dispose()
+
+    said = str(failure.value) + repr(failure.value)
+    assert "no such table" in said
+    assert "no_such_table" in said
+    assert "what-was-searched-for" not in said
+    assert "4242424242" not in said
+
+
 def test_migrations_build_what_the_models_describe(settings: Settings, engine: Engine) -> None:
     migrate(settings)
 

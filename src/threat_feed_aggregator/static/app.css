@@ -291,23 +291,44 @@ kbd {
   overflow-wrap: anywhere;
 }
 
-/* What an article is and the weaknesses it names. Quieter than the chips, which are links. */
+/* What an article is and the weaknesses it names. Each leads to the Feed view of the items
+   that have it. Quieter than the chips, and spaced like them: both are links. */
 
 .tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.375rem 0.5rem;
-  margin: 0.5rem 0 0;
+  gap: 1.25rem 0.5rem;
+  margin: 0.75rem 0 0.25rem;
   color: var(--muted);
   font-size: 0.8125rem;
 }
 
 .tag {
-  padding: 0 0.5rem;
+  position: relative;
+  padding: 0.125rem 0.5rem;
   border: 1px dashed var(--line);
   border-radius: 0.25rem;
+  color: inherit;
+  text-decoration: none;
   white-space: nowrap;
+}
+
+/* Small to look at, and as tall to tap as a finger needs, like a chip. */
+a.tag::after {
+  content: "";
+  position: absolute;
+  inset: -0.6rem 0;
+}
+
+a.tag:hover {
+  border-color: var(--link);
+  color: var(--link);
+}
+
+/* The areas that take a tap in two lines of links do not run into each other. */
+.tags + .chips {
+  margin-top: 1.25rem;
 }
 
 .chips {
@@ -529,4 +550,133 @@ h1 ~ .notice {
   border-top: 1px solid var(--line);
   color: var(--muted);
   font-size: 0.8125rem;
+}
+
+/* The Feed view: what it is asked for, and the way to its other pages */
+
+.filters {
+  margin: 0 0 1.25rem;
+}
+
+.field {
+  margin: 0;
+}
+
+.field label,
+.hint {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+/* As tall as a finger needs, and in the colours of the page in both themes. */
+.field input,
+.field select {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0 0.5rem;
+  border: 1px solid var(--muted);
+  border-radius: 4px;
+  background: var(--background);
+  color: var(--text);
+  font: inherit;
+}
+
+.filters summary {
+  width: fit-content;
+  padding: 0.7rem 0;
+  color: var(--link);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+/* As many fields side by side as fit: two on a 360 px screen. */
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.5rem 1rem;
+}
+
+/* The two ends of a range stay side by side, and no wider than a date needs. */
+.days {
+  grid-template-columns: repeat(2, minmax(0, 12rem));
+  margin-top: 0.5rem;
+}
+
+.hint {
+  margin: 0.25rem 0 0;
+}
+
+.boxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  margin: 0.25rem 0 0;
+  font-size: 0.875rem;
+}
+
+.boxes label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+}
+
+.boxes input {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  accent-color: var(--link);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  margin: 0.5rem 0 0;
+}
+
+.actions button {
+  min-height: 2.75rem;
+  padding: 0 1.25rem;
+  border: 1px solid var(--link);
+  border-radius: 4px;
+  background: var(--link);
+  color: var(--background);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.actions a {
+  display: inline-block;
+  padding: 0.7rem 0;
+  font-size: 0.875rem;
+}
+
+/* The newer page to the left, the older to the right, and between them where the page
+   stands, wherever one of the two is missing. */
+.pages {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  margin: 0;
+  padding-top: 0.25rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.pages a {
+  width: fit-content;
+  padding: 0.7rem 0;
+}
+
+.pages span {
+  grid-column: 2;
+}
+
+.pages [rel="next"] {
+  grid-column: 3;
+  justify-self: end;
 }

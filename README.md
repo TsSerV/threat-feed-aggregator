@@ -34,6 +34,9 @@ What works today:
 - It finds the CVEs that articles name, and shows which articles name each.
 - Articles about the same CVE are one row, with the other sites listed under it.
 - You mark an item as read or bookmark it, and mark a whole day as read with one button.
+- The Feed view lists everything that is stored, newest first. You search titles and
+  excerpts, and filter by category, source, tag, day, what matches your stack, unread
+  and bookmarked.
 - It tags an article with the weaknesses (CWE ids) it names, and a post-mortem as one.
 - It marks the CVEs that are known to be exploited, from the CISA KEV catalog, and shows
   their [EPSS](https://www.first.org/epss/) score from FIRST: the estimated chance of
@@ -45,7 +48,6 @@ What works today:
 What does not yet:
 
 - One row for the same story where the articles name no CVE.
-- Search, filters and older days.
 - A login. Until there is one, the dashboard is for your own machine only.
 
 The design is in [Architecture and decisions](docs/architecture.md).
@@ -66,7 +68,8 @@ The first start builds the image, which takes about a minute. Then open
 <http://127.0.0.1:8000>: the first articles are there within seconds. **Vulnerabilities**, at
 the top of the page, lists the CVEs that the articles of the last week name, and says of
 each whether it is known to be exploited (CISA KEV), how likely it is to be (EPSS), and how
-severe it is (CVSS). The dashboard listens on your own machine only.
+severe it is (CVSS). **Feed** lists everything that is stored, with a search and filters.
+The dashboard listens on your own machine only.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. The file is git-ignored, and the worker picks up a change

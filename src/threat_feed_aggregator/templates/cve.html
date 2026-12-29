@@ -21,7 +21,7 @@
 <p class="record"><a href="https://www.cve.org/CVERecord?id={{ cve_id|urlencode }}" target="_blank" rel="noopener noreferrer">Record at cve.org</a></p>
 <ul class="items">
 {% for row in rows %}
-{{ item(row, cve_id) }}
+{{ item(row, "?cve=" ~ cve_id|urlencode) }}
 {% endfor %}
 </ul>
 {{ credit() -}}
