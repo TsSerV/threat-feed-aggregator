@@ -11,12 +11,15 @@
 {% endif %}
 {% if priority or feed %}
 <p class="summary">{{ summary }} Links open in a new tab.</p>
-{{ keys() }}
+{{ keys(marks=true) }}
+{% if unread %}
+<form class="day" method="post" action="/today/read?at={{ at }}&amp;last={{ last }}"><span class="unread"><span id="unread">{{ unread }}</span> unread</span> <button type="submit">Mark all as read</button></form>
+{% endif %}
 {% if priority %}
 <p class="group" id="group-priority">Priority</p>
 <ul class="items" aria-labelledby="group-priority">
 {% for row in priority %}
-{{ item(row) }}
+{{ item(row, here) }}
 {% endfor %}
 </ul>
 {% endif %}
@@ -29,7 +32,7 @@
 <ul class="items">
 {% endif %}
 {% for row in feed %}
-{{ item(row) }}
+{{ item(row, here) }}
 {% endfor %}
 </ul>
 {% endif %}

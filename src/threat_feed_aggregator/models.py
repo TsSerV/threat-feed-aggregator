@@ -102,6 +102,26 @@ class ItemCve(Base):
     position: Mapped[int]
 
 
+class ItemState(Base):
+    """What the reader has said about an item. One row for an item, and none for an item
+    that was never marked.
+
+    There is no column for a user: the dashboard has one reader by design, and a login
+    guards the same rows. This is the only table that `web` writes.
+    """
+
+    __tablename__ = "item_state"
+
+    # The state goes when its item goes.
+    item_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("items.id", ondelete="CASCADE"), primary_key=True
+    )
+    # When it was marked as read, and missing while it is unread.
+    read_at: Mapped[datetime | None]
+    # When it was bookmarked, and missing while it is not.
+    bookmarked_at: Mapped[datetime | None]
+
+
 class KevEntry(Base):
     """A CVE in the CISA catalog of Known Exploited Vulnerabilities, as the last read gave it.
 

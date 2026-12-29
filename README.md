@@ -33,6 +33,7 @@ What works today:
   reasons next to it.
 - It finds the CVEs that articles name, and shows which articles name each.
 - Articles about the same CVE are one row, with the other sites listed under it.
+- You mark an item as read or bookmark it, and mark a whole day as read with one button.
 - It tags an article with the weaknesses (CWE ids) it names, and a post-mortem as one.
 - It marks the CVEs that are known to be exploited, from the CISA KEV catalog, and shows
   their [EPSS](https://www.first.org/epss/) score from FIRST: the estimated chance of
@@ -44,7 +45,7 @@ What works today:
 What does not yet:
 
 - One row for the same story where the articles name no CVE.
-- Read state, search and older days.
+- Search, filters and older days.
 - A login. Until there is one, the dashboard is for your own machine only.
 
 The design is in [Architecture and decisions](docs/architecture.md).

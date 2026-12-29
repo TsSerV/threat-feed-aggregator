@@ -7,6 +7,7 @@ commands, the database file and the pages.
 import asyncio
 import gzip
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -137,6 +138,13 @@ def page(path: str = "/") -> str:
     return get(path).text
 
 
+def without_its_moment(html: str) -> str:
+    """A page of Today without the one thing that differs each time it is made: the moment
+    that its form to mark the day as read carries.
+    """
+    return re.sub(r'(action="/today/read\?at=)[0-9]+', r"\1", html)
+
+
 def rated() -> dict[str, tuple[int, str, list[str]]]:
     """What each stored item scores, by its title."""
     engine = create_database_engine(load_settings())
@@ -212,7 +220,7 @@ def test_an_entry_goes_from_the_feed_to_the_page(
     # A second round is not due yet, so it asks nothing and changes nothing.
     assert main(["worker", "--once"]) == 0
     assert asked == [None]
-    assert page() == html
+    assert without_its_moment(page()) == without_its_moment(html)
 
 
 def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(

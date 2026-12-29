@@ -44,6 +44,14 @@ def connection(engine: Engine) -> Iterator[Connection]:
         yield connection
 
 
+@pytest.fixture
+def dashboard(engine: Engine) -> Iterator[Engine]:
+    """The engine of the dashboard, which reads while the worker holds the write lock."""
+    dashboard = create_database_engine(load_settings(), write_lock_at_begin=False)
+    yield dashboard
+    dashboard.dispose()
+
+
 def listed(
     number: int, *, date_added: date = ADDED, name: str | None = None, ransomware: bool = False
 ) -> KnownExploited:
@@ -189,11 +197,11 @@ def test_replacing_is_part_of_the_callers_transaction(engine: Engine) -> None:
         assert ids(connection) == [f"CVE-2026-{number}" for number in range(1000, 1020)]
 
 
-def test_a_reader_never_sees_the_catalog_half_replaced(engine: Engine) -> None:
+def test_a_reader_never_sees_the_catalog_half_replaced(engine: Engine, dashboard: Engine) -> None:
     with engine.begin() as connection:
         replace_kev(connection, many(*range(1000, 1100)))
 
-    with engine.connect() as writer, engine.connect() as reader:
+    with engine.connect() as writer, dashboard.connect() as reader:
         replace_kev(writer, many(*range(1005, 1110)))
         # Not committed yet: the reader still sees the whole old catalog.
         assert len(ids(reader)) == 100
@@ -349,11 +357,11 @@ def test_replacing_the_scores_is_part_of_the_callers_transaction(engine: Engine)
         ]
 
 
-def test_a_reader_never_sees_the_scores_half_replaced(engine: Engine) -> None:
+def test_a_reader_never_sees_the_scores_half_replaced(engine: Engine, dashboard: Engine) -> None:
     with engine.begin() as connection:
         replace_epss(connection, scored(*range(1000, 1100)))
 
-    with engine.connect() as writer, engine.connect() as reader:
+    with engine.connect() as writer, dashboard.connect() as reader:
         replace_epss(writer, scored(*range(1005, 1110)))
         assert len(stored_scores(reader)) == 100
         reader.rollback()
