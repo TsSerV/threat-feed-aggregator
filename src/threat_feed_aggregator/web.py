@@ -132,7 +132,7 @@ MOMENT = re.compile("[0-9]{1,17}")
 # than the largest number the database can hold.
 ROW_NUMBER = re.compile("[0-9]{1,18}")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-# The page of a CVE, which lists items like Today does.
+# The page of a CVE, which lists items like Today does: this, and then the id of the CVE.
 CVE_PAGE = "/vulnerabilities/"
 
 
@@ -396,13 +396,17 @@ CHANGES: dict[str, Callable[[Connection, str, datetime], bool]] = {
 
 
 def _back(request: Request) -> str:
-    """The page that a change leads back to: the one the request names, where that is a page
-    that lists items, and Today in every other case. Never an address of another site.
+    """The page that a change leads back to: the page of the CVE that the request names, and
+    Today in every other case.
+
+    A request names a CVE and never an address. What it says is added to a fixed path, after
+    it was found to be the id of a CVE and nothing else, so the way back is a page of the
+    dashboard whatever the request says.
     """
-    targets = request.query_params.getlist("next")
-    if len(targets) != 1 or not targets[0].startswith(CVE_PAGE):
-        return "/"
-    return targets[0] if is_id(targets[0].removeprefix(CVE_PAGE)) else "/"
+    named = request.query_params.getlist("cve")
+    if len(named) == 1 and is_id(named[0]):
+        return CVE_PAGE + named[0]
+    return "/"
 
 
 def _kev_mark(entry: KevEntry | None) -> KevMark | None:
@@ -627,7 +631,6 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             "unread": day.unread,
             "at": (now - EPOCH) // timedelta(microseconds=1),
             "last": day.last,
-            "here": "/",
             "all_left_out": _all_left_out(day.left_out) if day.left_out else "",
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
@@ -696,8 +699,6 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
                 for item in items
             ],
             "summary": _cve_summary(len(items), total),
-            # An id that was read from the database, in the one form ids are stored in.
-            "here": CVE_PAGE + cve_id,
         }
         return templates.TemplateResponse(request, "cve.html", context)
 
@@ -728,7 +729,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
                 raise HTTPException(HTTPStatus.NOT_FOUND)
         # 303: the browser reads the page anew, and a reload does not send the request again.
         return RedirectResponse(
-            f"{_back(request)}#item-{item_id}", status_code=HTTPStatus.SEE_OTHER
+            _back(request) + "#item-" + item_id, status_code=HTTPStatus.SEE_OTHER
         )
 
     @app.post("/today/read")

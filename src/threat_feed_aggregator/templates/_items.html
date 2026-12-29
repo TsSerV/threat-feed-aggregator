@@ -1,6 +1,6 @@
-{# The row of an item, the same wherever items are listed. `here` is the address of the page,
-   where a button of the row leads back to. #}
-{% macro item(row, here) %}
+{# The row of an item, the same wherever items are listed. On the page of a CVE, `cve` is its
+   id: a button of the row names it, and the answer leads back to that page and not to Today. #}
+{% macro item(row, cve="") %}
 <li class="item{% if row.read %} read{% endif %}{% if row.bookmarked %} bookmarked{% endif %}" id="item-{{ row.id }}">
 {% if row.link %}
 <h2 class="item-title"><a href="{{ row.link }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a></h2>
@@ -28,9 +28,10 @@
    The script swaps a button for its other state: it finds that label in data-other. #}
 {% set reading = ("unread", "Mark unread", "Mark read") if row.read else ("read", "Mark read", "Mark unread") %}
 {% set keeping = ("unbookmark", "Remove bookmark", "Bookmark") if row.bookmarked else ("bookmark", "Bookmark", "Remove bookmark") %}
+{% set back = ("?cve=" ~ cve|urlencode) if cve else "" %}
 <div class="state">
-<form class="mark-read" method="post" action="/items/{{ row.id }}/{{ reading[0] }}?next={{ here|urlencode }}"><button type="submit" data-other="{{ reading[2] }}" aria-label="{{ reading[1] }}: {{ row.title }}">{{ reading[1] }}</button></form>
-<form class="mark-bookmark" method="post" action="/items/{{ row.id }}/{{ keeping[0] }}?next={{ here|urlencode }}"><button type="submit" data-other="{{ keeping[2] }}" aria-label="{{ keeping[1] }}: {{ row.title }}">{{ keeping[1] }}</button></form>
+<form class="mark-read" method="post" action="/items/{{ row.id }}/{{ reading[0] }}{{ back }}"><button type="submit" data-other="{{ reading[2] }}" aria-label="{{ reading[1] }}: {{ row.title }}">{{ reading[1] }}</button></form>
+<form class="mark-bookmark" method="post" action="/items/{{ row.id }}/{{ keeping[0] }}{{ back }}"><button type="submit" data-other="{{ keeping[2] }}" aria-label="{{ keeping[1] }}: {{ row.title }}">{{ keeping[1] }}</button></form>
 </div>
 </li>
 {% endmacro %}

@@ -309,7 +309,7 @@ def test_the_front_page_is_a_complete_html_document(client: Browser) -> None:
 
 # Where a form of a page may be sent.
 MARKS = re.compile(
-    r"/items/[0-9a-f]{64}/(read|unread|bookmark|unbookmark)\?next=/(vulnerabilities/CVE-[0-9-]+)?"
+    r"/items/[0-9a-f]{64}/(read|unread|bookmark|unbookmark)(\?cve=CVE-[0-9-]+)?"
     r"|/today/read\?at=[0-9]+&last=[0-9]+"
 )
 
@@ -2334,10 +2334,10 @@ def test_a_row_has_a_button_for_each_thing_the_reader_can_mark(
 
     assert f'<li class="item" id="item-{a}">' in page
     assert state_forms(page, "a") == (
-        f'<form class="mark-read" method="post" action="/items/{a}/read?next=/">'
+        f'<form class="mark-read" method="post" action="/items/{a}/read">'
         '<button type="submit" data-other="Mark unread" '
         'aria-label="Mark read: A flaw in Example Server">Mark read</button></form>\n'
-        f'<form class="mark-bookmark" method="post" action="/items/{a}/bookmark?next=/">'
+        f'<form class="mark-bookmark" method="post" action="/items/{a}/bookmark">'
         '<button type="submit" data-other="Remove bookmark" '
         'aria-label="Bookmark: A flaw in Example Server">Bookmark</button></form>'
     )
@@ -2352,11 +2352,11 @@ def test_a_read_item_says_so_and_can_be_marked_unread(app: FastAPI, client: Brow
 
     assert f'<li class="item read" id="item-{a}">' in page
     assert (
-        f'<form class="mark-read" method="post" action="/items/{a}/unread?next=/">'
+        f'<form class="mark-read" method="post" action="/items/{a}/unread">'
         '<button type="submit" data-other="Mark read" aria-label="Mark unread: Title">'
         "Mark unread</button></form>"
     ) in state_forms(page, "a")
-    assert f'action="/items/{a}/bookmark?next=/"' in state_forms(page, "a")
+    assert f'action="/items/{a}/bookmark"' in state_forms(page, "a")
     # The other item is as it was.
     assert f'<li class="item" id="item-{id_of("b")}">' in page
 
@@ -2372,11 +2372,11 @@ def test_a_bookmarked_item_says_so_and_the_bookmark_can_be_removed(
 
     assert f'<li class="item bookmarked" id="item-{a}">' in page
     assert (
-        f'<form class="mark-bookmark" method="post" action="/items/{a}/unbookmark?next=/">'
+        f'<form class="mark-bookmark" method="post" action="/items/{a}/unbookmark">'
         '<button type="submit" data-other="Bookmark" aria-label="Remove bookmark: Title">'
         "Remove bookmark</button></form>"
     ) in state_forms(page, "a")
-    assert f'action="/items/{a}/read?next=/"' in state_forms(page, "a")
+    assert f'action="/items/{a}/read"' in state_forms(page, "a")
 
 
 def test_an_item_can_be_both(app: FastAPI, client: Browser) -> None:
@@ -2395,8 +2395,9 @@ def test_the_rows_of_a_cve_lead_back_to_its_page(app: FastAPI, client: Browser) 
 
     assert f'<li class="item read" id="item-{a}">' in page
     forms = state_forms(page, "a")
-    assert f'action="/items/{a}/unread?next=/vulnerabilities/CVE-2026-1000"' in forms
-    assert f'action="/items/{a}/bookmark?next=/vulnerabilities/CVE-2026-1000"' in forms
+    # The form names the CVE, and not an address: the way back is built from the id.
+    assert f'action="/items/{a}/unread?cve=CVE-2026-1000"' in forms
+    assert f'action="/items/{a}/bookmark?cve=CVE-2026-1000"' in forms
 
 
 def test_the_list_of_cves_has_nothing_to_mark(app: FastAPI, client: Browser) -> None:
@@ -2464,7 +2465,7 @@ def test_a_request_from_the_page_of_a_cve_leads_back_there(app: FastAPI, client:
     add_items(app, entry("a", cves=("CVE-2026-1000",)))
     a = id_of("a")
 
-    answer = client.post(f"/items/{a}/read?next=/vulnerabilities/CVE-2026-1000")
+    answer = client.post(f"/items/{a}/read?cve=CVE-2026-1000")
 
     assert answer.status_code == 303
     assert answer.headers["location"] == f"/vulnerabilities/CVE-2026-1000#item-{a}"
@@ -2472,45 +2473,63 @@ def test_a_request_from_the_page_of_a_cve_leads_back_there(app: FastAPI, client:
 
 
 @pytest.mark.parametrize(
-    "target",
+    "query",
     [
-        "https://attacker.example/",
-        "//attacker.example/",
-        "/\\attacker.example/",
-        "/%2F%2Fattacker.example",
-        "attacker.example",
-        "/no-such-page",
-        "/vulnerabilities",
-        "/vulnerabilities/",
-        "/vulnerabilities/CVE-2026-1000/",
-        "/vulnerabilities/cve-2026-1000",
-        "/vulnerabilities/CVE-2026-1000%0d%0aSet-Cookie:%20a=b",
-        "/vulnerabilities/CVE-2026-1000?next=//attacker.example",
-        "/vulnerabilities/CVE-2026-1000%23x",
-        "/vulnerabilities/../",
-        "/?x=1",
-        "/%23",
-        "",
-        "/&next=/vulnerabilities/CVE-2026-1000",
-        # Two pages: which one counts depends on who reads the request, so neither does.
-        "/vulnerabilities/CVE-2026-1000&next=/vulnerabilities/CVE-2026-1000",
-        # An address that does not start at the root would be read against the request's.
-        "CVE-2026-1000",
-        "vulnerabilities/CVE-2026-1000",
+        # Not the id of a CVE, in the one form ids are stored in.
+        "?cve=https://attacker.example/",
+        "?cve=//attacker.example/",
+        "?cve=/%5Cattacker.example/",
+        "?cve=attacker.example",
+        "?cve=/vulnerabilities/CVE-2026-1000",
+        "?cve=/",
+        "?cve=",
+        "?cve=cve-2026-1000",
+        "?cve=CVE-2026-1000/",
+        "?cve=CVE-2026-1000/../..",
+        "?cve=CVE-2026-1000%2F..%2F..%2F%2Fattacker.example",
+        "?cve=CVE-2026-1000%0d%0aSet-Cookie:%20a=b",
+        "?cve=CVE-2026-1000%23x",
+        "?cve=CVE-2026-1000%3Fx=1",
+        "?cve=CVE-2026-1000%20",
+        "?cve=%20CVE-2026-1000",
+        "?cve=CVE-2026-1000,CVE-2026-2000",
+        "?cve=CVE%E2%80%912026%E2%80%911000",
+        # Two ids: which one counts depends on who reads the request, so neither does.
+        "?cve=CVE-2026-1000&cve=CVE-2026-1000",
+        "?cve=CVE-2026-1000&cve=CVE-2026-2000",
+        # A request names no address. One that does is not listened to.
+        "?next=/vulnerabilities/CVE-2026-1000",
+        "?next=https://attacker.example/",
+        "?next=//attacker.example/",
+        "?url=https://attacker.example/&redirect=https://attacker.example/",
     ],
 )
-def test_a_request_leads_only_to_a_page_that_lists_items(
-    target: str, app: FastAPI, client: Browser
+def test_a_request_leads_only_to_today_or_to_the_page_of_a_cve(
+    query: str, app: FastAPI, client: Browser
 ) -> None:
     add_items(app, entry("a", cves=("CVE-2026-1000",)))
     a = id_of("a")
 
-    answer = client.post(f"/items/{a}/read?next={target}")
+    answer = client.post(f"/items/{a}/read{query}")
 
-    # Anywhere else it leads to Today. The item is marked all the same.
+    # Whatever else is said leads to Today. The item is marked all the same.
     assert answer.status_code == 303
     assert answer.headers["location"] == f"/#item-{a}"
     assert marked(app) == {"a": (True, False)}
+
+
+def test_the_way_back_is_built_from_the_id_and_from_nothing_else(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    # An id in the right form, of a CVE that no item names: the way back is a page of the
+    # dashboard all the same, which says that it has no such page.
+    answer = client.post(f"/items/{a}/read?cve=CVE-1999-0001")
+
+    assert answer.headers["location"] == f"/vulnerabilities/CVE-1999-0001#item-{a}"
+    assert client.get("/vulnerabilities/CVE-1999-0001").status_code == 404
 
 
 @pytest.mark.parametrize("change", ["read", "unread", "bookmark", "unbookmark"])
@@ -2589,7 +2608,7 @@ def test_what_a_request_carries_is_not_read(app: FastAPI) -> None:
             return await c.post(
                 f"/items/{a}/read",
                 headers={"sec-fetch-site": "same-origin"},
-                data={"next": "https://attacker.example/", "item": id_of("b")},
+                data={"cve": "CVE-2026-1000", "next": "https://attacker.example/"},
             )
 
     answer = asyncio.run(send())

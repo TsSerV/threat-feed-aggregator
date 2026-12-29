@@ -19,7 +19,7 @@
 <p class="group" id="group-priority">Priority</p>
 <ul class="items" aria-labelledby="group-priority">
 {% for row in priority %}
-{{ item(row, here) }}
+{{ item(row) }}
 {% endfor %}
 </ul>
 {% endif %}
@@ -32,7 +32,7 @@
 <ul class="items">
 {% endif %}
 {% for row in feed %}
-{{ item(row, here) }}
+{{ item(row) }}
 {% endfor %}
 </ul>
 {% endif %}
