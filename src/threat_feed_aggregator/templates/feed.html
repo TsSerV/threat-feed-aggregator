@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% from "_items.html" import item, keys %}
+{% block title %}Feed{% endblock %}
+{% block scripts %}
+<script src="/static/app.js" defer></script>
+{% endblock %}
+{% block main %}
+<h1>Feed</h1>
+{% if notice %}
+<p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{# Sent by reading an address: what is asked for can be linked, and the back button works.
+   A field shows what the address asked for. #}
+<form class="filters" method="get" action="/feed" role="search">
+<p class="field"><label for="q">Search titles and excerpts</label> <input type="search" id="q" name="q" value="{{ asked.query }}" maxlength="100" autocomplete="off"></p>
+<details{% if unfolded %} open{% endif %}>
+<summary>Filters</summary>
+<div class="fields">
+<p class="field"><label for="category">Category</label> <select id="category" name="category">
+<option value="">Any</option>
+{% for category in categories %}
+<option value="{{ category }}"{% if category == asked.category %} selected{% endif %}>{{ category }}</option>
+{% endfor %}
+</select></p>
+<p class="field"><label for="source">Source</label> <select id="source" name="source">
+<option value="">Any</option>
+{% for source in sources %}
+<option value="{{ source }}"{% if source == asked.source %} selected{% endif %}>{{ source }}</option>
+{% endfor %}
+</select></p>
+<p class="field"><label for="tag">Tag</label> <input type="text" id="tag" name="tag" value="{{ asked.tag }}" maxlength="30" autocomplete="off" autocapitalize="off" spellcheck="false"></p>
+</div>
+<div class="fields days">
+<p class="field"><label for="from">From</label> <input type="date" id="from" name="from" value="{{ since }}"></p>
+<p class="field"><label for="to">To</label> <input type="date" id="to" name="to" value="{{ until }}"></p>
+</div>
+<p class="hint">Days are counted in UTC.</p>
+<p class="boxes">
+<label><input type="checkbox" name="stack" value="1"{% if asked.stack %} checked{% endif %}> Matches my stack</label>
+<label><input type="checkbox" name="unread" value="1"{% if asked.unread %} checked{% endif %}> Unread</label>
+<label><input type="checkbox" name="bookmarked" value="1"{% if asked.bookmarked %} checked{% endif %}> Bookmarked</label>
+<label><input type="checkbox" name="low" value="1"{% if asked.low %} checked{% endif %}> Also below the feed threshold</label>
+</p>
+</details>
+<p class="actions"><button type="submit">Show</button>{% if asked.filtered %} <a href="/feed">Clear</a>{% endif %}</p>
+</form>
+{% if rows %}
+<p class="summary">{{ summary }} Links open in a new tab.</p>
+{{ keys(marks=true, search=true) }}
+<ul class="items">
+{% for row in rows %}
+{{ item(row, back) }}
+{% endfor %}
+</ul>
+{% if newer or older %}
+<nav class="pages" aria-label="Pages">
+{% if newer %}
+<a href="{{ newer }}" rel="prev">Newer</a>
+{% endif %}
+<span>{{ position }}</span>
+{% if older %}
+<a href="{{ older }}" rel="next">Older</a>
+{% endif %}
+</nav>
+{% endif %}
+{% else %}
+{# A page without rows says why, and leads on where there is somewhere to go. #}
+<p class="empty">{{ empty }}{% if way_on %} <a href="{{ way_on[1] }}">{{ way_on[0] }}</a>{% endif %}</p>
+{% endif %}
+{% endblock %}

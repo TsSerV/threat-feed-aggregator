@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import signal
@@ -11,19 +12,23 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, quote
 
 import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
 from threat_feed_aggregator import database, epss, nvd, web
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
+from threat_feed_aggregator.logs import configure_logging
 from threat_feed_aggregator.models import Item, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
@@ -35,6 +40,10 @@ from threat_feed_aggregator.store import item_id, newest_row, save_source_state,
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 CERT = Source.model_validate(
     {"id": "cert-example", "adapter": "rss", "url": "https://cert.example/rss", "category": "gov"}
+)
+
+NEWS = Source.model_validate(
+    {"id": "news-site", "adapter": "rss", "url": "https://news.example/rss", "category": "news"}
 )
 
 # The policy of docs/architecture.md, section 9, word for word.
@@ -307,9 +316,11 @@ def test_the_front_page_is_a_complete_html_document(client: Browser) -> None:
     assert "<h1>" in page
 
 
-# Where a form of a page may be sent.
+# Where a form of a page may be sent to mark something. From the Feed view such a form names
+# the view and its filters, each as the view itself writes them.
 MARKS = re.compile(
-    r"/items/[0-9a-f]{64}/(read|unread|bookmark|unbookmark)(\?cve=CVE-[0-9-]+)?"
+    r"/items/[0-9a-f]{64}/(read|unread|bookmark|unbookmark)"
+    r"(\?cve=CVE-[0-9-]+|\?view=feed(&[a-z]+=[A-Za-z0-9%+._~-]+)*)?"
     r"|/today/read\?at=[0-9]+&last=[0-9]+"
 )
 
@@ -333,6 +344,9 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
     record = "https://www.cve.org/CVERecord?id=CVE-2026-1000"
     pages = {
         "/": (True, articles),
+        "/feed": (True, articles),
+        "/feed?q=%3Cscript%3Ealert(4)%3C%2Fscript%3E&low=1": (True, []),
+        "/feed?page=0": (False, []),
         "/vulnerabilities": (True, [*articles[:1], FIRST]),
         "/vulnerabilities/CVE-2026-1000": (True, [*articles[:1], record, FIRST]),
         "/no-such-page": (False, []),
@@ -354,8 +368,11 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
             assert not [name for name in attributes if name.startswith("on")]
             assert (attributes.get("src") or "/static/").startswith("/static/")
             assert "formaction" not in attributes
-            # A form is sent to the dashboard itself, to one of the requests that mark.
-            if "action" in attributes:
+            # A form is sent to the dashboard itself: to one of the requests that mark, or,
+            # to be read, to the Feed view.
+            if attributes.get("action") == "/feed":
+                assert attributes["method"] == "get"
+            elif "action" in attributes:
                 assert MARKS.fullmatch(attributes["action"] or "")
                 assert attributes["method"] == "post"
         # The only addresses on another site are the links to the articles, and the link to
@@ -485,7 +502,13 @@ def test_only_an_https_address_becomes_a_link(app: FastAPI, client: Browser) -> 
 
     page = client.get("/").text
 
-    assert [a["href"] for a in Markup(page).all("a")] == ["#main", "/", "/", "/vulnerabilities"]
+    assert [a["href"] for a in Markup(page).all("a")] == [
+        "#main",
+        "/",
+        "/",
+        "/feed",
+        "/vulnerabilities",
+    ]
     for title in ("Script", "Plain", "Data"):
         assert f'<h2 class="item-title">{title}</h2>' in page
     # Nothing of such an address is shown, not even as the name of a site.
@@ -996,12 +1019,15 @@ def test_the_real_clock_is_used_unless_another_is_given(settings: Settings) -> N
     ("path", "current"),
     [
         ("/", "/"),
+        ("/feed", "/feed"),
+        ("/feed?q=nothing-like-it&page=3", "/feed"),
         ("/vulnerabilities", "/vulnerabilities"),
         ("/vulnerabilities/CVE-2026-1000", "/vulnerabilities"),
         ("/no-such-page", None),
+        ("/feed?page=0", None),
     ],
 )
-def test_every_page_leads_to_both_views_and_marks_the_one_it_belongs_to(
+def test_every_page_leads_to_every_view_and_marks_the_one_it_belongs_to(
     path: str, current: str | None, app: FastAPI, client: Browser
 ) -> None:
     add_items(app, entry(cves=("CVE-2026-1000",)))
@@ -1010,10 +1036,17 @@ def test_every_page_leads_to_both_views_and_marks_the_one_it_belongs_to(
 
     assert '<nav aria-label="Views">' in page
     today = '<li><a href="/"{}>Today</a></li>'
+    feed = '<li><a href="/feed"{}>Feed</a></li>'
     vulnerabilities = '<li><a href="/vulnerabilities"{}>Vulnerabilities</a></li>'
     mark = ' aria-current="page"'
-    assert today.format(mark if current == "/" else "") in page
-    assert vulnerabilities.format(mark if current == "/vulnerabilities" else "") in page
+    # In this order: what to read now, everything, and then the CVEs.
+    assert (
+        today.format(mark if current == "/" else "")
+        + "\n"
+        + feed.format(mark if current == "/feed" else "")
+        + "\n"
+        + vulnerabilities.format(mark if current == "/vulnerabilities" else "")
+    ) in page
     assert page.count("aria-current") == (0 if current is None else 1)
 
 
@@ -1021,7 +1054,12 @@ def test_every_page_leads_to_both_views_and_marks_the_one_it_belongs_to(
 
 
 def shown_tags(page: str) -> list[str]:
-    return re.findall(r'<span class="tag">([^<]*)</span>', page)
+    return re.findall(r'<(?:a|span) class="tag"[^>]*>([^<]*)</(?:a|span)>', page)
+
+
+def tag(name: str) -> str:
+    """A tag as an item row shows it: a link to the Feed view of the items that have it."""
+    return f'<a class="tag" href="/feed?tag={name}">{name}</a>'
 
 
 def test_an_item_shows_its_tags(app: FastAPI, client: Browser) -> None:
@@ -1030,9 +1068,7 @@ def test_an_item_shows_its_tags(app: FastAPI, client: Browser) -> None:
     page = client.get("/").text
 
     assert page.count('<p class="tags">') == 1
-    assert (
-        '<p class="tags"><span class="tag">postmortem</span> <span class="tag">CWE-89</span></p>'
-    ) in page
+    assert f'<p class="tags">{tag("postmortem")} {tag("CWE-89")}</p>' in page
 
 
 def test_an_item_with_many_tags_shows_the_first_and_counts_the_rest(
@@ -1043,7 +1079,7 @@ def test_an_item_with_many_tags_shows_the_first_and_counts_the_rest(
     page = client.get("/").text
 
     assert shown_tags(page) == ["postmortem", "CWE-100", "CWE-101", "CWE-102", "CWE-103"]
-    assert '<span class="tag">CWE-103</span> <span class="chips-more">+5 more</span></p>' in page
+    assert f'{tag("CWE-103")} <span class="chips-more">+5 more</span></p>' in page
 
 
 def test_exactly_as_many_tags_as_fit_are_all_shown(app: FastAPI, client: Browser) -> None:
@@ -1072,7 +1108,7 @@ def test_the_items_on_the_page_of_a_cve_show_their_tags(app: FastAPI, client: Br
 
     page = client.get("/vulnerabilities/CVE-2026-1000").text
 
-    assert '<p class="tags"><span class="tag">postmortem</span></p>' in page
+    assert f'<p class="tags">{tag("postmortem")}</p>' in page
 
 
 def test_the_list_of_cves_shows_no_tags(app: FastAPI, client: Browser) -> None:
@@ -1094,7 +1130,21 @@ def test_a_tag_is_shown_as_text_whatever_it_says(app: FastAPI, client: Browser) 
 
     assert "<script>alert" not in page
     assert "<img" not in page
+    # And it is no link: the Feed view takes no such tag.
     assert '<span class="tag">&lt;script&gt;alert(1)&lt;/script&gt;</span>' in page
+    assert "/feed?tag=" not in page
+
+
+@pytest.mark.parametrize("name", ["CWE 79", "тег", "a" * 31, "cwe_79", ""])
+def test_a_tag_that_the_feed_view_cannot_be_asked_for_is_no_link(
+    name: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(tags=(name, "CWE-79")))
+
+    page = client.get("/").text
+
+    assert f'<span class="tag">{name}</span> {tag("CWE-79")}' in page
+    assert page.count("/feed?tag=") == 1
 
 
 def test_an_item_shows_the_cves_it_names_as_links_to_their_pages(
@@ -2031,8 +2081,8 @@ def test_the_script_is_small_and_talks_to_the_dashboard_alone(client: Browser) -
     # background, so that the page need not be read anew.
     assert script.count("fetch(") == 1
     assert 'fetch(form.action, { method: "POST", redirect: "manual" })' in script
-    for key in ('"j"', '"k"', '"o"', '"m"', '"b"'):
-        assert key in script
+    for key in "jkomb/":
+        assert f'event.key === "{key}"' in script
 
 
 def test_styles_and_scripts_stay_within_the_budget() -> None:
@@ -2049,6 +2099,9 @@ def test_styles_and_scripts_stay_within_the_budget() -> None:
     "path",
     [
         "/",
+        "/feed",
+        "/feed?q=nginx&unread=1",
+        "/feed?page=0",
         "/vulnerabilities",
         "/vulnerabilities/CVE-2026-1000",
         "/vulnerabilities/CVE-2026-9999",
@@ -2079,7 +2132,16 @@ def test_a_refused_request_carries_the_security_headers_too(client: Browser) -> 
 
 @pytest.mark.parametrize(
     "path",
-    ["/", "/vulnerabilities", "/vulnerabilities/CVE-2026-1000", "/health", "/no-such-page"],
+    [
+        "/",
+        "/feed",
+        "/feed?q=nginx",
+        "/feed?page=0",
+        "/vulnerabilities",
+        "/vulnerabilities/CVE-2026-1000",
+        "/health",
+        "/no-such-page",
+    ],
 )
 def test_pages_are_not_kept_by_the_browser_or_anything_in_between(
     path: str, app: FastAPI, client: Browser
@@ -2929,7 +2991,7 @@ def test_an_error_page_does_not_repeat_the_address(client: Browser) -> None:
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
 def test_pages_are_only_read(method: str, client: Browser) -> None:
-    for path in ("/", "/health"):
+    for path in ("/", "/feed", "/feed?unread=1", "/health"):
         response = client.request(method, path)
 
         assert response.status_code == 405
@@ -3085,3 +3147,1016 @@ def test_the_process_serves_pages_and_stops_cleanly_on_sigterm(settings: Setting
     assert {line["role"] for line in lines} == {"web"}
     assert lines[-1]["event"] == "web stopped"
     assert "/health" not in err
+
+
+# The Feed view
+
+
+class Form(HTMLParser):
+    """The form of the Feed view as a page shows it: what it would send if it were sent as it
+    stands, and what each of its lists offers.
+    """
+
+    def __init__(self, page: str) -> None:
+        super().__init__()
+        self.attributes: dict[str, str | None] = {}
+        self.values: dict[str, str] = {}
+        self.options: dict[str, list[str]] = {}
+        # The fields that are named for the reader: by a label for their id, or by the
+        # label they stand in.
+        self.fields: list[str] = []
+        self.labelled: list[str] = []
+        self.inside = False
+        self.select = ""
+        self.label = False
+        self.feed(page)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "form" and attributes.get("class") == "filters":
+            self.inside = True
+            self.attributes = attributes
+        if not self.inside:
+            return
+        name = attributes.get("name") or ""
+        if tag == "label":
+            self.label = True
+            self.labelled.append(attributes.get("for") or "")
+        elif tag == "input" and attributes.get("type") == "checkbox":
+            self.fields.append(name)
+            if self.label:
+                self.labelled.append(name)
+            if "checked" in attributes:
+                self.values[name] = attributes.get("value") or ""
+        elif tag == "input":
+            self.fields.append(attributes.get("id") or "")
+            self.values[name] = attributes.get("value") or ""
+        elif tag == "select":
+            self.fields.append(attributes.get("id") or "")
+            self.select = name
+            self.options[name] = []
+            # Where no option is marked, a browser takes the first, which says "any".
+            self.values[name] = ""
+        elif tag == "option":
+            self.options[self.select].append(attributes.get("value") or "")
+            if "selected" in attributes:
+                self.values[self.select] = attributes.get("value") or ""
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self.inside = False
+        elif tag == "label":
+            self.label = False
+
+
+NOTHING_ASKED = {"q": "", "category": "", "source": "", "tag": "", "from": "", "to": ""}
+
+
+def leads_to(page: str) -> list[str | None]:
+    """Where the links of a page lead, those of its top apart."""
+    return [a["href"] for a in Markup(page.split('<main id="main">')[1]).all("a")]
+
+
+def match_stack(app: FastAPI, *item_paths: str) -> None:
+    """Say that stored items match the stack, as the worker would."""
+    urls = [f"https://news.example/{item_path}" for item_path in item_paths]
+    with app.state.engine.begin() as connection:
+        connection.execute(update(Item).where(Item.url.in_(urls)).values(stack=True))
+
+
+def pager(page: str) -> tuple[str | None, str, str | None]:
+    """The way to the newer page, where the page stands, and the way to the older one."""
+    block = re.search(r'<nav class="pages" aria-label="Pages">(.*?)</nav>', page, re.DOTALL)
+    assert block is not None
+    links = {a["rel"]: a["href"] for a in Markup(block[1]).all("a")}
+    position = re.search(r"<span>([^<]*)</span>", block[1])
+    assert position is not None
+    return links.get("prev"), position[1], links.get("next")
+
+
+def summary(page: str) -> str:
+    found = re.search(r'<p class="summary">([^<]*)</p>', page)
+    assert found is not None
+    return unescape(found[1])
+
+
+def empty(page: str) -> str:
+    """What a page without rows says in their place, with its links as text."""
+    found = re.search(r'<p class="empty">(.*?)</p>', page)
+    assert found is not None
+    return unescape(re.sub(r"<[^>]+>", "", found[1]))
+
+
+def test_the_feed_view_is_a_complete_page(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    response = client.get("/feed")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/html; charset=utf-8"
+    page = response.text
+    assert "<title>Feed - Threat Feed Aggregator</title>" in page
+    assert "<h1>Feed</h1>" in page
+    assert '<script src="/static/app.js" defer></script>' in page
+    assert paths(page) == ["a"]
+
+
+def test_the_feed_lists_items_however_old_newest_first(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("month", minutes_ago=60 * 24 * 30),
+        entry("hour", minutes_ago=60),
+        entry("year", minutes_ago=60 * 24 * 400),
+        entry("week", minutes_ago=60 * 24 * 7),
+    )
+
+    page = client.get("/feed").text
+
+    assert paths(page) == ["hour", "week", "month", "year"]
+    assert summary(page) == "4 items. Links open in a new tab."
+    assert ">400 d ago</time>" in page
+
+
+def test_the_score_of_an_item_does_not_move_it_in_the_feed(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app, entry("a", minutes_ago=30), entry("b", minutes_ago=20), entry("c", minutes_ago=10)
+    )
+    rank(app, "a", 90, "priority", "official source")
+    rank(app, "b", 40, "feed")
+
+    page = client.get("/feed").text
+
+    # One list in the order of time, without the groups of Today.
+    assert paths(page) == ["c", "b", "a"]
+    assert 'class="group"' not in page
+    assert page.count('<ul class="items">') == 1
+
+
+def test_one_item_is_said_in_the_singular(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    assert summary(client.get("/feed").text) == "1 item. Links open in a new tab."
+
+
+def test_a_row_of_the_feed_shows_what_a_row_of_today_shows(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry(
+            "a",
+            title="A flaw in Example Server",
+            excerpt="Patch now.",
+            cves=("CVE-2026-1000", "CVE-2026-2000"),
+            tags=("CWE-79",),
+            minutes_ago=60 * 24 * 3,
+        ),
+    )
+    rank(app, "a", 80, "priority", "stack: Example Server (title)", "official source")
+    in_kev(app, 2000)
+    mark(app, "a", read=True, bookmarked=True)
+    a = id_of("a")
+
+    feed = client.get("/feed").text
+
+    row = feed.split(f'id="item-{a}"')[1].split("</li>")[0]
+    assert f'<li class="item read bookmarked" id="item-{a}">' in feed
+    assert '<a href="https://news.example/a" target="_blank" rel="noopener noreferrer">' in row
+    assert "cert-example · gov · <time" in row
+    assert ">3 d ago</time>" in row
+    assert '<p class="item-excerpt">Patch now.</p>' in row
+    assert '<span class="score">Score 80</span>' in row
+    assert '<span class="reason">stack: Example Server (title)</span>' in row
+    assert tag("CWE-79") in row
+    # The exploited one first, as everywhere.
+    assert row.index("CVE-2026-2000") < row.index("CVE-2026-1000")
+    assert '<span class="chip-mark">KEV</span>' in row
+    assert ">Mark unread</button>" in row
+    assert ">Remove bookmark</button>" in row
+
+
+def test_everything_from_a_feed_is_text_in_the_feed_view_too(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry(
+            "a",
+            title="<script>alert(1)</script>",
+            excerpt='"><img src=x onerror=alert(2)>',
+            tags=("<b>",),
+        ),
+    )
+    rank(app, "a", 5, "feed", "<script>alert(3)</script>")
+
+    page = client.get("/feed").text
+
+    assert "<script>alert" not in page
+    assert "<img" not in page
+    assert "<b>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+
+
+def test_every_item_of_a_story_has_a_row_of_its_own_in_the_feed(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        entry("first", cves=("CVE-2026-1000",), minutes_ago=30),
+        entry("second", cves=("CVE-2026-1000",), minutes_ago=20),
+        entry("third", cves=("CVE-2026-1000",), minutes_ago=10),
+    )
+    cluster(app, id_of("first"), "first", "second", "third")
+    rank(app, "first", 90, "priority")
+
+    page = client.get("/feed").text
+
+    # The filters pick items, so a row is an item: an unread one is never out of sight
+    # under a read one.
+    assert paths(page) == ["third", "second", "first"]
+    assert also(page) == []
+    assert paths(client.get("/").text) == ["first"]
+
+
+# What scores too low
+
+
+def test_an_item_below_the_threshold_is_left_out_of_the_feed_and_counted(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app, entry("a", minutes_ago=10), entry("b", minutes_ago=20), entry("c", minutes_ago=30)
+    )
+    rank(app, "b", -80, "stored", "muted: webinar")
+
+    page = client.get("/feed").text
+
+    assert paths(page) == ["a", "c"]
+    assert summary(page) == (
+        "2 items. 1 more is below the feed threshold. Links open in a new tab."
+    )
+
+
+def test_several_items_below_the_threshold_are_said_in_the_plural(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"), entry("b"), entry("c"))
+    rank(app, "b", 0, "stored")
+    rank(app, "c", 0, "stored")
+
+    assert summary(client.get("/feed").text) == (
+        "1 item. 2 more are below the feed threshold. Links open in a new tab."
+    )
+
+
+def test_the_items_below_the_threshold_can_be_asked_for(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app, entry("a", minutes_ago=10), entry("b", minutes_ago=20), entry("c", minutes_ago=30)
+    )
+    rank(app, "b", -80, "stored", "muted: webinar")
+
+    page = client.get("/feed?low=1").text
+
+    assert paths(page) == ["a", "b", "c"]
+    assert summary(page) == "3 items. Links open in a new tab."
+    # The row says what it is, and why it scores as it does.
+    assert page.count("</time> · below the feed threshold</p>") == 1
+    row = page.split(f'id="item-{id_of("b")}"')[1].split("</li>")[0]
+    assert "</time> · below the feed threshold</p>" in row
+    assert '<span class="score">Score -80</span> <span class="reason">muted: webinar</span>' in row
+
+
+def test_no_other_page_lists_an_item_below_the_threshold_without_saying_so(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)), entry("b", cves=("CVE-2026-1000",)))
+    rank(app, "b", 0, "stored")
+
+    today = client.get("/").text
+    of_the_cve = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert paths(today) == ["a"]
+    assert "below the feed threshold" not in today
+    # The page of a CVE has every item that names it, and says which of them scores too low.
+    assert sorted(paths(of_the_cve)) == ["a", "b"]
+    assert of_the_cve.count("</time> · below the feed threshold</p>") == 1
+
+
+# The filters
+
+
+def a_feed(app: FastAPI) -> None:
+    """Four items that differ in everything the Feed view can be asked for."""
+    add_items(
+        app,
+        entry("gov-tagged", title="Vault flaw", minutes_ago=60, tags=("CWE-79",)),
+        entry("gov-old", title="Old advisory", minutes_ago=60 * 24 * 20),
+    )
+    add_items(
+        app,
+        entry("news-stack", title="NGINX update", excerpt="Patch now", minutes_ago=120),
+        entry("news-low", title="Webinar", minutes_ago=180),
+        source=NEWS,
+    )
+    rank(app, "news-low", -80, "stored")
+    match_stack(app, "news-stack")
+    mark(app, "gov-tagged", read=True)
+    mark(app, "gov-old", bookmarked=True)
+
+
+@pytest.mark.parametrize(
+    ("query", "shown"),
+    [
+        ("", ["gov-tagged", "news-stack", "gov-old"]),
+        ("category=news", ["news-stack"]),
+        ("category=gov", ["gov-tagged", "gov-old"]),
+        ("source=cert-example", ["gov-tagged", "gov-old"]),
+        ("source=news-site", ["news-stack"]),
+        ("tag=CWE-79", ["gov-tagged"]),
+        ("tag=cwe-79", ["gov-tagged"]),
+        ("stack=1", ["news-stack"]),
+        ("unread=1", ["news-stack", "gov-old"]),
+        ("bookmarked=1", ["gov-old"]),
+        ("low=1", ["gov-tagged", "news-stack", "news-low", "gov-old"]),
+        ("q=PATCH", ["news-stack"]),
+        ("q=flaw+vault", ["gov-tagged"]),
+        ("q=%20%20nginx%20%20", ["news-stack"]),
+        # NOW is noon of 18 December 2026, in UTC.
+        ("from=2026-12-18", ["gov-tagged", "news-stack"]),
+        ("to=2026-12-17", ["gov-old"]),
+        ("from=2026-11-28&to=2026-11-28", ["gov-old"]),
+        ("from=2026-11-29&to=2026-12-17", []),
+        ("category=gov&unread=1", ["gov-old"]),
+        ("low=1&q=webinar&source=news-site", ["news-low"]),
+        # The form sends its empty fields too.
+        ("q=&category=&source=&tag=&from=&to=", ["gov-tagged", "news-stack", "gov-old"]),
+        ("q=&category=news&source=&tag=&from=&to=&unread=1", ["news-stack"]),
+        # A name that is no filter is not read.
+        ("utm_source=newsletter&category=news&cve=CVE-2026-1", ["news-stack"]),
+    ],
+)
+def test_the_address_says_what_the_feed_shows(
+    query: str, shown: list[str], app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    response = client.get(f"/feed?{query}")
+
+    assert response.status_code == 200
+    assert paths(response.text) == shown
+
+
+def test_the_form_asks_the_feed_view_itself_and_names_every_field(
+    app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    page = client.get("/feed").text
+    form = Form(page)
+
+    # Sent by reading an address, so that what is asked for can be linked and gone back to.
+    assert '<form class="filters" method="get" action="/feed" role="search">' in page
+    assert form.attributes == {
+        "class": "filters",
+        "method": "get",
+        "action": "/feed",
+        "role": "search",
+    }
+    assert form.fields == [
+        "q", "category", "source", "tag", "from", "to", "stack", "unread", "bookmarked", "low"
+    ]  # fmt: skip
+    # Each has a label of its own.
+    assert sorted(form.fields) == sorted(name for name in form.labelled if name)
+    assert '<button type="submit">Show</button>' in page
+
+
+def test_a_form_that_was_not_filled_in_asks_for_nothing(app: FastAPI, client: Browser) -> None:
+    a_feed(app)
+
+    page = client.get("/feed").text
+
+    assert Form(page).values == NOTHING_ASKED
+    # The filters are folded away, and there is nothing to clear.
+    assert "<details>" in page
+    assert "<details open>" not in page
+    assert ">Clear</a>" not in page
+
+
+def test_the_form_shows_what_the_address_asks_for(app: FastAPI, client: Browser) -> None:
+    a_feed(app)
+
+    page = client.get(
+        "/feed?q=NGINX++update&category=news&source=news-site&tag=cwe-79"
+        "&from=2026-12-01&to=2026-12-18&stack=1&unread=1&bookmarked=1&low=1&page=1"
+    ).text
+
+    assert Form(page).values == {
+        "q": "NGINX update",
+        "category": "news",
+        "source": "news-site",
+        "tag": "cwe-79",
+        "from": "2026-12-01",
+        "to": "2026-12-18",
+        "stack": "1",
+        "unread": "1",
+        "bookmarked": "1",
+        "low": "1",
+    }
+    assert "<details open>" in page
+    assert '<a href="/feed">Clear</a>' in page
+
+
+@pytest.mark.parametrize(
+    ("query", "open_"),
+    [
+        ("q=nginx", False),
+        ("page=1", False),
+        # Another page of the whole feed, or of a search, is no filter.
+        ("page=2", False),
+        ("q=nginx&page=3", False),
+        ("category=news", True),
+        ("source=news-site", True),
+        ("tag=CWE-79", True),
+        ("from=2026-12-01", True),
+        ("to=2026-12-01", True),
+        ("stack=1", True),
+        ("unread=1", True),
+        ("bookmarked=1", True),
+        ("low=1", True),
+        ("q=nginx&unread=1", True),
+    ],
+)
+def test_the_filters_are_unfolded_where_one_of_them_is_set(
+    query: str, open_: bool, app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    page = client.get(f"/feed?{query}").text
+
+    assert ("<details open>" in page) is open_
+    assert ("<details>" in page) is not open_
+    # A search alone is a filter too: there is something to clear.
+    assert ('<a href="/feed">Clear</a>' in page) is (query not in ("page=1", "page=2"))
+
+
+@pytest.mark.parametrize("box", ["stack", "unread", "bookmarked", "low"])
+def test_a_box_that_was_ticked_is_shown_ticked_and_no_other(
+    box: str, app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    page = client.get(f"/feed?{box}=1").text
+
+    assert Form(page).values == {**NOTHING_ASKED, box: "1"}
+
+
+def test_the_search_field_takes_as_much_as_the_view_reads(app: FastAPI, client: Browser) -> None:
+    page = client.get("/feed?q=nginx").text
+
+    assert (
+        '<input type="search" id="q" name="q" value="nginx" maxlength="100" autocomplete="off">'
+    ) in page
+    assert client.get("/feed?q=" + "a" * 100).status_code == 200
+    assert client.get("/feed?q=" + "a" * 101).status_code == 400
+    assert ' id="tag" name="tag" value="" maxlength="30"' in page
+    assert client.get("/feed?tag=" + "a" * 30).status_code == 200
+    assert client.get("/feed?tag=" + "a" * 31).status_code == 400
+
+
+def test_what_was_searched_for_is_shown_as_text(app: FastAPI, client: Browser) -> None:
+    hostile = '"><script>alert(1)</script><img src=x onerror=alert(2)>'
+
+    page = client.get("/feed?q=" + quote(hostile)).text
+
+    assert "<script>alert" not in page
+    assert "<img" not in page
+    assert Form(page).values["q"] == hostile
+
+
+def test_the_lists_offer_the_categories_and_the_sources_that_items_have(
+    app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    form = Form(client.get("/feed").text)
+
+    # "Any" first, and then each once, in the order of the alphabet.
+    assert form.options == {
+        "category": ["", "gov", "news"],
+        "source": ["", "cert-example", "news-site"],
+    }
+
+
+def test_a_list_also_offers_what_was_asked_for_and_no_item_has(
+    app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    page = client.get("/feed?category=vendor&source=a-source-that-is-gone").text
+    form = Form(page)
+
+    # Or the list would show "any" while the view shows nothing.
+    assert form.options == {
+        "category": ["", "gov", "news", "vendor"],
+        "source": ["", "a-source-that-is-gone", "cert-example", "news-site"],
+    }
+    assert (form.values["category"], form.values["source"]) == ("vendor", "a-source-that-is-gone")
+    assert paths(page) == []
+
+
+def test_before_anything_is_stored_the_lists_offer_nothing(client: Browser) -> None:
+    form = Form(client.get("/feed").text)
+
+    assert form.options == {"category": [""], "source": [""]}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "page=0",
+        "page=-1",
+        "page=two",
+        "page=1000000",
+        "category=nope",
+        "category=vuln-data",
+        "source=UPPER",
+        "source=a_b",
+        "source=" + "a" * 65,
+        "tag=%3Cb%3E",
+        "tag=CWE%2079",
+        "from=2026-13-01",
+        "from=18.12.2026",
+        "to=yesterday",
+        "to=2026-12-18T12:00",
+        "stack=yes",
+        "unread=0",
+        "bookmarked=true",
+        "low=on",
+        "q=" + "a" * 101,
+        # A name twice: which value counts depends on who reads the address.
+        "page=1&page=2",
+        "q=a&q=b",
+        "category=news&category=news",
+        "unread=1&unread=1",
+        # One mistake is enough, wherever it stands.
+        "category=news&q=nginx&page=x",
+    ],
+)
+def test_an_address_that_asks_for_what_the_view_does_not_have_is_refused(
+    query: str, app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    answer = client.get(f"/feed?{query}")
+
+    assert answer.status_code == 400
+    assert answer.headers["content-type"] == "text/html; charset=utf-8"
+    assert "<title>Bad request - Threat Feed Aggregator</title>" in answer.text
+    assert "This address asks for something that the dashboard does not have." in answer.text
+    assert paths(answer.text) == []
+    assert 'class="filters"' not in answer.text
+
+
+def test_a_refused_address_is_not_repeated(client: Browser) -> None:
+    answer = client.get("/feed?page=%3Cscript%3Ealert(1)%3C/script%3E&tag=%3Cimg%20onerror=x%3E")
+
+    assert answer.status_code == 400
+    assert "alert" not in answer.text
+    assert "onerror" not in answer.text
+
+
+def test_a_refused_address_asks_nothing_of_the_database() -> None:
+    # Without a migrated database a page fails. A refusal does not get that far.
+    app = web.create_app(load_settings())
+    try:
+        client = Browser(app, show_errors_as_pages=True)
+        assert client.get("/feed").status_code == 500
+        assert client.get("/feed?page=0").status_code == 400
+    finally:
+        app.state.engine.dispose()
+
+
+def test_a_search_that_fails_does_not_reach_the_log(capsys: pytest.CaptureFixture[str]) -> None:
+    # Without a migrated database the search fails. The server logs the error, and the
+    # error says what failed without what was searched for.
+    settings = load_settings()
+    configure_logging(settings, "web")
+    app = web.create_app(settings)
+    # Named here, and not in the line that fails: a traceback quotes that line.
+    address = "/feed?q=what-was-searched-for&tag=a-tag-asked-for"
+    try:
+        with pytest.raises(OperationalError) as failure:
+            Browser(app).get(address)
+        logging.getLogger("uvicorn.error").error(
+            "Exception in ASGI application", exc_info=failure.value
+        )
+    finally:
+        app.state.engine.dispose()
+
+    logged = capsys.readouterr().err
+    assert "no such table: items" in logged
+    assert "what-was-searched-for" not in logged
+    assert "a-tag-asked-for" not in logged
+
+
+# Pages
+
+
+def many(app: FastAPI, number: int, source: Source = CERT) -> None:
+    """Store that many items, called by their age in minutes."""
+    add_items(app, *(entry(str(age), minutes_ago=age) for age in range(number)), source=source)
+
+
+def test_a_long_feed_comes_in_pages_of_fifty(app: FastAPI, client: Browser) -> None:
+    many(app, 120)
+
+    first = client.get("/feed").text
+    second = client.get("/feed?page=2").text
+    third = client.get("/feed?page=3").text
+
+    assert paths(first) == [str(age) for age in range(50)]
+    assert paths(second) == [str(age) for age in range(50, 100)]
+    assert paths(third) == [str(age) for age in range(100, 120)]
+    assert summary(first) == "Items 1 to 50 of 120. Links open in a new tab."
+    assert summary(second) == "Items 51 to 100 of 120. Links open in a new tab."
+    assert summary(third) == "Items 101 to 120 of 120. Links open in a new tab."
+    assert pager(first) == (None, "Page 1 of 3", "/feed?page=2")
+    # The first page is the address without a page.
+    assert pager(second) == ("/feed", "Page 2 of 3", "/feed?page=3")
+    assert pager(third) == ("/feed?page=2", "Page 3 of 3", None)
+
+
+def test_a_feed_of_one_page_has_no_other_to_lead_to(app: FastAPI, client: Browser) -> None:
+    many(app, 50)
+
+    page = client.get("/feed").text
+
+    assert len(paths(page)) == 50
+    assert summary(page) == "50 items. Links open in a new tab."
+    assert 'class="pages"' not in page
+
+
+def test_one_item_more_makes_a_second_page(app: FastAPI, client: Browser) -> None:
+    many(app, 51)
+
+    first = client.get("/feed").text
+    second = client.get("/feed?page=2").text
+
+    assert pager(first) == (None, "Page 1 of 2", "/feed?page=2")
+    assert paths(second) == ["50"]
+    assert summary(second) == "Item 51 of 51. Links open in a new tab."
+    assert pager(second) == ("/feed", "Page 2 of 2", None)
+
+
+def test_the_other_pages_of_a_view_keep_what_it_was_asked_for(
+    app: FastAPI, client: Browser
+) -> None:
+    many(app, 120)
+    add_items(app, entry("other", minutes_ago=1), source=NEWS)
+    rank(app, "7", 0, "stored")
+
+    asked = "q=TITLE++excerpt&category=gov&source=cert-example&from=2026-12-01&unread=1&low=1"
+    page = client.get(f"/feed?{asked}&page=2").text
+
+    kept = "q=TITLE+excerpt&category=gov&source=cert-example&from=2026-12-01&unread=1&low=1"
+    assert pager(page) == (f"/feed?{kept}", "Page 2 of 3", f"/feed?{kept}&page=3")
+    assert paths(page) == [str(age) for age in range(50, 100)]
+
+
+def test_what_is_below_the_threshold_is_counted_on_every_page(
+    app: FastAPI, client: Browser
+) -> None:
+    many(app, 60)
+    rank(app, "3", 0, "stored")
+    rank(app, "55", 0, "stored")
+
+    second = client.get("/feed?page=2").text
+
+    assert summary(second) == (
+        "Items 51 to 58 of 58. 2 more are below the feed threshold. Links open in a new tab."
+    )
+
+
+def test_a_page_past_the_end_says_so_and_leads_to_the_first(app: FastAPI, client: Browser) -> None:
+    many(app, 60)
+
+    response = client.get("/feed?category=gov&page=3")
+    page = response.text
+
+    assert response.status_code == 200
+    assert paths(page) == []
+    assert empty(page) == "This page is past the end of the list. First page"
+    assert '<a href="/feed?category=gov">First page</a>' in page
+    assert 'class="pages"' not in page
+    # The form keeps what was asked for.
+    assert Form(page).values == {**NOTHING_ASKED, "category": "gov"}
+
+
+def test_a_link_to_another_page_writes_a_search_so_that_it_stays_one_value(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(
+        app,
+        *(entry(str(age), title="a&page=9 #x <b> Фішинг", minutes_ago=age) for age in range(60)),
+    )
+
+    page = client.get("/feed?q=" + quote("a&page=9 #x <b> фішинг")).text
+
+    _newer, position, older = pager(page)
+    assert position == "Page 1 of 2"
+    assert older is not None
+    assert dict(parse_qsl(older.partition("?")[2])) == {"q": "a&page=9 #x <b> фішинг", "page": "2"}
+    assert "<b>" not in page
+    assert paths(client.get(older).text) == [str(age) for age in range(50, 60)]
+
+
+# A feed without rows
+
+
+def test_before_the_first_poll_the_feed_view_says_what_to_expect(client: Browser) -> None:
+    page = client.get("/feed").text
+
+    assert empty(page) == (
+        "No source has been read yet. The worker reads the sources soon after it starts."
+    )
+    assert 'class="summary"' not in page
+    assert 'class="items"' not in page
+    # The form is there all the same.
+    assert Form(page).values == NOTHING_ASKED
+
+
+def test_a_feed_without_items_says_so(app: FastAPI, client: Browser) -> None:
+    sources_read(app)
+
+    assert empty(client.get("/feed").text) == "No items are stored."
+    # Whatever is asked for: that nothing is stored is why nothing matches.
+    assert empty(client.get("/feed?q=nginx&low=1").text) == "No items are stored."
+
+
+def test_a_feed_whose_items_all_score_too_low_says_so(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b"))
+    rank(app, "a", 0, "stored")
+    rank(app, "b", 0, "stored")
+
+    page = client.get("/feed").text
+
+    assert empty(page) == (
+        "Nothing above the feed threshold: 2 items score too low to be shown. Show them"
+    )
+    # The page is no dead end: it leads to the view that shows them.
+    assert '<a href="/feed?low=1">Show them</a>' in page
+    assert sorted(paths(client.get("/feed?low=1").text)) == ["a", "b"]
+
+
+def test_filters_that_nothing_matches_say_so(app: FastAPI, client: Browser) -> None:
+    a_feed(app)
+
+    page = client.get("/feed?q=kubernetes").text
+
+    assert paths(page) == []
+    assert empty(page) == "No item matches."
+    assert 'class="summary"' not in page
+    # Nothing to lead to but the whole feed.
+    assert leads_to(page) == ["/feed"]
+    assert '<a href="/feed">Clear</a>' in page
+
+
+def test_filters_that_only_items_below_the_threshold_match_say_so(
+    app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    page = client.get("/feed?q=webinar&source=news-site&page=4").text
+
+    assert empty(page) == (
+        "Nothing above the feed threshold matches: 1 item scores too low to be shown. Show them"
+    )
+    # With what was asked for, from its first page.
+    assert leads_to(page) == ["/feed", "/feed?q=webinar&source=news-site&low=1"]
+    assert paths(client.get("/feed?q=webinar&source=news-site&low=1").text) == ["news-low"]
+
+
+def test_a_range_that_ends_before_it_starts_says_so(app: FastAPI, client: Browser) -> None:
+    a_feed(app)
+
+    page = client.get("/feed?from=2026-12-18&to=2026-12-01").text
+
+    assert paths(page) == []
+    assert empty(page) == "The range ends before it starts."
+    assert leads_to(page) == ["/feed"]
+    assert Form(page).values == {**NOTHING_ASKED, "from": "2026-12-18", "to": "2026-12-01"}
+
+
+def test_one_day_without_items_is_no_range_that_ends_before_it_starts(
+    app: FastAPI, client: Browser
+) -> None:
+    a_feed(app)
+
+    page = client.get("/feed?from=2026-12-01&to=2026-12-01").text
+
+    assert empty(page) == "No item matches."
+
+
+def test_before_the_first_poll_a_filtered_view_says_what_to_expect_too(client: Browser) -> None:
+    # That no source was read is why nothing matches, whatever was asked for.
+    page = client.get("/feed?q=nginx&unread=1").text
+
+    assert empty(page) == (
+        "No source has been read yet. The worker reads the sources soon after it starts."
+    )
+
+
+def test_stale_data_is_pointed_out_in_the_feed_view_too(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+    sources_read(app, hours_ago=30)
+
+    page = client.get("/feed").text
+
+    assert (
+        '<p class="notice" role="status">No source has been read for 30 hours. '
+        "Check that the worker is running.</p>"
+    ) in page
+    assert paths(page) == ["a"]
+
+
+def test_the_feed_view_says_that_days_are_counted_in_utc(client: Browser) -> None:
+    assert "Days are counted in UTC." in client.get("/feed").text
+
+
+# Marking from the Feed view
+
+
+def test_the_rows_of_the_feed_lead_back_to_the_view_as_it_was_asked_for(
+    app: FastAPI, client: Browser
+) -> None:
+    many(app, 60)
+    a = id_of("55")
+
+    plain = client.get("/feed").text
+    asked = client.get("/feed?q=TITLE++excerpt&unread=1&category=gov&page=2").text
+
+    # The form names the view and what it was asked for, and not an address.
+    assert [form["action"] for form in Markup(state_forms(plain, "5")).all("form")] == [
+        f"/items/{id_of('5')}/read?view=feed",
+        f"/items/{id_of('5')}/bookmark?view=feed",
+    ]
+    back = "view=feed&q=TITLE+excerpt&category=gov&unread=1&page=2"
+    assert [form["action"] for form in Markup(state_forms(asked, "55")).all("form")] == [
+        f"/items/{a}/read?{back}",
+        f"/items/{a}/bookmark?{back}",
+    ]
+
+
+def test_a_request_from_the_feed_view_leads_back_to_it(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    plain = client.post(f"/items/{a}/read?view=feed")
+    asked = client.post(
+        f"/items/{a}/bookmark?view=feed&q=nginx+ingress&category=gov&unread=1&page=2"
+    )
+
+    assert plain.status_code == asked.status_code == 303
+    assert plain.headers["location"] == f"/feed#item-{a}"
+    assert asked.headers["location"] == (
+        f"/feed?q=nginx+ingress&category=gov&unread=1&page=2#item-{a}"
+    )
+    assert marked(app) == {"a": (True, True)}
+
+
+def test_the_way_back_to_the_feed_view_is_written_anew(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    answer = client.post(
+        f"/items/{a}/read?page=2&unread=1&next=https://attacker.example/&view=feed"
+        "&category=gov&q=%20a%20%20b%20&x=//attacker.example&source=&cve=CVE-2026-1000"
+    )
+
+    # From what was read, in the order the view writes it: a name that is no filter is not
+    # in it, and neither is a value as it was sent.
+    assert answer.headers["location"] == f"/feed?q=a+b&category=gov&unread=1&page=2#item-{a}"
+    assert marked(app) == {"a": (True, False)}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "view=feed&q=//attacker.example/",
+        "view=feed&q=https://attacker.example/%5C%0d%0aSet-Cookie:%20a=b",
+        "view=feed&q=%23x%3Fy%26view%3Dtoday",
+        "view=feed&tag=a&q=%2F%2F%5C%5C",
+    ],
+)
+def test_what_was_searched_for_cannot_lead_anywhere_else(
+    query: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    location = client.post(f"/items/{a}/read?{query}").headers["location"]
+
+    # One path of the dashboard, then the filters as values, then the row.
+    assert location.startswith("/feed?")
+    assert location.endswith(f"#item-{a}")
+    written = location.removeprefix("/feed?").removesuffix(f"#item-{a}")
+    assert set(written) <= set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%+=&-._~"
+    )
+    assert client.get(location.partition("#")[0]).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "view=feed&page=0",
+        "view=feed&category=nope",
+        "view=feed&source=//attacker.example",
+        "view=feed&tag=%3Cscript%3E",
+        "view=feed&from=tomorrow",
+        "view=feed&unread=yes",
+        "view=feed&q=" + "a" * 101,
+        "view=feed&category=news&category=gov",
+    ],
+)
+def test_a_way_back_that_the_feed_view_would_refuse_is_the_plain_view(
+    query: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    answer = client.post(f"/items/{a}/read?{query}")
+
+    # The item is marked all the same: the way back is not what the request is for.
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"/feed#item-{a}"
+    assert marked(app) == {"a": (True, False)}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "view=today&category=news",
+        "view=FEED&category=news",
+        "view=feed%20&category=news",
+        "view=/feed&category=news",
+        "view=&category=news",
+        "view=feed&view=feed&category=news",
+        "view=feed&view=today",
+        "category=news&page=2",
+    ],
+)
+def test_only_the_feed_view_by_its_name_is_led_back_to(
+    query: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    answer = client.post(f"/items/{a}/read?{query}")
+
+    assert answer.headers["location"] == f"/#item-{a}"
+
+
+def test_the_view_that_a_request_names_counts_before_a_cve(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)))
+    a = id_of("a")
+
+    answer = client.post(f"/items/{a}/read?view=feed&cve=CVE-2026-1000")
+
+    assert answer.headers["location"] == f"/feed#item-{a}"
+
+
+def test_an_item_marked_from_the_feed_view_is_shown_as_marked_there(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"), entry("b"))
+    a = id_of("a")
+
+    location = client.post(f"/items/{a}/read?view=feed").headers["location"]
+    page = client.get(location.partition("#")[0]).text
+
+    assert f'<li class="item read" id="item-{a}">' in page
+    assert f'<li class="item" id="item-{id_of("b")}">' in page
+    # And it is gone from the unread ones.
+    assert len(paths(client.get("/feed?unread=1").text)) == 1
+
+
+# The keys of the Feed view
+
+
+def test_the_feed_view_offers_its_keys_and_one_for_the_search(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry())
+
+    page = client.get("/feed").text
+
+    assert (
+        '<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, '
+        "<kbd>o</kbd> open, <kbd>m</kbd> read or unread, <kbd>b</kbd> bookmark, "
+        "<kbd>/</kbd> search.</p>"
+    ) in page
+
+
+def test_the_key_for_the_search_goes_to_the_field_of_the_page(client: Browser) -> None:
+    script = client.get("/static/app.js").text
+
+    assert 'document.getElementById("q")' in script
+    assert '<input type="search" id="q"' in client.get("/feed").text

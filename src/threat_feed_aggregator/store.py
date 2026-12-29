@@ -9,12 +9,23 @@ neither does a CVE that only the later copy names.
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, time
 from typing import Any
 
-from sqlalchemy import ColumnElement, Connection, Integer, Row, func, literal_column, select
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    Integer,
+    Row,
+    exists,
+    func,
+    literal_column,
+    select,
+)
 from sqlalchemy.dialects.sqlite import insert
 
+from threat_feed_aggregator import search
+from threat_feed_aggregator.filters import Filters
 from threat_feed_aggregator.models import Item, ItemCve, ItemState, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.scoring import PRIORITY, STORED
@@ -200,6 +211,99 @@ def load_day(connection: Connection, moment: datetime, *, limit: int, others: in
         unread=unread,
         # Read in the transaction of the rows above, so it is the newest item they knew of.
         last=newest_row(connection),
+    )
+
+
+@dataclass(frozen=True)
+class Feed:
+    """One page of the items that the Feed view was asked for."""
+
+    # Newest first.
+    items: list[Item]
+    # How many items there are on all its pages.
+    total: int
+    # How many more it was asked for that are stored only, and so not among them. None
+    # where it was asked for those too.
+    below: int
+
+
+def load_feed(connection: Connection, asked: Filters, *, limit: int) -> Feed:
+    """A page of the items that the filters leave, newest first, and how many there are.
+
+    `limit` is the size of a page. Each item is a row of its own, in a cluster or not: the
+    filters pick items. An item that is stored only is left out and counted, unless the
+    filters ask for those too.
+    """
+    chosen = _chosen(asked)
+    below_threshold = Item.band == STORED
+    shown, hidden = connection.execute(
+        select(func.count().filter(~below_threshold), func.count().filter(below_threshold)).where(
+            *chosen
+        )
+    ).one()
+    total = shown + hidden if asked.low else shown
+    first = (asked.page - 1) * limit
+    items: list[Item] = []
+    # Where the count says that the page is empty, its rows are not asked for: a search
+    # that finds nothing would read through every item a second time.
+    if first < total:
+        if not asked.low:
+            chosen.append(~below_threshold)
+        # The id settles the order of items published at the same moment.
+        newest_first = select(Item).where(*chosen).order_by(Item.published_at.desc(), Item.id)
+        rows = connection.execute(newest_first.limit(limit).offset(first))
+        items = [Item(**row._mapping) for row in rows]
+    return Feed(items=items, total=total, below=0 if asked.low else hidden)
+
+
+def _chosen(asked: Filters) -> list[ColumnElement[bool]]:
+    """What the filters ask of an item, the band apart. Every value is bound."""
+    chosen: list[ColumnElement[bool]] = []
+    # A day is one of UTC, from its first moment to its last. The times of items are kept
+    # to the microsecond, so the last moment of a day is the last one that can be stored.
+    if asked.since is not None:
+        chosen.append(Item.published_at >= datetime.combine(asked.since, time.min, UTC))
+    if asked.until is not None:
+        chosen.append(Item.published_at <= datetime.combine(asked.until, time.max, UTC))
+    if asked.category:
+        chosen.append(Item.category == asked.category)
+    if asked.source:
+        chosen.append(Item.source_id == asked.source)
+    if asked.tag:
+        # One of the tags of the item, whole, whatever its case: tags are ASCII.
+        tags = func.json_each(Item.tags).table_valued("value")
+        chosen.append(exists().where(func.lower(tags.c.value) == asked.tag.lower()))
+    if asked.stack:
+        chosen.append(Item.stack.is_(True))
+    if asked.unread:
+        read = select(ItemState.item_id).where(ItemState.read_at.is_not(None))
+        chosen.append(Item.id.not_in(read))
+    if asked.bookmarked:
+        bookmarked = select(ItemState.item_id).where(ItemState.bookmarked_at.is_not(None))
+        chosen.append(Item.id.in_(bookmarked))
+    words = search.words(asked.query)
+    if words:
+        # Last: SQLite then asks it only about the rows that the other filters leave.
+        chosen.append(search.naming(words))
+    return chosen
+
+
+@dataclass(frozen=True)
+class Kinds:
+    """What the stored items can be filtered by, each value once, in the order of the
+    alphabet.
+    """
+
+    categories: list[str]
+    sources: list[str]
+
+
+def load_kinds(connection: Connection) -> Kinds:
+    """The categories and the sources that stored items have, shown on a page or not."""
+    pairs = connection.execute(select(Item.category, Item.source_id).distinct()).all()
+    return Kinds(
+        categories=sorted({row.category for row in pairs}),
+        sources=sorted({row.source_id for row in pairs}),
     )
 
 

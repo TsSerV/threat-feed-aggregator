@@ -279,9 +279,18 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
     assert f'<p class="chips">{exploited}</p>' in today
     assert f'<p class="chips">{exploited} {plain}</p>' in today
     assert today.count('<p class="chips">') == 2
-    # And the weakness that the first one names is its tag.
-    assert '<p class="tags"><span class="tag">CWE-78</span></p>' in today
+    # And the weakness that the first one names is its tag, which leads to the Feed view of
+    # the items that have it.
+    assert '<p class="tags"><a class="tag" href="/feed?tag=CWE-78">CWE-78</a></p>' in today
     assert today.count('<p class="tags">') == 1
+    tagged = page("/feed?tag=CWE-78")
+    assert tagged.count('class="item-title"') == 1
+    assert f"Attackers exploit {KNOWN} in Barracuda gateways" in tagged
+    # The Feed view has every item of the round, and finds one by words of its title.
+    assert page("/feed").count('class="item-title"') == 3
+    found = page("/feed?q=ROUND-UP+patch")
+    assert found.count('class="item-title"') == 1
+    assert "Patch round-up" in found
 
     # Vulnerabilities: both CVEs, the one named last first, each with what is known about it.
     listed = page("/vulnerabilities")

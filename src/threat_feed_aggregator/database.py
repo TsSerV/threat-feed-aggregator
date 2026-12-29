@@ -9,6 +9,7 @@ from sqlalchemy import URL, Connection, Engine, create_engine, event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import ConnectionPoolEntry
 
+from threat_feed_aggregator import search
 from threat_feed_aggregator.settings import Settings
 
 DATABASE_FILE = "tfa.db"
@@ -36,6 +37,10 @@ def create_database_engine(settings: Settings, *, write_lock_at_begin: bool = Tr
     url = URL.create("sqlite", database=str(settings.data_dir / DATABASE_FILE))
     engine = create_engine(
         url,
+        # An error of a statement names the statement and not the values it was given. Its
+        # message is logged, and the values are what the reader searched for, the text of a
+        # feed, and the reasons of a score, which name the operator's stack.
+        hide_parameters=True,
         connect_args={
             # The driver begins no transaction by itself: the hook below does, so that it can
             # say how. Left to itself the driver begins none before a CREATE or an ALTER, and
@@ -62,6 +67,8 @@ def _set_up_connection(connection: sqlite3.Connection, _entry: ConnectionPoolEnt
     # WAL: web reads while worker writes.
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA foreign_keys = ON")
+    # What the search of the Feed view asks SQLite for is a function of the package.
+    search.register(connection)
 
 
 def _begin_with_write_lock(connection: Connection) -> None:

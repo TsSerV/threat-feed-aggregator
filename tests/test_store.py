@@ -1,27 +1,33 @@
 import hashlib
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import pytest
-from sqlalchemy import Connection, Engine, func, inspect, select, update
+from sqlalchemy import Connection, Engine, event, func, inspect, select, update
 from sqlalchemy.exc import StatementError
 
 from threat_feed_aggregator.database import create_database_engine, migrate
+from threat_feed_aggregator.filters import Filters
 from threat_feed_aggregator.models import Item, ItemCve, SourceState
 from threat_feed_aggregator.normalise import CleanEntry, normalise
 from threat_feed_aggregator.rss import Entry
 from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.sources import Source
-from threat_feed_aggregator.state import bookmark, mark_read, mark_unread
+from threat_feed_aggregator.state import bookmark, mark_read, mark_unread, remove_bookmark
 from threat_feed_aggregator.store import (
     Day,
+    Kinds,
     NamedCves,
     item_id,
     latest_success,
     load_cves_named_since,
     load_cves_of,
     load_day,
+    load_feed,
     load_items_naming,
+    load_kinds,
     load_source_states,
     newest_row,
     save_source_state,
@@ -59,11 +65,12 @@ def entry(
     published_at: datetime = EARLIER,
     cves: tuple[str, ...] = (),
     tags: tuple[str, ...] = (),
+    excerpt: str | None = None,
 ) -> CleanEntry:
     return CleanEntry(
         title=title,
         url=f"https://example.com/{path}",
-        excerpt=f"Excerpt of {path}",
+        excerpt=f"Excerpt of {path}" if excerpt is None else excerpt,
         published_at=published_at,
         cves=cves,
         tags=tags,
@@ -1055,3 +1062,479 @@ def test_the_cves_of_a_whole_page_of_items_are_read_at_once(connection: Connecti
     ids = [item_id(entry.url) for entry in batch]
 
     assert len(load_cves_of(connection, ids)) == 200
+
+
+# The Feed view
+
+
+def on(
+    day: str, hour: int = 12, minute: int = 0, second: int = 0, microsecond: int = 0
+) -> datetime:
+    """A moment of a day of December 2026, in UTC."""
+    return datetime(2026, 12, int(day), hour, minute, second, microsecond, tzinfo=UTC)
+
+
+def days(connection: Connection, *numbers: int, source: Source = CERT) -> None:
+    """Store one item for each day of December 2026 that is named, called by that day."""
+    batch = [entry(str(number), published_at=on(str(number))) for number in numbers]
+    store_entries(connection, source, batch, now=NOW)
+
+
+def feed(connection: Connection, limit: int = 50, **asked: Any) -> list[str]:
+    """The names of the items that the Feed view shows when it is asked for this."""
+    return names(load_feed(connection, Filters(**asked), limit=limit).items)
+
+
+def mark_stack(connection: Connection, *item_names: str) -> None:
+    urls = [f"https://example.com/{name}" for name in item_names]
+    connection.execute(update(Item).where(Item.url.in_(urls)).values(stack=True))
+
+
+def id_of(name: str) -> str:
+    return item_id(f"https://example.com/{name}")
+
+
+def test_the_feed_is_every_shown_item_newest_first_however_old(connection: Connection) -> None:
+    store_entries(
+        connection,
+        CERT,
+        [
+            entry("old", published_at=NOW - timedelta(days=400)),
+            entry("now", published_at=NOW),
+            entry("week", published_at=NOW - timedelta(days=7)),
+            entry("hour", published_at=NOW - timedelta(hours=1)),
+        ],
+        now=NOW,
+    )
+
+    page = load_feed(connection, Filters(), limit=50)
+
+    assert names(page.items) == ["now", "hour", "week", "old"]
+    assert (page.total, page.below) == (4, 0)
+    first = page.items[0]
+    assert (first.published_at, first.published_at.tzinfo) == (NOW, UTC)
+    assert (first.title, first.source_id, first.category) == ("Title", "cert-example", "gov")
+
+
+def test_the_score_of_an_item_does_not_move_it_in_the_feed(connection: Connection) -> None:
+    days(connection, 1, 2, 3)
+    rank(connection, **{"1": (95, "priority"), "2": (0, "feed"), "3": (40, "feed")})
+
+    assert feed(connection) == ["3", "2", "1"]
+
+
+def test_items_of_one_moment_keep_one_order_in_the_feed(connection: Connection) -> None:
+    store_entries(connection, CERT, [entry(name) for name in "cabed"], now=NOW)
+
+    first = load_feed(connection, Filters(), limit=50).items
+    second = load_feed(connection, Filters(), limit=50).items
+
+    assert [item.id for item in first] == [item.id for item in second]
+    assert [item.id for item in first] == sorted(item.id for item in first)
+    assert len(first) == 5
+
+
+def test_an_item_that_is_stored_only_is_left_out_of_the_feed_and_counted(
+    connection: Connection,
+) -> None:
+    days(connection, 1, 2, 3, 4, 5)
+    rank(connection, **{"2": (5, "stored"), "4": (-100, "stored"), "5": (3, "something-else")})
+
+    page = load_feed(connection, Filters(), limit=50)
+
+    # Only one band hides an item, as on Today.
+    assert names(page.items) == ["5", "3", "1"]
+    assert (page.total, page.below) == (3, 2)
+
+
+def test_the_items_below_the_threshold_are_shown_when_they_are_asked_for(
+    connection: Connection,
+) -> None:
+    days(connection, 1, 2, 3, 4)
+    rank(connection, **{"2": (5, "stored"), "4": (-100, "stored")})
+
+    page = load_feed(connection, Filters(low=True), limit=50)
+
+    assert names(page.items) == ["4", "3", "2", "1"]
+    # They are among the items now, so none is left to be counted apart.
+    assert (page.total, page.below) == (4, 0)
+
+
+def test_the_feed_of_one_category(connection: Connection) -> None:
+    days(connection, 1, 3, source=CERT)
+    days(connection, 2, 4, source=NEWS)
+
+    assert feed(connection, category="news") == ["4", "2"]
+    assert feed(connection, category="gov") == ["3", "1"]
+    assert feed(connection, category="vendor") == []
+
+
+def test_the_feed_of_one_source(connection: Connection) -> None:
+    days(connection, 1, 3, source=CERT)
+    days(connection, 2, 4, source=NEWS)
+
+    assert feed(connection, source="news-example") == ["4", "2"]
+    assert feed(connection, source="cert-example") == ["3", "1"]
+    # The whole id, and not a part of it.
+    assert feed(connection, source="news") == []
+    assert feed(connection, source="cert-example", category="news") == []
+
+
+def test_the_feed_of_one_tag(connection: Connection) -> None:
+    store_entries(
+        connection,
+        CERT,
+        [
+            entry("one", published_at=on("1"), tags=("CWE-79",)),
+            entry("several", published_at=on("2"), tags=("postmortem", "CWE-22", "CWE-79")),
+            entry("another", published_at=on("3"), tags=("CWE-7", "CWE-798")),
+            entry("none", published_at=on("4")),
+        ],
+        now=NOW,
+    )
+
+    assert feed(connection, tag="CWE-79") == ["several", "one"]
+    assert feed(connection, tag="postmortem") == ["several"]
+    # The whole tag: CWE-7 is another weakness than CWE-79 and CWE-798.
+    assert feed(connection, tag="CWE-7") == ["another"]
+    assert feed(connection, tag="CWE") == []
+    assert feed(connection, tag="CWE-1") == []
+
+
+def test_a_tag_is_found_whatever_its_case(connection: Connection) -> None:
+    store_entries(
+        connection,
+        CERT,
+        [
+            entry("a", published_at=on("1"), tags=("CWE-79",)),
+            entry("b", published_at=on("2"), tags=("postmortem",)),
+        ],
+        now=NOW,
+    )
+
+    assert feed(connection, tag="cwe-79") == ["a"]
+    assert feed(connection, tag="Cwe-79") == ["a"]
+    assert feed(connection, tag="POSTMORTEM") == ["b"]
+
+
+def test_the_feed_of_what_matches_the_stack(connection: Connection) -> None:
+    days(connection, 1, 2, 3, 4)
+    mark_stack(connection, "2", "4")
+
+    assert feed(connection, stack=True) == ["4", "2"]
+    assert feed(connection, stack=False) == ["4", "3", "2", "1"]
+
+
+def test_the_feed_of_what_is_unread(connection: Connection) -> None:
+    days(connection, 1, 2, 3, 4, 5)
+    mark_read(connection, id_of("1"), now=NOW)
+    # Marked, and not as read: a bookmark, and one that was read and is not now.
+    bookmark(connection, id_of("2"), now=NOW)
+    mark_read(connection, id_of("3"), now=NOW)
+    mark_unread(connection, id_of("3"))
+    mark_read(connection, id_of("5"), now=NOW)
+
+    page = load_feed(connection, Filters(unread=True), limit=50)
+
+    assert names(page.items) == ["4", "3", "2"]
+    assert (page.total, page.below) == (3, 0)
+
+
+def test_the_feed_of_what_is_bookmarked(connection: Connection) -> None:
+    days(connection, 1, 2, 3, 4, 5)
+    bookmark(connection, id_of("1"), now=NOW)
+    # Marked, and not as a bookmark: one that is read, and one whose bookmark was removed.
+    mark_read(connection, id_of("2"), now=NOW)
+    bookmark(connection, id_of("3"), now=NOW)
+    remove_bookmark(connection, id_of("3"))
+    bookmark(connection, id_of("5"), now=NOW)
+    mark_read(connection, id_of("5"), now=NOW)
+
+    assert feed(connection, bookmarked=True) == ["5", "1"]
+    assert feed(connection, bookmarked=True, unread=True) == ["1"]
+
+
+def moments(connection: Connection) -> None:
+    """Items around the two ends of 10 December 2026, each called by its moment."""
+    at = {
+        "before": on("9", 23, 59, 59, 999999),
+        "first": on("10", 0, 0, 0, 0),
+        "noon": on("10", 12),
+        "last": on("10", 23, 59, 59, 999999),
+        "after": on("11", 0, 0, 0, 0),
+    }
+    batch = [entry(name, published_at=moment) for name, moment in at.items()]
+    store_entries(connection, CERT, batch, now=NOW)
+
+
+def test_a_range_starts_with_the_first_moment_of_its_first_day(connection: Connection) -> None:
+    moments(connection)
+
+    assert feed(connection, since=date(2026, 12, 10)) == ["after", "last", "noon", "first"]
+    assert feed(connection, since=date(2026, 12, 11)) == ["after"]
+
+
+def test_a_range_ends_with_the_last_moment_of_its_last_day(connection: Connection) -> None:
+    moments(connection)
+
+    assert feed(connection, until=date(2026, 12, 10)) == ["last", "noon", "first", "before"]
+    assert feed(connection, until=date(2026, 12, 9)) == ["before"]
+
+
+def test_one_day_is_a_range_that_starts_and_ends_with_it(connection: Connection) -> None:
+    moments(connection)
+
+    one_day = load_feed(
+        connection, Filters(since=date(2026, 12, 10), until=date(2026, 12, 10)), limit=50
+    )
+
+    assert names(one_day.items) == ["last", "noon", "first"]
+    assert one_day.total == 3
+
+
+def test_a_range_that_ends_before_it_starts_holds_nothing(connection: Connection) -> None:
+    moments(connection)
+
+    backwards = load_feed(
+        connection, Filters(since=date(2026, 12, 11), until=date(2026, 12, 9)), limit=50
+    )
+
+    assert (backwards.items, backwards.total, backwards.below) == ([], 0, 0)
+
+
+def test_the_ends_of_the_calendar_are_days_like_any_other(connection: Connection) -> None:
+    moments(connection)
+
+    assert len(feed(connection, since=date.min, until=date.max)) == 5
+    assert feed(connection, since=date.max) == []
+    assert feed(connection, until=date.min) == []
+
+
+def test_the_feed_is_searched_in_titles_and_excerpts(connection: Connection) -> None:
+    store_entries(
+        connection,
+        CERT,
+        [
+            entry("title", "A flaw in NGINX", on("1"), excerpt="Servers are affected"),
+            entry("excerpt", "A flaw in a web server", on("2"), excerpt="It is nginx again"),
+            entry("neither", "A flaw in Apache", on("3"), excerpt="Servers are affected"),
+            entry("cyrillic", "Фішинг проти установ", on("4"), excerpt=""),
+        ],
+        now=NOW,
+    )
+
+    assert feed(connection, query="nginx") == ["excerpt", "title"]
+    assert feed(connection, query="NGINX flaw") == ["excerpt", "title"]
+    assert feed(connection, query="nginx servers") == ["title"]
+    assert feed(connection, query="фішинг") == ["cyrillic"]
+    assert feed(connection, query="servers") == ["neither", "title"]
+    assert feed(connection, query="kubernetes") == []
+
+
+def test_a_search_is_text_and_never_a_pattern(connection: Connection) -> None:
+    store_entries(
+        connection,
+        CERT,
+        [
+            entry("plain", "Plain words", on("1"), excerpt="and nothing else"),
+            entry("signs", "100% of _private hosts", on("2"), excerpt="a\\b 'quoted'"),
+        ],
+        now=NOW,
+    )
+
+    for sign in ["%", "_", "100%", "_private", "\\", "'quoted'"]:
+        assert feed(connection, query=sign) == ["signs"], sign
+    assert feed(connection, query="%%") == []
+    assert feed(connection, query="'; DROP TABLE items; --") == []
+    assert count(connection) == 2
+
+
+def test_the_filters_narrow_the_feed_together(connection: Connection) -> None:
+    store_entries(
+        connection,
+        NEWS,
+        [
+            entry("all", "Vault breach", on("10"), tags=("postmortem",)),
+            entry("read", "Vault breach again", on("11"), tags=("postmortem",)),
+            entry("early", "Vault breach before", on("5"), tags=("postmortem",)),
+            entry("untagged", "Vault breach untagged", on("12")),
+            entry("other-words", "Consul outage", on("13"), tags=("postmortem",)),
+            entry("no-stack", "Vault breach elsewhere", on("14"), tags=("postmortem",)),
+            entry("no-bookmark", "Vault breach unmarked", on("15"), tags=("postmortem",)),
+            entry("low", "Vault breach, minor", on("16"), tags=("postmortem",)),
+        ],
+        now=NOW,
+    )
+    store_entries(
+        connection, CERT, [entry("gov", "Vault breach", on("17"), tags=("postmortem",))], now=NOW
+    )
+    every = ["all", "read", "early", "untagged", "other-words", "no-bookmark", "low", "gov"]
+    mark_stack(connection, *every)
+    for name in ["all", "read", "early", "untagged", "other-words", "no-stack", "low", "gov"]:
+        bookmark(connection, id_of(name), now=NOW)
+    mark_read(connection, id_of("read"), now=NOW)
+    rank(connection, low=(0, "stored"))
+    asked = Filters(
+        query="vault breach",
+        category="news",
+        source="news-example",
+        tag="postmortem",
+        since=date(2026, 12, 8),
+        until=date(2026, 12, 20),
+        stack=True,
+        unread=True,
+        bookmarked=True,
+    )
+
+    page = load_feed(connection, asked, limit=50)
+
+    assert names(page.items) == ["all"]
+    # The one below the threshold meets every other filter, so it is counted.
+    assert (page.total, page.below) == (1, 1)
+    assert names(load_feed(connection, replace(asked, low=True), limit=50).items) == ["low", "all"]
+
+
+def test_the_counts_of_a_feed_are_those_of_its_filters(connection: Connection) -> None:
+    days(connection, 1, 2, 3, 4, source=CERT)
+    days(connection, 5, 6, 7, source=NEWS)
+    rank(connection, **{"1": (0, "stored"), "5": (0, "stored"), "6": (0, "stored")})
+
+    gov = load_feed(connection, Filters(category="gov"), limit=50)
+    news = load_feed(connection, Filters(category="news"), limit=50)
+    everything = load_feed(connection, Filters(category="news", low=True), limit=50)
+
+    assert (gov.total, gov.below) == (3, 1)
+    assert (news.total, news.below) == (1, 2)
+    assert (everything.total, everything.below) == (3, 0)
+
+
+def test_the_feed_comes_in_pages_of_one_size(connection: Connection) -> None:
+    days(connection, *range(1, 12))
+
+    first = load_feed(connection, Filters(), limit=4)
+    second = load_feed(connection, Filters(page=2), limit=4)
+    third = load_feed(connection, Filters(page=3), limit=4)
+
+    assert names(first.items) == ["11", "10", "9", "8"]
+    assert names(second.items) == ["7", "6", "5", "4"]
+    # The last page holds what is left.
+    assert names(third.items) == ["3", "2", "1"]
+    assert first.total == second.total == third.total == 11
+
+
+def test_a_page_past_the_end_is_empty_and_still_says_how_long_the_feed_is(
+    connection: Connection,
+) -> None:
+    days(connection, 1, 2, 3, 4, 5)
+    rank(connection, **{"1": (0, "stored")})
+
+    past = load_feed(connection, Filters(page=3), limit=2)
+    far = load_feed(connection, Filters(page=999999), limit=50)
+
+    assert names(load_feed(connection, Filters(page=2), limit=2).items) == ["3", "2"]
+    assert (past.items, past.total, past.below) == ([], 4, 1)
+    assert (far.items, far.total, far.below) == ([], 4, 1)
+
+
+def statements(engine: Engine, connection: Connection, asked: Filters) -> int:
+    """How many statements reading a page of the Feed view sends to the database."""
+    sent: list[str] = []
+
+    def note(_connection: object, _cursor: object, statement: str, *_rest: object) -> None:
+        sent.append(statement)
+
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        load_feed(connection, asked, limit=2)
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    return len(sent)
+
+
+def test_a_page_that_the_count_shows_to_be_empty_is_not_read(
+    engine: Engine, connection: Connection
+) -> None:
+    days(connection, 1, 2, 3)
+    rank(connection, **{"3": (0, "stored")})
+
+    # A search that finds nothing reads through every item once, to count, and not again.
+    assert statements(engine, connection, Filters(query="nothing-like-it")) == 1
+    assert statements(engine, connection, Filters(page=2)) == 1
+    assert statements(engine, connection, Filters(page=999999)) == 1
+    # Where the page has rows, they are read.
+    assert statements(engine, connection, Filters()) == 2
+    assert statements(engine, connection, Filters(low=True, page=2)) == 2
+
+
+def test_the_pages_of_a_filtered_feed_hold_only_what_matches(connection: Connection) -> None:
+    days(connection, 1, 3, 5, 7, 9, source=CERT)
+    days(connection, 2, 4, 6, 8, source=NEWS)
+
+    assert feed(connection, limit=2, category="gov") == ["9", "7"]
+    assert feed(connection, limit=2, category="gov", page=2) == ["5", "3"]
+    assert feed(connection, limit=2, category="gov", page=3) == ["1"]
+
+
+def test_an_empty_database_has_an_empty_feed(connection: Connection) -> None:
+    page = load_feed(connection, Filters(), limit=50)
+
+    assert (page.items, page.total, page.below) == ([], 0, 0)
+
+
+def test_an_item_of_the_feed_comes_back_as_the_item_it_is(connection: Connection) -> None:
+    store_entries(
+        connection, CERT, [entry("a", tags=("CWE-79",), cves=("CVE-2026-1234",))], now=NOW
+    )
+    connection.execute(
+        update(Item).values(score=55, band="feed", reasons=["official source"], stack=True)
+    )
+
+    (item,) = load_feed(connection, Filters(tag="CWE-79", stack=True), limit=50).items
+
+    assert item.id == id_of("a")
+    assert (item.score, item.band, item.reasons, item.stack) == (
+        55,
+        "feed",
+        ["official source"],
+        True,
+    )
+    assert item.tags == ["CWE-79"]
+    assert (item.published_at, item.first_seen_at) == (EARLIER, NOW)
+
+
+# What the stored items can be filtered by
+
+
+def test_the_kinds_are_the_categories_and_the_sources_that_items_have(
+    connection: Connection,
+) -> None:
+    vendor = Source.model_validate(
+        {"id": "a-vendor", "adapter": "rss", "url": "https://v.example/rss", "category": "vendor"}
+    )
+    days(connection, 1, 2, source=NEWS)
+    days(connection, 3, source=CERT)
+    days(connection, 4, 5, 6, source=vendor)
+    # Whether or not a page shows them.
+    rank(connection, **{"4": (0, "stored"), "5": (0, "stored"), "6": (0, "stored")})
+
+    kinds = load_kinds(connection)
+
+    # Each once, in the order of the alphabet.
+    assert kinds == Kinds(
+        categories=["gov", "news", "vendor"],
+        sources=["a-vendor", "cert-example", "news-example"],
+    )
+
+
+def test_a_source_that_changed_its_category_is_one_source(connection: Connection) -> None:
+    moved = CERT.model_copy(update={"category": "news"})
+    days(connection, 1, source=CERT)
+    days(connection, 2, source=moved)
+
+    kinds = load_kinds(connection)
+
+    assert kinds == Kinds(categories=["gov", "news"], sources=["cert-example"])
+
+
+def test_an_empty_database_has_no_kinds(connection: Connection) -> None:
+    assert load_kinds(connection) == Kinds(categories=[], sources=[])

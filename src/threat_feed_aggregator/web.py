@@ -19,7 +19,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from http import HTTPStatus
@@ -41,8 +41,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from threat_feed_aggregator.cve import is_id
 from threat_feed_aggregator.database import create_database_engine, is_busy
+from threat_feed_aggregator.filters import Filters, Refused, encode, is_tag
+from threat_feed_aggregator.filters import read as read_filters
 from threat_feed_aggregator.models import EpssScore, Item, KevEntry, NvdRecord
-from threat_feed_aggregator.scoring import PRIORITY
+from threat_feed_aggregator.scoring import PRIORITY, STORED
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
 from threat_feed_aggregator.state import (
@@ -61,7 +63,9 @@ from threat_feed_aggregator.store import (
     load_cves_named_since,
     load_cves_of,
     load_day,
+    load_feed,
     load_items_naming,
+    load_kinds,
 )
 
 log = structlog.stdlib.get_logger()
@@ -116,8 +120,11 @@ MAX_TAGS = 5
 MAX_OTHERS = 5
 # Every source is tried at least once a day, so a day without one success is an outage.
 STALE_AFTER = timedelta(hours=24)
+# The Feed view shows this many items on a page.
+PAGE_SIZE = 50
 
 ERROR_MESSAGES = {
+    HTTPStatus.BAD_REQUEST: "This address asks for something that the dashboard does not have.",
     HTTPStatus.NOT_FOUND: "There is no page at this address.",
     HTTPStatus.METHOD_NOT_ALLOWED: "This address does not take that kind of request.",
     HTTPStatus.SERVICE_UNAVAILABLE: "The database is busy. Try again in a moment.",
@@ -134,6 +141,9 @@ ROW_NUMBER = re.compile("[0-9]{1,18}")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # The page of a CVE, which lists items like Today does: this, and then the id of the CVE.
 CVE_PAGE = "/vulnerabilities/"
+# The Feed view, and the name by which a request that marks an item says it came from there.
+FEED_PAGE = "/feed"
+FEED_VIEW = "feed"
 
 
 class Guard:
@@ -252,6 +262,16 @@ class CvssMark:
 
 
 @dataclass(frozen=True)
+class Tag:
+    """A tag of an item, as its row shows it. Text from the database: templates escape it."""
+
+    name: str
+    # The Feed view of the items that have the tag. Missing for a tag that the view cannot
+    # be asked for, whatever is in the database.
+    link: str | None
+
+
+@dataclass(frozen=True)
 class Other:
     """Another item of a cluster, as the row that stands for the cluster names it. Every
     string is text from a feed: templates escape it.
@@ -284,8 +304,11 @@ class Row:
     # operator's profile and are text like any other: templates escape them.
     score: int = 0
     reasons: tuple[str, ...] = ()
+    # It scores below the feed threshold. Today leaves such an item out; the Feed view shows
+    # it when it is asked to, and the page of a CVE shows every item.
+    low: bool = False
     # The first of its tags: what the article is, and the weaknesses it names.
-    tags: tuple[str, ...] = ()
+    tags: tuple[Tag, ...] = ()
     more_tags: int = 0
     # Some of the CVEs it names, which a CVE's own page gives without that CVE.
     chips: tuple[Chip, ...] = ()
@@ -371,7 +394,8 @@ def _row(
         age=_age(now - item.published_at),
         score=item.score,
         reasons=tuple(item.reasons),
-        tags=tuple(item.tags[:MAX_TAGS]),
+        low=item.band == STORED,
+        tags=tuple(_tag(name) for name in item.tags[:MAX_TAGS]),
         more_tags=max(len(item.tags) - MAX_TAGS, 0),
         chips=tuple(Chip(cve_id, cve_id in exploited) for cve_id in ordered[:MAX_CHIPS]),
         more_cves=max(len(cves) - MAX_CHIPS, 0),
@@ -386,6 +410,16 @@ def _row(
     )
 
 
+def _tag(name: str) -> Tag:
+    return Tag(name, _feed_address(Filters(tag=name)) if is_tag(name) else None)
+
+
+def _feed_address(asked: Filters) -> str:
+    """The address of the Feed view that shows what is asked for."""
+    written = encode(asked)
+    return FEED_PAGE + "?" + written if written else FEED_PAGE
+
+
 # What a request can do to an item, by the last part of its address.
 CHANGES: dict[str, Callable[[Connection, str, datetime], bool]] = {
     "read": lambda connection, item_id, now: mark_read(connection, item_id, now=now),
@@ -396,14 +430,23 @@ CHANGES: dict[str, Callable[[Connection, str, datetime], bool]] = {
 
 
 def _back(request: Request) -> str:
-    """The page that a change leads back to: the page of the CVE that the request names, and
-    Today in every other case.
+    """The page that a change leads back to: the Feed view or the page of a CVE, where the
+    request names one of them, and Today in every other case.
 
-    A request names a CVE and never an address. What it says is added to a fixed path, after
-    it was found to be the id of a CVE and nothing else, so the way back is a page of the
-    dashboard whatever the request says.
+    A request never names an address. It names the Feed view by a fixed word, with the
+    filters the view had, and those are read as the view reads them and written anew: the
+    way back holds what was understood, not what was sent. Or it names a CVE, whose id is
+    added to a fixed path after it was found to be an id and nothing else. Either way the
+    path is one of the dashboard's own, whatever the request says.
     """
-    named = request.query_params.getlist("cve")
+    said = request.query_params
+    if said.getlist("view") == [FEED_VIEW]:
+        try:
+            return _feed_address(read_filters(said.multi_items()))
+        except Refused:
+            # The item is marked all the same: the way back is not what the request is for.
+            return FEED_PAGE
+    named = said.getlist("cve")
     if len(named) == 1 and is_id(named[0]):
         return CVE_PAGE + named[0]
     return "/"
@@ -536,6 +579,55 @@ def _all_left_out(left_out: int) -> str:
     )
 
 
+def _feed_summary(first: int, shown: int, total: int, below: int) -> str:
+    """Which items of a Feed view a page shows, and how many more score too low for it."""
+    if shown == total:
+        summary = f"{_count(total, 'item')}."
+    elif shown == 1:
+        summary = f"Item {first} of {total}."
+    else:
+        summary = f"Items {first} to {first + shown - 1} of {total}."
+    if below:
+        verb = "is" if below == 1 else "are"
+        summary += f" {below} more {verb} below the feed threshold."
+    return summary
+
+
+def _feed_empty(asked: Filters, total: int, below: int, *, stored: bool, never_read: bool) -> str:
+    """What a page of the Feed view without a row says in their place. `stored` says whether
+    any item is stored at all.
+    """
+    if asked.since and asked.until and asked.since > asked.until:
+        return "The range ends before it starts."
+    if total:
+        return "This page is past the end of the list."
+    if below:
+        matches = " matches" if asked.filtered else ""
+        verb = "scores" if below == 1 else "score"
+        return (
+            f"Nothing above the feed threshold{matches}: "
+            f"{_count(below, 'item')} {verb} too low to be shown."
+        )
+    if stored:
+        return "No item matches."
+    # Whatever was asked for: that nothing is there is why nothing matches.
+    if never_read:
+        return "No source has been read yet. The worker reads the sources soon after it starts."
+    return "No items are stored."
+
+
+def _feed_way_on(asked: Filters, total: int, below: int) -> tuple[str, str] | None:
+    """Where a page of the Feed view without a row leads, as the words of a link and its
+    address: to the first page from one past the end, and to the items that score too low
+    where only those are left.
+    """
+    if total:
+        return "First page", _feed_address(replace(asked, page=1))
+    if below:
+        return "Show them", _feed_address(replace(asked, low=True, page=1))
+    return None
+
+
 def _cves_summary(shown: int, total: int) -> str:
     if shown < total:
         return f"The {shown} named last of {total} CVEs named in the last 7 days."
@@ -636,6 +728,65 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             "never_read": read_at is None,
         }
         return templates.TemplateResponse(request, "today.html", context)
+
+    @app.get(FEED_PAGE)
+    def feed(request: Request) -> Response:
+        """Any stretch of the stored items, newest first, as the address asks for it."""
+        try:
+            asked = read_filters(request.query_params.multi_items())
+        except Refused as refusal:
+            # Before anything is read: what cannot be asked for is asked of no database.
+            raise HTTPException(HTTPStatus.BAD_REQUEST) from refusal
+        now = clock()
+        with engine.connect() as connection:
+            page = load_feed(connection, asked, limit=PAGE_SIZE)
+            listed = [item.id for item in page.items]
+            cves = load_cves_of(connection, listed)
+            exploited = load_kev(connection, {cve for named in cves.values() for cve in named})
+            states = load_states(connection, listed)
+            kinds = load_kinds(connection)
+            read_at = latest_success(connection, "items")
+        rows = [
+            _row(item, now, cves.get(item.id, ()), exploited, state=states.get(item.id))
+            for item in page.items
+        ]
+        pages = -(-page.total // PAGE_SIZE)
+        written = encode(asked)
+        context = {
+            "view": "feed",
+            # What the form shows: the view as it was asked for.
+            "asked": asked,
+            "since": asked.since.isoformat() if asked.since else "",
+            "until": asked.until.isoformat() if asked.until else "",
+            # The filters beside the search are folded away until one of them is set.
+            "unfolded": replace(asked, query="", page=1) != Filters(),
+            # What the lists offer: what stored items have, and what was asked for, or a
+            # list would say "any" while the view is narrowed.
+            "categories": sorted({*kinds.categories, asked.category} - {""}),
+            "sources": sorted({*kinds.sources, asked.source} - {""}),
+            "rows": rows,
+            "summary": _feed_summary(
+                (asked.page - 1) * PAGE_SIZE + 1, len(rows), page.total, page.below
+            ),
+            "empty": _feed_empty(
+                asked,
+                page.total,
+                page.below,
+                stored=bool(kinds.sources),
+                never_read=read_at is None,
+            ),
+            "way_on": _feed_way_on(asked, page.total, page.below),
+            # What a button of a row adds to its address, so that the answer leads back to
+            # this view: its name, and what it was asked for.
+            "back": "?view=" + FEED_VIEW + ("&" + written if written else ""),
+            "newer": _feed_address(replace(asked, page=asked.page - 1)) if asked.page > 1 else "",
+            "older": _feed_address(replace(asked, page=asked.page + 1))
+            if asked.page < pages
+            else "",
+            "position": f"Page {asked.page} of {pages}",
+            "notice": _stale_notice(read_at, now),
+        }
+        return templates.TemplateResponse(request, "feed.html", context)
 
     @app.get("/vulnerabilities")
     def vulnerabilities(request: Request) -> Response:

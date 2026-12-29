@@ -1,6 +1,7 @@
-// For a list of items or of CVEs: keys to move through it, and the buttons of an item without
-// reading the page anew. The page works the same without this file. It moves the focus,
-// clicks what is on the page, and sends the forms of the page in the background.
+// For a list of items or of CVEs: keys to move through it and to reach the search, and the
+// buttons of an item without reading the page anew. The page works the same without this
+// file. It moves the focus, clicks what is on the page, and sends the forms of the page in
+// the background.
 (() => {
   "use strict";
 
@@ -76,7 +77,9 @@
   // Keys
 
   const links = Array.from(document.querySelectorAll(".item-title a, .cve-title a"));
-  if (links.length === 0) {
+  // The search field of the Feed view. One key leads to it, with or without a list.
+  const search = document.getElementById("q");
+  if (links.length === 0 && !search) {
     return;
   }
 
@@ -104,9 +107,12 @@
       return;
     }
     const current = links.indexOf(document.activeElement);
-    if (event.key === "j") {
+    if (event.key === "/" && search) {
+      search.focus();
+      search.select();
+    } else if (event.key === "j" && links.length > 0) {
       links[Math.min(current + 1, links.length - 1)].focus();
-    } else if (event.key === "k") {
+    } else if (event.key === "k" && links.length > 0) {
       links[Math.max(current - 1, 0)].focus();
     } else if (event.key === "o" && current !== -1) {
       links[current].click();
