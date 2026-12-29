@@ -5,7 +5,8 @@ import sqlite3
 import structlog
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import URL, Engine, create_engine, event
+from sqlalchemy import URL, Connection, Engine, create_engine, event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import ConnectionPoolEntry
 
 from threat_feed_aggregator.settings import Settings
@@ -15,22 +16,60 @@ DATABASE_FILE = "tfa.db"
 log = structlog.stdlib.get_logger()
 
 
-def create_database_engine(settings: Settings) -> Engine:
+# How long a statement waits for a lock that another process holds before it fails. The
+# longest holder is the worker's pass over every item: about 4 s at the size this is built
+# for.
+BUSY_SECONDS = 10.0
+
+
+def create_database_engine(settings: Settings, *, write_lock_at_begin: bool = True) -> Engine:
+    """The engine of a process that writes, or with `write_lock_at_begin=False` of the
+    dashboard.
+
+    Two processes write to the file: the worker, and the dashboard with what the reader
+    marks. SQLite refuses a write at once, without waiting, in a transaction that has read
+    before another process wrote: what it read is out of date. So a transaction of the
+    worker takes the write lock when it begins, and a write of the dashboard waits for it.
+    The dashboard takes no lock at the start, or every page would wait for the worker. A
+    write of the dashboard is therefore one statement that reads nothing before it.
+    """
     url = URL.create("sqlite", database=str(settings.data_dir / DATABASE_FILE))
-    # autocommit=False is the sqlite3 module's standard transaction mode. Its default commits
-    # every CREATE and ALTER at once, and a failed migration would stay half applied.
-    engine = create_engine(url, connect_args={"autocommit": False})
+    engine = create_engine(
+        url,
+        connect_args={
+            # The driver begins no transaction by itself: the hook below does, so that it can
+            # say how. Left to itself the driver begins none before a CREATE or an ALTER, and
+            # a failed migration would stay half applied. Both are said in full, because the
+            # default of `autocommit` is due to change.
+            "autocommit": sqlite3.LEGACY_TRANSACTION_CONTROL,
+            "isolation_level": None,
+            "timeout": BUSY_SECONDS,
+        },
+    )
     event.listen(engine, "connect", _set_up_connection)
+    event.listen(engine, "begin", _begin_with_write_lock if write_lock_at_begin else _begin)
     return engine
 
 
+def is_busy(error: OperationalError) -> bool:
+    """Whether a statement failed because another process held a lock for longer than
+    BUSY_SECONDS.
+    """
+    return getattr(error.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+
+
 def _set_up_connection(connection: sqlite3.Connection, _entry: ConnectionPoolEntry) -> None:
-    # SQLite ignores both pragmas inside a transaction, and autocommit=False is always in one.
-    connection.autocommit = True
     # WAL: web reads while worker writes.
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA foreign_keys = ON")
-    connection.autocommit = False
+
+
+def _begin_with_write_lock(connection: Connection) -> None:
+    connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def _begin(connection: Connection) -> None:
+    connection.exec_driver_sql("BEGIN")
 
 
 def migrate(settings: Settings) -> None:

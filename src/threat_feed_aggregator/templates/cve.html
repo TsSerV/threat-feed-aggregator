@@ -17,11 +17,11 @@
 <p class="cve-facts">{% if published %}Published <time datetime="{{ published }}">{{ published }}</time>{% endif %}{% if published and vector %} · {% endif %}{% if vector %}<span class="cve-vector">{{ vector }}</span>{% endif %}</p>
 {% endif %}
 <p class="summary">{{ summary }} Links open in a new tab.</p>
-{{ keys() }}
+{{ keys(marks=true) }}
 <p class="record"><a href="https://www.cve.org/CVERecord?id={{ cve_id|urlencode }}" target="_blank" rel="noopener noreferrer">Record at cve.org</a></p>
 <ul class="items">
 {% for row in rows %}
-{{ item(row) }}
+{{ item(row, cve_id) }}
 {% endfor %}
 </ul>
 {{ credit() -}}

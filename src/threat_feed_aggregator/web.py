@@ -9,8 +9,16 @@ is loaded from another site, so the content security policy can refuse all of th
 
 import re
 import signal
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
@@ -21,21 +29,31 @@ from urllib.parse import urlsplit
 import structlog
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Connection, text
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from threat_feed_aggregator.database import create_database_engine
+from threat_feed_aggregator.cve import is_id
+from threat_feed_aggregator.database import create_database_engine, is_busy
 from threat_feed_aggregator.models import EpssScore, Item, KevEntry, NvdRecord
 from threat_feed_aggregator.scoring import PRIORITY
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
+from threat_feed_aggregator.state import (
+    State,
+    bookmark,
+    load_states,
+    mark_day_read,
+    mark_read,
+    mark_unread,
+    remove_bookmark,
+)
 from threat_feed_aggregator.store import (
     NamedCves,
     Others,
@@ -58,8 +76,11 @@ CONTENT_SECURITY_POLICY = (
 SECURITY_HEADERS = {
     "Content-Security-Policy": CONTENT_SECURITY_POLICY,
     "X-Content-Type-Options": "nosniff",
-    # A link in the dashboard does not tell the site it leads to where the reader came from.
-    "Referrer-Policy": "no-referrer",
+    # A link in the dashboard does not tell the site it leads to where the reader came from:
+    # nothing is said to another origin. To the dashboard itself it is, because under
+    # "no-referrer" a browser sends "null" as the origin of a form, and an older browser has
+    # nothing else to show that a request comes from a page of the dashboard (the Guard).
+    "Referrer-Policy": "same-origin",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
     # For browsers that do not know frame-ancestors.
@@ -68,6 +89,9 @@ SECURITY_HEADERS = {
         "camera=(), geolocation=(), microphone=(), payment=(), usb=(), browsing-topics=()"
     ),
 }
+
+# The methods that only read. A request with any other is one that changes something.
+READS = frozenset({"GET", "HEAD"})
 
 # The names this machine has for itself, with an optional port.
 LOOPBACK_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IGNORECASE)
@@ -95,17 +119,34 @@ STALE_AFTER = timedelta(hours=24)
 
 ERROR_MESSAGES = {
     HTTPStatus.NOT_FOUND: "There is no page at this address.",
-    HTTPStatus.METHOD_NOT_ALLOWED: "This page can only be read.",
+    HTTPStatus.METHOD_NOT_ALLOWED: "This address does not take that kind of request.",
+    HTTPStatus.SERVICE_UNAVAILABLE: "The database is busy. Try again in a moment.",
 }
+
+# The id of an item, as it is stored: the SHA-256 of its address, in hexadecimal.
+ITEM_ID = re.compile("[0-9a-f]{64}")
+# A moment as a page writes it into a form: the microseconds since 1970, in plain digits.
+# Seventeen of them reach past the year 5000.
+MOMENT = re.compile("[0-9]{1,17}")
+# The number of a stored item, as a page writes it into a form. Eighteen digits are fewer
+# than the largest number the database can hold.
+ROW_NUMBER = re.compile("[0-9]{1,18}")
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# The page of a CVE, which lists items like Today does: this, and then the id of the CVE.
+CVE_PAGE = "/vulnerabilities/"
 
 
 class Guard:
-    """Wraps every request: refuses the ones for another host name, and adds the headers.
+    """Wraps every request: refuses the ones for another host name and the ones that would
+    change something for another site, and adds the headers.
 
     The dashboard listens on the loopback interface, but a page on any site can make the
     browser send a request there. It cannot read the answer, unless that site points its own
     name at 127.0.0.1: then the browser takes the dashboard for a part of the site. Such a
     request still carries the site's name in its Host header, so it is refused here.
+
+    A request that is no plain read is answered only when the browser says that it comes
+    from a page of the dashboard: `_from_own_page`.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -126,7 +167,33 @@ class Guard:
             refusal = PlainTextResponse("This address is not served here.\n", status_code=400)
             await refusal(scope, receive, send_with_headers)
             return
+        if scope["method"] not in READS and not _from_own_page(scope["headers"], hosts[0]):
+            refusal = PlainTextResponse(
+                "This request did not come from a page of the dashboard.\n", status_code=403
+            )
+            await refusal(scope, receive, send_with_headers)
+            return
         await self.app(scope, receive, send_with_headers)
+
+
+def _from_own_page(headers: Iterable[tuple[bytes, bytes]], host: bytes) -> bool:
+    """Whether the browser says that a request comes from a page of this dashboard.
+
+    A page of another site can have the browser send a form here, and until there is a login
+    there is no session to tie a token to. But the browser says where a request comes from,
+    in headers that a page cannot write. `Sec-Fetch-Site` is sent by every browser of the
+    last years, and it decides where it is there. An older browser sends `Origin` with a
+    request that is no plain read, and that has to be the origin of the dashboard: plain
+    http, on the name that the request is for.
+
+    A request that says neither is refused as well. No program but a browser has a reason to
+    change anything here.
+    """
+    site = [value for name, value in headers if name == b"sec-fetch-site"]
+    if site:
+        return site == [b"same-origin"]
+    origin = [value.lower() for name, value in headers if name == b"origin"]
+    return origin == [b"http://" + host.lower()]
 
 
 def _add_headers(headers: MutableHeaders, path: str, status: int) -> None:
@@ -201,6 +268,8 @@ class Other:
 class Row:
     """An item as the list shows it. Every string is text from a feed: templates escape it."""
 
+    # The id of the item, as it is stored.
+    id: str
     title: str
     # Missing unless the address is https, whatever is in the database.
     link: str | None
@@ -226,6 +295,9 @@ class Row:
     also: str = ""
     others: tuple[Other, ...] = ()
     more_others: int = 0
+    # What the reader has marked.
+    read: bool = False
+    bookmarked: bool = False
 
 
 @dataclass(frozen=True)
@@ -281,11 +353,13 @@ def _row(
     cves: Sequence[str] = (),
     exploited: Collection[str] = (),
     rest: Others | None = None,
+    state: State | None = None,
 ) -> Row:
     # A stable sort: within each group the order of the item is kept.
     ordered = sorted(cves, key=lambda cve_id: cve_id not in exploited)
     others = rest.items if rest else []
     return Row(
+        id=item.id,
         title=item.title,
         link=_link(item),
         host=_host(item),
@@ -307,7 +381,32 @@ def _row(
             for other in others
         ),
         more_others=rest.total - len(others) if rest else 0,
+        read=state is not None and state.read,
+        bookmarked=state is not None and state.bookmarked,
     )
+
+
+# What a request can do to an item, by the last part of its address.
+CHANGES: dict[str, Callable[[Connection, str, datetime], bool]] = {
+    "read": lambda connection, item_id, now: mark_read(connection, item_id, now=now),
+    "unread": lambda connection, item_id, _now: mark_unread(connection, item_id),
+    "bookmark": lambda connection, item_id, now: bookmark(connection, item_id, now=now),
+    "unbookmark": lambda connection, item_id, _now: remove_bookmark(connection, item_id),
+}
+
+
+def _back(request: Request) -> str:
+    """The page that a change leads back to: the page of the CVE that the request names, and
+    Today in every other case.
+
+    A request names a CVE and never an address. What it says is added to a fixed path, after
+    it was found to be the id of a CVE and nothing else, so the way back is a page of the
+    dashboard whatever the request says.
+    """
+    named = request.query_params.getlist("cve")
+    if len(named) == 1 and is_id(named[0]):
+        return CVE_PAGE + named[0]
+    return "/"
 
 
 def _kev_mark(entry: KevEntry | None) -> KevMark | None:
@@ -463,7 +562,8 @@ def _utc_now() -> datetime:
 
 def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) -> FastAPI:
     """Build the application. `clock` exists for tests."""
-    engine = create_database_engine(settings)
+    # Without the write lock at the start of a transaction: a page never waits for the worker.
+    engine = create_database_engine(settings, write_lock_at_begin=False)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -501,13 +601,22 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         now = clock()
         with engine.connect() as connection:
             day = load_day(connection, now - TODAY, limit=MAX_ITEMS, others=MAX_OTHERS)
-            cves = load_cves_of(connection, [item.id for item in day.items])
+            listed_ids = [item.id for item in day.items]
+            cves = load_cves_of(connection, listed_ids)
             exploited = load_kev(connection, {cve for named in cves.values() for cve in named})
+            states = load_states(connection, listed_ids)
             read_at = latest_success(connection, "items")
         # The worker has ranked the day: the priorities come first in what was read.
         groups: dict[bool, list[Row]] = {True: [], False: []}
         for item in day.items:
-            row = _row(item, now, cves.get(item.id, ()), exploited, day.others.get(item.id))
+            row = _row(
+                item,
+                now,
+                cves.get(item.id, ()),
+                exploited,
+                day.others.get(item.id),
+                states.get(item.id),
+            )
             groups[item.band == PRIORITY].append(row)
         # What the rows stand for: each item with a row, and the others of its cluster.
         listed = len(day.items) + sum(rest.total for rest in day.others.values())
@@ -516,6 +625,12 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             "priority": groups[True],
             "feed": groups[False],
             "summary": _summary(listed, day.total, day.left_out),
+            # The form that marks the day as read says which day it is, by the moment the
+            # page was made, and which item was the newest then: what the worker stores
+            # later was not on the page, and stays unread.
+            "unread": day.unread,
+            "at": (now - EPOCH) // timedelta(microseconds=1),
+            "last": day.last,
             "all_left_out": _all_left_out(day.left_out) if day.left_out else "",
             "notice": _stale_notice(read_at, now),
             "never_read": read_at is None,
@@ -548,6 +663,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         with engine.connect() as connection:
             items, total = load_items_naming(connection, cve_id, limit=MAX_ITEMS)
             cves = load_cves_of(connection, [item.id for item in items])
+            states = load_states(connection, [item.id for item in items])
             exploited = load_kev(
                 connection, {cve_id, *(cve for named in cves.values() for cve in named)}
             )
@@ -578,12 +694,59 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
                     now,
                     [other for other in cves.get(item.id, ()) if other != cve_id],
                     exploited,
+                    state=states.get(item.id),
                 )
                 for item in items
             ],
             "summary": _cve_summary(len(items), total),
         }
         return templates.TemplateResponse(request, "cve.html", context)
+
+    @contextmanager
+    def marking() -> Iterator[Connection]:
+        """A transaction for what the reader marks. The statement in it waits while the
+        worker holds the write lock, and a wait that was too long is said as that.
+        """
+        try:
+            with engine.begin() as connection:
+                yield connection
+        except OperationalError as error:
+            if is_busy(error):
+                raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE) from error
+            raise
+
+    @app.post("/items/{item_id}/{change}")
+    def mark_item(request: Request, item_id: str, change: str) -> Response:
+        """Mark one item, and lead back to its row on the page the request came from.
+
+        Nothing of the request is read but its address: there is no body to parse.
+        """
+        change_item = CHANGES.get(change)
+        if change_item is None or not ITEM_ID.fullmatch(item_id):
+            raise HTTPException(HTTPStatus.NOT_FOUND)
+        with marking() as connection:
+            if not change_item(connection, item_id, clock()):
+                raise HTTPException(HTTPStatus.NOT_FOUND)
+        # 303: the browser reads the page anew, and a reload does not send the request again.
+        return RedirectResponse(
+            _back(request) + "#item-" + item_id, status_code=HTTPStatus.SEE_OTHER
+        )
+
+    @app.post("/today/read")
+    def read_today(request: Request) -> Response:
+        """Mark as read what the page of Today showed when it was made."""
+        now = clock()
+        moments = request.query_params.getlist("at")
+        newest = request.query_params.getlist("last")
+        if len(moments) != 1 or not MOMENT.fullmatch(moments[0]):
+            raise HTTPException(HTTPStatus.BAD_REQUEST)
+        if len(newest) != 1 or not ROW_NUMBER.fullmatch(newest[0]):
+            raise HTTPException(HTTPStatus.BAD_REQUEST)
+        # No page was made later than now.
+        made = min(EPOCH + timedelta(microseconds=int(moments[0])), now)
+        with marking() as connection:
+            mark_day_read(connection, since=made - TODAY, last=int(newest[0]), now=now)
+        return RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
 
     @app.get("/health")
     def health() -> Response:

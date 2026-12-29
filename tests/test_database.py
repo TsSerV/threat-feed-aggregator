@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -10,6 +12,7 @@ from alembic.migration import MigrationContext
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from threat_feed_aggregator import database
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.models import Base
 from threat_feed_aggregator.settings import Settings, load_settings
@@ -46,6 +49,95 @@ def test_creating_a_table_is_rolled_back_with_its_transaction(engine: Engine) ->
         connection.rollback()
 
     assert inspect(engine).get_table_names() == []
+
+
+# Two processes on one file: the worker, and the dashboard that writes what the reader marks
+
+
+@pytest.fixture
+def dashboard(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    """The engine of the dashboard, which gives up on a lock sooner than it does for real."""
+    monkeypatch.setattr(database, "BUSY_SECONDS", 0.2)
+    engine = create_database_engine(settings, write_lock_at_begin=False)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def tables(engine: Engine) -> None:
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)"))
+        connection.execute(text("CREATE TABLE marks (id INTEGER PRIMARY KEY)"))
+        connection.execute(text("INSERT INTO scores VALUES (1, 0)"))
+
+
+@pytest.mark.usefixtures("tables")
+def test_a_transaction_that_reads_and_then_writes_cannot_be_failed_by_another_writer(
+    engine: Engine, dashboard: Engine
+) -> None:
+    with engine.begin() as worker:
+        assert worker.scalar(text("SELECT score FROM scores")) == 0
+        # Had this write gone through, SQLite would refuse the next one of the worker at
+        # once: what it read would be out of date. So the worker takes the write lock when
+        # its transaction begins, and the other writer waits and here gives up.
+        with pytest.raises(OperationalError, match="database is locked"), dashboard.begin() as web:
+            web.execute(text("INSERT INTO marks VALUES (1)"))
+        worker.execute(text("UPDATE scores SET score = 40"))
+
+    with dashboard.connect() as web:
+        assert web.scalar(text("SELECT score FROM scores")) == 40
+        assert web.scalar(text("SELECT count(*) FROM marks")) == 0
+
+
+@pytest.mark.usefixtures("tables")
+def test_a_write_of_the_dashboard_waits_for_the_worker_and_goes_through(
+    settings: Settings, engine: Engine
+) -> None:
+    # With the patience it has for real: the worker lets go after a moment.
+    dashboard = create_database_engine(settings, write_lock_at_begin=False)
+    worker = engine.connect()
+    worker.execute(text("UPDATE scores SET score = 40"))
+    timer = threading.Timer(0.3, worker.commit)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with dashboard.begin() as web:
+            web.execute(text("INSERT INTO marks VALUES (1)"))
+        waited = time.monotonic() - started
+    finally:
+        timer.join()
+        worker.close()
+        dashboard.dispose()
+
+    assert waited >= 0.25
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM marks")) == 1
+        assert connection.scalar(text("SELECT score FROM scores")) == 40
+
+
+@pytest.mark.usefixtures("tables")
+def test_the_dashboard_reads_while_the_worker_writes(engine: Engine, dashboard: Engine) -> None:
+    with engine.begin() as worker:
+        worker.execute(text("UPDATE scores SET score = 40"))
+        started = time.monotonic()
+        with dashboard.connect() as web:
+            # At once, and what was committed last: a page never waits for the worker.
+            assert web.scalar(text("SELECT score FROM scores")) == 0
+        assert time.monotonic() - started < 0.15
+
+
+@pytest.mark.usefixtures("tables")
+def test_two_pages_are_read_at_the_same_time(dashboard: Engine) -> None:
+    with dashboard.connect() as first, dashboard.connect() as second:
+        assert first.scalar(text("SELECT score FROM scores")) == 0
+        # A transaction of the dashboard takes no lock that another would wait for.
+        assert second.scalar(text("SELECT score FROM scores")) == 0
+
+
+def test_a_statement_waits_ten_seconds_for_a_lock(engine: Engine) -> None:
+    assert database.BUSY_SECONDS == 10
+    with engine.connect() as connection:
+        assert connection.scalar(text("PRAGMA busy_timeout")) == 10_000
 
 
 def test_migrations_build_what_the_models_describe(settings: Settings, engine: Engine) -> None:
@@ -448,3 +540,47 @@ def test_the_items_of_a_cluster_are_found_through_an_index(
         ).all()
 
     assert "ix_items_cluster_id" in str(plan)
+
+
+# What the reader marks
+
+
+def states(engine: Engine) -> list[tuple[str, str | None, str | None]]:
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("SELECT item_id, read_at, bookmarked_at FROM item_state ORDER BY item_id")
+        )
+        return [tuple(row) for row in rows]
+
+
+def test_an_item_has_one_state_and_takes_it_with_it(settings: Settings, engine: Engine) -> None:
+    migrate(settings)
+    add_item(engine, "gone", "Title")
+    add_item(engine, "kept", "Title")
+    mark = text("INSERT INTO item_state (item_id, read_at) VALUES (:item, '2026-12-18 12:00:00')")
+    with engine.begin() as connection:
+        connection.execute(mark, [{"item": "gone"}, {"item": "kept"}])
+
+    # One row for an item, and none for an item that is not stored.
+    for item in ("kept", "no-such-item"):
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(mark, {"item": item})
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM items WHERE id = 'gone'"))
+
+    assert states(engine) == [("kept", "2026-12-18 12:00:00", None)]
+
+
+def test_items_stored_before_there_was_a_state_have_none(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate_to(engine, "0010")
+    add_item(engine, "a", "Patch for CVE-2026-1000")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO item_cves VALUES ('a', 'CVE-2026-1000', 0)"))
+
+    migrate(settings)
+
+    assert states(engine) == []
+    # The table of items was not touched: the mentions are what they were.
+    assert mentions(engine) == [("a", "CVE-2026-1000")]

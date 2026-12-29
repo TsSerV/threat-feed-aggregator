@@ -12,10 +12,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, Row, func, select
+from sqlalchemy import ColumnElement, Connection, Integer, Row, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
-from threat_feed_aggregator.models import Item, ItemCve, SourceState
+from threat_feed_aggregator.models import Item, ItemCve, ItemState, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.scoring import PRIORITY, STORED
 from threat_feed_aggregator.sources import Source
@@ -112,6 +112,41 @@ class Day:
     total: int
     # How many more are stored only, and not shown.
     left_out: int
+    # How many of the shown ones the reader has not marked as read.
+    unread: int
+    # The number of the item that was stored last when the day was read: `newest_row`.
+    last: int
+
+
+# SQLite numbers the rows of a table in the order they are stored, and a row keeps its
+# number. The table of items is never built anew (docs/architecture.md, section 4), so the
+# numbers stay in that order.
+_row_number = literal_column("items.rowid", Integer)
+
+
+def newest_row(connection: Connection) -> int:
+    """The number of the item that was stored last, and 0 while there is none.
+
+    With it a page says which items it knew of. The time of an item cannot say that: the
+    worker gives an item the time at which its cycle began, and stores it some seconds
+    later, so an item can be older by its time than a page that was made before it was
+    there.
+    """
+    return connection.scalar(select(func.max(_row_number)).select_from(Item)) or 0
+
+
+def stored_by(row: int) -> ColumnElement[bool]:
+    """The items that were there when the item with that number was the newest."""
+    return _row_number <= row
+
+
+def shown_since(moment: datetime) -> ColumnElement[bool]:
+    """The items published after a moment that a page shows.
+
+    Only one band hides an item. Any other is shown, so that a row is never lost from sight
+    because of a band this release does not know.
+    """
+    return (Item.published_at > moment) & (Item.band != STORED)
 
 
 def load_day(connection: Connection, moment: datetime, *, limit: int, others: int = 0) -> Day:
@@ -122,12 +157,13 @@ def load_day(connection: Connection, moment: datetime, *, limit: int, others: in
     Only the items of that time make a cluster here: an older item about the same CVE is
     neither a row nor one of the others.
     """
-    newer = Item.published_at > moment
-    # Only one band hides an item. Any other is shown, so that a row is never lost from sight
-    # because of a band this release does not know.
-    shown = Item.band != STORED
-    total = connection.scalar(select(func.count()).select_from(Item).where(newer, shown)) or 0
-    left_out = connection.scalar(select(func.count()).select_from(Item).where(newer, ~shown)) or 0
+    shown = shown_since(moment)
+    hidden = (Item.published_at > moment) & (Item.band == STORED)
+    read = select(ItemState.item_id).where(ItemState.read_at.is_not(None))
+    count = select(func.count()).select_from(Item)
+    total = connection.scalar(count.where(shown)) or 0
+    left_out = connection.scalar(count.where(hidden)) or 0
+    unread = connection.scalar(count.where(shown, Item.id.not_in(read))) or 0
 
     # An item without a cluster is a story of its own. A cluster is named after an item that
     # is in it, so the id of an item without one is the name of no cluster.
@@ -141,7 +177,7 @@ def load_day(connection: Connection, moment: datetime, *, limit: int, others: in
             func.row_number().over(partition_by=story, order_by=order).label("place"),
             func.count().over(partition_by=story).label("size"),
         )
-        .where(newer, shown)
+        .where(shown)
         .subquery()
     )
     of = numbered.c
@@ -156,7 +192,15 @@ def load_day(connection: Connection, moment: datetime, *, limit: int, others: in
         more = select(numbered).where(of.story.in_(stories), of.place > 1, of.place <= others + 1)
         for row in connection.execute(more.order_by(of.place)):
             rest[stories[row.story]].items.append(_item(row))
-    return Day(items=[_item(row) for row in rows], others=rest, total=total, left_out=left_out)
+    return Day(
+        items=[_item(row) for row in rows],
+        others=rest,
+        total=total,
+        left_out=left_out,
+        unread=unread,
+        # Read in the transaction of the rows above, so it is the newest item they knew of.
+        last=newest_row(connection),
+    )
 
 
 def _item(row: Row[Any]) -> Item:

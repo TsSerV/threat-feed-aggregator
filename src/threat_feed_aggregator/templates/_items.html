@@ -1,6 +1,7 @@
-{# The row of an item, the same wherever items are listed. #}
-{% macro item(row) %}
-<li class="item">
+{# The row of an item, the same wherever items are listed. On the page of a CVE, `cve` is its
+   id: a button of the row names it, and the answer leads back to that page and not to Today. #}
+{% macro item(row, cve="") %}
+<li class="item{% if row.read %} read{% endif %}{% if row.bookmarked %} bookmarked{% endif %}" id="item-{{ row.id }}">
 {% if row.link %}
 <h2 class="item-title"><a href="{{ row.link }}" target="_blank" rel="noopener noreferrer">{{ row.title }}</a></h2>
 {% else %}
@@ -23,6 +24,15 @@
 {# The other items of its cluster. The title of each is what a pointer or a screen reader gets. #}
 <p class="also">{{ row.also }}: {% for other in row.others %}{% if not loop.first %}, {% endif %}{% if other.link %}<a href="{{ other.link }}" target="_blank" rel="noopener noreferrer" title="{{ other.title }}" aria-label="{{ other.name }}: {{ other.title }}">{{ other.name }}</a>{% else %}<span class="unlinked" title="{{ other.title }}">{{ other.name }}</span>{% endif %}{% endfor %}{% if row.more_others %} and {{ row.more_others }} more{% endif %}</p>
 {% endif %}
+{# What the reader marks. Each button is a form of its own, so it works without the script.
+   The script swaps a button for its other state: it finds that label in data-other. #}
+{% set reading = ("unread", "Mark unread", "Mark read") if row.read else ("read", "Mark read", "Mark unread") %}
+{% set keeping = ("unbookmark", "Remove bookmark", "Bookmark") if row.bookmarked else ("bookmark", "Bookmark", "Remove bookmark") %}
+{% set back = ("?cve=" ~ cve|urlencode) if cve else "" %}
+<div class="state">
+<form class="mark-read" method="post" action="/items/{{ row.id }}/{{ reading[0] }}{{ back }}"><button type="submit" data-other="{{ reading[2] }}" aria-label="{{ reading[1] }}: {{ row.title }}">{{ reading[1] }}</button></form>
+<form class="mark-bookmark" method="post" action="/items/{{ row.id }}/{{ keeping[0] }}{{ back }}"><button type="submit" data-other="{{ keeping[2] }}" aria-label="{{ keeping[1] }}: {{ row.title }}">{{ keeping[1] }}</button></form>
+</div>
 </li>
 {% endmacro %}
 {# What is known about a CVE beyond its id, under its heading. #}
@@ -45,6 +55,7 @@
 {% macro credit() %}
 <p class="credit">Known exploited: the CISA KEV catalog. EPSS: the estimated chance of exploitation in the next 30 days, from <a href="https://www.first.org/epss/" target="_blank" rel="noopener noreferrer">FIRST</a>. CVSS scores and descriptions: the NVD, which also passes on the scores of others. This product uses the NVD API but is not endorsed or certified by the NVD.</p>
 {% endmacro %}
-{% macro keys() %}
-<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open.</p>
+{# `marks` on a page whose rows have the buttons that the last two keys press. #}
+{% macro keys(marks=false) %}
+<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, <kbd>o</kbd> open{% if marks %}, <kbd>m</kbd> read or unread, <kbd>b</kbd> bookmark{% endif %}.</p>
 {% endmacro %}

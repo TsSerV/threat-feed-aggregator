@@ -12,6 +12,7 @@ from threat_feed_aggregator.normalise import CleanEntry, normalise
 from threat_feed_aggregator.rss import Entry
 from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.sources import Source
+from threat_feed_aggregator.state import bookmark, mark_read, mark_unread
 from threat_feed_aggregator.store import (
     Day,
     NamedCves,
@@ -22,6 +23,7 @@ from threat_feed_aggregator.store import (
     load_day,
     load_items_naming,
     load_source_states,
+    newest_row,
     save_source_state,
     store_entries,
 )
@@ -296,13 +298,14 @@ def test_storing_is_part_of_the_callers_transaction(engine: Engine) -> None:
         assert [item.url for item in stored(connection)] == ["https://example.com/kept"]
 
 
-def test_text_is_stored_as_data_whatever_it_says(connection: Connection, engine: Engine) -> None:
+def test_text_is_stored_as_data_whatever_it_says(connection: Connection) -> None:
     hostile = "'); DROP TABLE items; -- \" \\ % _ \x00 NULL"
 
     store_entries(connection, CERT, [entry(title=hostile)], now=NOW)
 
     assert [item.title for item in stored(connection)] == [hostile]
-    assert "items" in inspect(engine).get_table_names()
+    # Through the connection that stored it: it holds the write lock until it is done.
+    assert "items" in inspect(connection).get_table_names()
 
 
 def test_times_come_back_in_utc(connection: Connection) -> None:
@@ -515,7 +518,63 @@ def test_items_that_rank_alike_keep_one_order(connection: Connection) -> None:
 def test_a_time_without_items_is_an_empty_day(connection: Connection) -> None:
     day = load_day(connection, EARLIER, limit=10)
 
-    assert (day.items, day.others, day.total, day.left_out) == ([], {}, 0, 0)
+    assert (day.items, day.others, day.total, day.left_out, day.unread) == ([], {}, 0, 0, 0)
+    assert day.last == 0
+
+
+# What the reader has read, in what the dashboard reads
+
+
+def test_the_unread_items_of_a_day_are_counted(connection: Connection) -> None:
+    batch = [entry(name, published_at=NOW - timedelta(hours=1)) for name in "abcdef"]
+    store_entries(
+        connection, CERT, [*batch, entry("old", published_at=NOW - timedelta(days=3))], now=NOW
+    )
+    rank(connection, e=(0, "stored"), f=(0, "stored"))
+    ids = {name: item_id(f"https://example.com/{name}") for name in "abcdef"}
+    mark_read(connection, ids["a"], now=NOW)
+    # Marked, and not as read: one that is bookmarked, and one that was read and is not now.
+    bookmark(connection, ids["b"], now=NOW)
+    mark_read(connection, ids["c"], now=NOW)
+    mark_unread(connection, ids["c"])
+    # Read, and not shown.
+    mark_read(connection, ids["e"], now=NOW)
+
+    day = load_day(connection, NOW - timedelta(hours=24), limit=10)
+
+    # b, c and d. Not the one that is read, not the two that are stored only, and not the
+    # one from before the time.
+    assert (day.total, day.left_out, day.unread) == (4, 2, 3)
+
+
+def test_a_day_says_which_item_was_the_newest_when_it_was_read(connection: Connection) -> None:
+    assert newest_row(connection) == 0
+    store_entries(connection, CERT, [entry("a"), entry("b")], now=NOW)
+    first = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
+    # Stored last, whatever its date and whether or not it is shown.
+    store_entries(connection, CERT, [entry("old", published_at=NOW - timedelta(days=30))], now=NOW)
+    rank(connection, old=(0, "stored"))
+    second = load_day(connection, EARLIER - timedelta(hours=1), limit=10)
+
+    assert 0 < first.last < second.last
+    assert second.last == newest_row(connection)
+    assert names(first.items) == names(second.items)
+
+
+def test_the_unread_are_counted_whether_or_not_they_have_a_row(connection: Connection) -> None:
+    batch = [
+        entry(str(minute), published_at=NOW - timedelta(minutes=minute)) for minute in range(1, 9)
+    ]
+    store_entries(connection, CERT, batch, now=NOW)
+    cluster(connection, "story", "1", "2", "3")
+    mark_read(connection, item_id("https://example.com/2"), now=NOW)
+    mark_read(connection, item_id("https://example.com/8"), now=NOW)
+
+    day = load_day(connection, NOW - timedelta(hours=1), limit=2, others=1)
+
+    # Under another row, and past the end of the rows that were read.
+    assert names(day.items) == ["1", "4"]
+    assert (day.total, day.unread) == (8, 6)
 
 
 # Clusters in what the dashboard reads

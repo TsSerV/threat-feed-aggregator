@@ -205,6 +205,11 @@ kbd {
   border-top: 1px solid var(--line);
 }
 
+/* Where a button of a row leads back to: the row, with some air above it. */
+.item {
+  scroll-margin-top: 1rem;
+}
+
 .item-title,
 .cve-title {
   margin: 0;
@@ -357,6 +362,57 @@ kbd {
 
 .also a:visited {
   color: var(--visited);
+}
+
+/* What the reader marks: the two buttons of a row, and the one for the whole day. A button
+   is as tall as a finger needs and looks like a line of small text. */
+
+.state {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  margin: 0.25rem 0 -0.75rem;
+}
+
+.state button,
+.day button {
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--link);
+  font: inherit;
+  font-size: 0.8125rem;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+  cursor: pointer;
+}
+
+.state button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.day {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 1.25rem;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* A read item steps back, in both themes: its title is no longer the colour of a link. */
+.read .item-title a,
+.read .item-title a:visited,
+.read .item-excerpt {
+  color: var(--muted);
+}
+
+.bookmarked .item-title a::before {
+  content: "\2605\00a0";
+  color: var(--warning);
 }
 
 /* The list of CVEs, and the page of one */

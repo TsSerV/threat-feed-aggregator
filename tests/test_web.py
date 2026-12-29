@@ -19,17 +19,18 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from sqlalchemy import update
+from sqlalchemy import select, update
 
-from threat_feed_aggregator import epss, nvd, web
-from threat_feed_aggregator.database import migrate
+from threat_feed_aggregator import database, epss, nvd, web
+from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.models import Item, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
 from threat_feed_aggregator.sources import Source
-from threat_feed_aggregator.store import save_source_state, store_entries
+from threat_feed_aggregator.state import bookmark, load_states, mark_read
+from threat_feed_aggregator.store import item_id, newest_row, save_source_state, store_entries
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 CERT = Source.model_validate(
@@ -44,7 +45,7 @@ CONTENT_SECURITY_POLICY = (
 SECURITY_HEADERS = {
     "content-security-policy": CONTENT_SECURITY_POLICY,
     "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    "referrer-policy": "same-origin",
     "cross-origin-opener-policy": "same-origin",
     "cross-origin-resource-policy": "same-origin",
     "x-frame-options": "DENY",
@@ -71,7 +72,21 @@ class Browser:
         self.app = app
         self.show_errors_as_pages = show_errors_as_pages
 
-    def request(self, method: str, path: str, *, host: str | None = None) -> httpx.Response:
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        host: str | None = None,
+        says: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """`says` is what the browser tells about where a request that changes something
+        comes from. Left out, it is what a browser of today says of a form on a page of
+        the dashboard itself.
+        """
+        if says is None:
+            says = {} if method in ("GET", "HEAD") else {"sec-fetch-site": "same-origin"}
+
         async def send() -> httpx.Response:
             transport = httpx.ASGITransport(
                 app=self.app, raise_app_exceptions=not self.show_errors_as_pages
@@ -80,13 +95,16 @@ class Browser:
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://127.0.0.1:8000"
             ) as client:
-                headers = {} if host is None else {"host": host}
+                headers = says if host is None else {**says, "host": host}
                 return await client.request(method, path, headers=headers)
 
         return asyncio.run(send())
 
     def get(self, path: str, *, host: str | None = None) -> httpx.Response:
         return self.request("GET", path, host=host)
+
+    def post(self, path: str, *, says: dict[str, str] | None = None) -> httpx.Response:
+        return self.request("POST", path, says=says)
 
 
 @pytest.fixture
@@ -248,6 +266,28 @@ def client(app: FastAPI) -> Browser:
     return Browser(app)
 
 
+# The worker on the same file
+
+
+def test_a_page_does_not_wait_for_the_worker(
+    app: FastAPI, client: Browser, settings: Settings
+) -> None:
+    add_items(app, entry("a"))
+    worker = create_database_engine(settings)
+    try:
+        # A transaction of the worker holds the write lock from its start to its end.
+        with worker.begin() as connection:
+            connection.execute(update(Item).values(score=40))
+            started = time.monotonic()
+            page = client.get("/").text
+            waited = time.monotonic() - started
+    finally:
+        worker.dispose()
+
+    assert paths(page) == ["a"]
+    assert waited < 1
+
+
 # Pages
 
 
@@ -265,6 +305,13 @@ def test_the_front_page_is_a_complete_html_document(client: Browser) -> None:
     assert '<link rel="stylesheet" href="/static/app.css">' in page
     assert '<main id="main">' in page
     assert "<h1>" in page
+
+
+# Where a form of a page may be sent.
+MARKS = re.compile(
+    r"/items/[0-9a-f]{64}/(read|unread|bookmark|unbookmark)(\?cve=CVE-[0-9-]+)?"
+    r"|/today/read\?at=[0-9]+&last=[0-9]+"
+)
 
 
 def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
@@ -305,10 +352,12 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
         for _tag, attributes in markup.tags:
             assert "style" not in attributes
             assert not [name for name in attributes if name.startswith("on")]
-            for name in ("src", "action", "formaction"):
-                assert (attributes.get(name) or "/").startswith(
-                    "/static/"
-                ) or name not in attributes
+            assert (attributes.get("src") or "/static/").startswith("/static/")
+            assert "formaction" not in attributes
+            # A form is sent to the dashboard itself, to one of the requests that mark.
+            if "action" in attributes:
+                assert MARKS.fullmatch(attributes["action"] or "")
+                assert attributes["method"] == "post"
         # The only addresses on another site are the links to the articles, and the link to
         # the public record of a CVE.
         found = [
@@ -1873,7 +1922,7 @@ def test_a_cve_named_very_often_shows_its_newest_items(app: FastAPI, client: Bro
 
     page = client.get("/vulnerabilities/CVE-2026-1000").text
 
-    assert page.count('<li class="item">') == 200
+    assert page.count('<li class="item"') == 200
     assert "https://news.example/200" in page
     assert "https://news.example/201" not in page
     assert (
@@ -1929,17 +1978,29 @@ def test_the_page_offers_keys_that_only_the_script_switches_on(
     # Hidden in the markup: without the script the keys do nothing, and the hint would lie.
     assert (
         '<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, '
-        "<kbd>o</kbd> open.</p>"
+        "<kbd>o</kbd> open, <kbd>m</kbd> read or unread, <kbd>b</kbd> bookmark.</p>"
     ) in page
     assert '<script src="/static/app.js" defer></script>' in page
 
 
-@pytest.mark.parametrize("path", ["/vulnerabilities", "/vulnerabilities/CVE-2026-1000"])
-def test_the_pages_about_cves_offer_the_same_keys(path: str, app: FastAPI, client: Browser) -> None:
+def test_the_page_of_a_cve_offers_the_same_keys(app: FastAPI, client: Browser) -> None:
     add_items(app, entry(cves=("CVE-2026-1000",)))
 
-    page = client.get(path).text
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
 
+    assert (
+        '<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, '
+        "<kbd>o</kbd> open, <kbd>m</kbd> read or unread, <kbd>b</kbd> bookmark.</p>"
+    ) in page
+    assert '<script src="/static/app.js" defer></script>' in page
+
+
+def test_the_list_of_cves_offers_the_keys_that_work_there(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+
+    page = client.get("/vulnerabilities").text
+
+    # Nothing is marked on this page.
     assert (
         '<p class="keys" id="keys" hidden>Keys: <kbd>j</kbd> next, <kbd>k</kbd> previous, '
         "<kbd>o</kbd> open.</p>"
@@ -1953,20 +2014,24 @@ def test_the_keys_move_through_items_and_through_cves(client: Browser) -> None:
     assert '".item-title a, .cve-title a"' in script
 
 
-def test_the_script_is_small_and_only_moves_the_focus(client: Browser) -> None:
+def test_the_script_is_small_and_talks_to_the_dashboard_alone(client: Browser) -> None:
     response = client.get("/static/app.js")
     script = response.text
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/javascript")
     assert response.headers["cache-control"] == "no-cache"
-    # It writes nothing into the page and talks to nobody.
+    # It writes no markup into the page, keeps nothing, and names no address of its own.
     for forbidden in (
         "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "Function(",
-        "fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "localStorage", "cookie", "http",
+        "XMLHttpRequest", "WebSocket", "sendBeacon", "localStorage", "cookie", "http",
     ):  # fmt: skip
         assert forbidden not in script
-    for key in ('"j"', '"k"', '"o"'):
+    # One request, and it goes where a form of the page goes: the form is sent in the
+    # background, so that the page need not be read anew.
+    assert script.count("fetch(") == 1
+    assert 'fetch(form.action, { method: "POST", redirect: "manual" })' in script
+    for key in ('"j"', '"k"', '"o"', '"m"', '"b"'):
         assert key in script
 
 
@@ -2064,7 +2129,7 @@ def test_a_request_for_any_other_host_name_is_refused(host: str, client: Browser
         assert "Today" not in response.text
 
 
-def raw_status(app: FastAPI, headers: list[tuple[bytes, bytes]]) -> object:
+def raw_status(app: FastAPI, headers: list[tuple[bytes, bytes]], method: str = "GET") -> object:
     """Send a request that a well-behaved client could not, and return the status."""
     sent: list[dict[str, object]] = []
 
@@ -2078,7 +2143,7 @@ def raw_status(app: FastAPI, headers: list[tuple[bytes, bytes]]) -> object:
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "GET",
+        "method": method,
         "scheme": "http",
         "path": "/",
         "raw_path": b"/",
@@ -2100,6 +2165,706 @@ def test_a_request_must_name_one_host(app: FastAPI) -> None:
     assert raw_status(app, [ours, theirs]) == 400
     assert raw_status(app, [theirs, ours]) == 400
     assert raw_status(app, [ours, ours]) == 400
+
+
+# Requests that change something
+
+OWN_PAGE = {"sec-fetch-site": "same-origin"}
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+def test_a_request_that_changes_something_must_come_from_the_dashboard(
+    method: str, client: Browser
+) -> None:
+    refused = client.request(method, "/", says={})
+
+    assert refused.status_code == 403
+    assert refused.headers["content-type"] == "text/plain; charset=utf-8"
+    assert refused.text == "This request did not come from a page of the dashboard.\n"
+    assert {name: refused.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+    assert refused.headers["cache-control"] == "no-store"
+    # From its own page it gets as far as the page, which is only read.
+    assert client.request(method, "/", says=OWN_PAGE).status_code == 405
+
+
+def test_a_request_that_only_reads_needs_to_say_nothing(client: Browser) -> None:
+    assert client.request("GET", "/", says={}).status_code == 200
+    # Another site may link here, and a typed address comes from none.
+    for site in ("cross-site", "same-site", "none"):
+        assert client.request("GET", "/", says={"sec-fetch-site": site}).status_code == 200
+    # HEAD only reads too: it gets as far as the page, which answers GET alone.
+    assert client.request("HEAD", "/", says={}).status_code == 405
+    assert client.request("HEAD", "/", says={"sec-fetch-site": "cross-site"}).status_code == 405
+
+
+@pytest.mark.parametrize(
+    "site", ["cross-site", "same-site", "none", "", "SAME-ORIGIN", "same-origin, same-origin"]
+)
+def test_what_the_browser_says_of_the_site_decides(site: str, client: Browser) -> None:
+    # Another port of this machine is the same site and another origin. The origin of the
+    # dashboard next to it changes nothing: a page cannot write this header, and it can try
+    # to have the other one sent.
+    says = {"sec-fetch-site": site, "origin": "http://127.0.0.1:8000"}
+
+    assert client.post("/", says=says).status_code == 403
+
+
+def test_a_page_of_the_dashboard_may_change_something_whatever_origin_is_sent(
+    client: Browser,
+) -> None:
+    # A browser sends "null" for a form on a page that asks for no referrer.
+    for origin in ("http://127.0.0.1:8000", "null", "http://other.example"):
+        says = {"sec-fetch-site": "same-origin", "origin": origin}
+
+        assert client.post("/", says=says).status_code == 405
+
+
+@pytest.mark.parametrize(
+    ("host", "origin"),
+    [
+        ("127.0.0.1:8000", "http://127.0.0.1:8000"),
+        ("localhost:8000", "http://localhost:8000"),
+        ("localhost", "http://localhost"),
+        ("LOCALHOST:8000", "http://localhost:8000"),
+        ("localhost:8000", "HTTP://LOCALHOST:8000"),
+        ("[::1]:8000", "http://[::1]:8000"),
+    ],
+)
+def test_a_browser_that_says_only_the_origin_is_believed_when_it_is_the_dashboards(
+    host: str, origin: str, client: Browser
+) -> None:
+    answer = client.request("POST", "/", host=host, says={"origin": origin})
+
+    assert answer.status_code == 405
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "null",
+        "",
+        "http://attacker.example",
+        "http://attacker.example:8000",
+        # Another program on this machine.
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1",
+        # Another name of this machine than the one the request is for.
+        "http://localhost:8000",
+        # Nothing here is served with TLS.
+        "https://127.0.0.1:8000",
+        "http://127.0.0.1:8000/",
+        "http://127.0.0.1:8000.attacker.example",
+        "http://attacker.example/http://127.0.0.1:8000",
+        "127.0.0.1:8000",
+        "http://127.0.0.1:8000, http://127.0.0.1:8000",
+    ],
+)
+def test_any_other_origin_is_refused(origin: str, client: Browser) -> None:
+    assert client.post("/", says={"origin": origin}).status_code == 403
+
+
+def test_a_header_given_twice_is_believed_in_neither_form(app: FastAPI) -> None:
+    host = (b"host", b"127.0.0.1:8000")
+    own_site, other_site = (b"sec-fetch-site", b"same-origin"), (b"sec-fetch-site", b"cross-site")
+    ours, theirs = (b"origin", b"http://127.0.0.1:8000"), (b"origin", b"http://attacker.example")
+
+    assert raw_status(app, [host, own_site], "POST") == 405
+    assert raw_status(app, [host, ours], "POST") == 405
+    for headers in (
+        [own_site, own_site],
+        [own_site, other_site],
+        [other_site, own_site],
+        [ours, ours],
+        [ours, theirs],
+        [theirs, ours],
+        # The site is said and is not ours: the origin is not asked.
+        [other_site, ours],
+    ):
+        assert raw_status(app, [host, *headers], "POST") == 403
+
+
+def test_the_host_is_checked_before_where_a_request_comes_from(client: Browser) -> None:
+    says = {"sec-fetch-site": "same-origin", "origin": "http://attacker.example:8000"}
+
+    assert client.request("POST", "/", host="attacker.example:8000", says=says).status_code == 400
+
+
+# What the reader marks
+
+
+def id_of(path: str) -> str:
+    return item_id(f"https://news.example/{path}")
+
+
+def marked(app: FastAPI) -> dict[str, tuple[bool, bool]]:
+    """What is marked: for each such item whether it is read and whether it is bookmarked,
+    by the last part of its address.
+    """
+    with app.state.engine.connect() as connection:
+        urls = dict(connection.execute(select(Item.id, Item.url)).all())
+        states = load_states(connection, list(urls))
+    return {
+        urls[item].rpartition("/")[2]: (state.read, state.bookmarked)
+        for item, state in states.items()
+    }
+
+
+def mark(app: FastAPI, path: str, *, read: bool = False, bookmarked: bool = False) -> None:
+    """Mark a stored item, as a request of the reader would."""
+    with app.state.engine.begin() as connection:
+        if read:
+            mark_read(connection, id_of(path), now=NOW)
+        if bookmarked:
+            bookmark(connection, id_of(path), now=NOW)
+
+
+def state_forms(page: str, path: str) -> str:
+    """The forms of the row of one item."""
+    row = page.split(f'id="item-{id_of(path)}"')[1].split("</li>")[0]
+    return row.split('<div class="state">')[1].split("</div>")[0].strip()
+
+
+def test_a_row_has_a_button_for_each_thing_the_reader_can_mark(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a", title="A flaw in Example Server"))
+    a = id_of("a")
+
+    page = client.get("/").text
+
+    assert f'<li class="item" id="item-{a}">' in page
+    assert state_forms(page, "a") == (
+        f'<form class="mark-read" method="post" action="/items/{a}/read">'
+        '<button type="submit" data-other="Mark unread" '
+        'aria-label="Mark read: A flaw in Example Server">Mark read</button></form>\n'
+        f'<form class="mark-bookmark" method="post" action="/items/{a}/bookmark">'
+        '<button type="submit" data-other="Remove bookmark" '
+        'aria-label="Bookmark: A flaw in Example Server">Bookmark</button></form>'
+    )
+
+
+def test_a_read_item_says_so_and_can_be_marked_unread(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b", minutes_ago=70))
+    mark(app, "a", read=True)
+    a = id_of("a")
+
+    page = client.get("/").text
+
+    assert f'<li class="item read" id="item-{a}">' in page
+    assert (
+        f'<form class="mark-read" method="post" action="/items/{a}/unread">'
+        '<button type="submit" data-other="Mark read" aria-label="Mark unread: Title">'
+        "Mark unread</button></form>"
+    ) in state_forms(page, "a")
+    assert f'action="/items/{a}/bookmark"' in state_forms(page, "a")
+    # The other item is as it was.
+    assert f'<li class="item" id="item-{id_of("b")}">' in page
+
+
+def test_a_bookmarked_item_says_so_and_the_bookmark_can_be_removed(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    mark(app, "a", bookmarked=True)
+    a = id_of("a")
+
+    page = client.get("/").text
+
+    assert f'<li class="item bookmarked" id="item-{a}">' in page
+    assert (
+        f'<form class="mark-bookmark" method="post" action="/items/{a}/unbookmark">'
+        '<button type="submit" data-other="Bookmark" aria-label="Remove bookmark: Title">'
+        "Remove bookmark</button></form>"
+    ) in state_forms(page, "a")
+    assert f'action="/items/{a}/read"' in state_forms(page, "a")
+
+
+def test_an_item_can_be_both(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+    mark(app, "a", read=True, bookmarked=True)
+
+    assert f'<li class="item read bookmarked" id="item-{id_of("a")}">' in client.get("/").text
+
+
+def test_the_rows_of_a_cve_lead_back_to_its_page(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)))
+    mark(app, "a", read=True)
+    a = id_of("a")
+
+    page = client.get("/vulnerabilities/CVE-2026-1000").text
+
+    assert f'<li class="item read" id="item-{a}">' in page
+    forms = state_forms(page, "a")
+    # The form names the CVE, and not an address: the way back is built from the id.
+    assert f'action="/items/{a}/unread?cve=CVE-2026-1000"' in forms
+    assert f'action="/items/{a}/bookmark?cve=CVE-2026-1000"' in forms
+
+
+def test_the_list_of_cves_has_nothing_to_mark(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)))
+
+    page = client.get("/vulnerabilities").text
+
+    assert "<form" not in page
+    assert "<button" not in page
+
+
+def test_the_title_in_a_button_is_text_whatever_it_says(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", title='"><script>alert(1)</script>'))
+
+    page = client.get("/").text
+
+    assert "<script>alert" not in page
+    assert 'aria-label="Mark read: &#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"' in page
+
+
+# The requests that mark
+
+
+@pytest.mark.parametrize(
+    ("change", "before", "after"),
+    [
+        ("read", (False, False), (True, False)),
+        ("read", (True, True), (True, True)),
+        ("unread", (True, True), (False, True)),
+        ("bookmark", (True, False), (True, True)),
+        ("unbookmark", (True, True), (True, False)),
+    ],
+)
+def test_a_request_marks_one_item_and_leads_back_to_its_row(
+    change: str,
+    before: tuple[bool, bool],
+    after: tuple[bool, bool],
+    app: FastAPI,
+    client: Browser,
+) -> None:
+    add_items(app, entry("a"), entry("b"))
+    mark(app, "a", read=before[0], bookmarked=before[1])
+    mark(app, "b", bookmarked=True)
+
+    answer = client.post(f"/items/{id_of('a')}/{change}")
+
+    # Back to the page, so that a reload does not send the request again, and to the row.
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"/#item-{id_of('a')}"
+    assert answer.content == b""
+    assert marked(app) == {"a": after, "b": (False, True)}
+    assert {name: answer.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+    assert answer.headers["cache-control"] == "no-store"
+
+
+def test_unmarking_what_was_never_marked_is_no_error(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    assert client.post(f"/items/{id_of('a')}/unread").status_code == 303
+    assert client.post(f"/items/{id_of('a')}/unbookmark").status_code == 303
+    assert marked(app) == {}
+
+
+def test_a_request_from_the_page_of_a_cve_leads_back_there(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)))
+    a = id_of("a")
+
+    answer = client.post(f"/items/{a}/read?cve=CVE-2026-1000")
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"/vulnerabilities/CVE-2026-1000#item-{a}"
+    assert marked(app) == {"a": (True, False)}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Not the id of a CVE, in the one form ids are stored in.
+        "?cve=https://attacker.example/",
+        "?cve=//attacker.example/",
+        "?cve=/%5Cattacker.example/",
+        "?cve=attacker.example",
+        "?cve=/vulnerabilities/CVE-2026-1000",
+        "?cve=/",
+        "?cve=",
+        "?cve=cve-2026-1000",
+        "?cve=CVE-2026-1000/",
+        "?cve=CVE-2026-1000/../..",
+        "?cve=CVE-2026-1000%2F..%2F..%2F%2Fattacker.example",
+        "?cve=CVE-2026-1000%0d%0aSet-Cookie:%20a=b",
+        "?cve=CVE-2026-1000%23x",
+        "?cve=CVE-2026-1000%3Fx=1",
+        "?cve=CVE-2026-1000%20",
+        "?cve=%20CVE-2026-1000",
+        "?cve=CVE-2026-1000,CVE-2026-2000",
+        "?cve=CVE%E2%80%912026%E2%80%911000",
+        # Two ids: which one counts depends on who reads the request, so neither does.
+        "?cve=CVE-2026-1000&cve=CVE-2026-1000",
+        "?cve=CVE-2026-1000&cve=CVE-2026-2000",
+        # A request names no address. One that does is not listened to.
+        "?next=/vulnerabilities/CVE-2026-1000",
+        "?next=https://attacker.example/",
+        "?next=//attacker.example/",
+        "?url=https://attacker.example/&redirect=https://attacker.example/",
+    ],
+)
+def test_a_request_leads_only_to_today_or_to_the_page_of_a_cve(
+    query: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a", cves=("CVE-2026-1000",)))
+    a = id_of("a")
+
+    answer = client.post(f"/items/{a}/read{query}")
+
+    # Whatever else is said leads to Today. The item is marked all the same.
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"/#item-{a}"
+    assert marked(app) == {"a": (True, False)}
+
+
+def test_the_way_back_is_built_from_the_id_and_from_nothing_else(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    # An id in the right form, of a CVE that no item names: the way back is a page of the
+    # dashboard all the same, which says that it has no such page.
+    answer = client.post(f"/items/{a}/read?cve=CVE-1999-0001")
+
+    assert answer.headers["location"] == f"/vulnerabilities/CVE-1999-0001#item-{a}"
+    assert client.get("/vulnerabilities/CVE-1999-0001").status_code == 404
+
+
+@pytest.mark.parametrize("change", ["read", "unread", "bookmark", "unbookmark"])
+@pytest.mark.parametrize(
+    "item",
+    [
+        "0" * 64,
+        "no-such-item",
+        "A" * 64,
+        "0" * 63,
+        "0" * 65,
+        "%27%20OR%201%3D1%20--",
+        "..",
+    ],
+)
+def test_an_item_that_is_not_stored_is_not_found(
+    change: str, item: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+
+    answer = client.post(f"/items/{item}/{change}")
+
+    assert answer.status_code == 404
+    assert "<title>Not found - Threat Feed Aggregator</title>" in answer.text
+    assert item not in answer.text
+    assert marked(app) == {}
+
+
+def test_an_id_must_be_written_as_it_is_stored(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    assert client.post(f"/items/{id_of('a').upper()}/read").status_code == 404
+    assert client.post(f"/items/{id_of('a')}/read/").status_code == 404
+    assert client.post(f"/items/{id_of('a')}").status_code == 404
+    assert client.post(f"/items/{id_of('a')}/delete").status_code == 404
+    assert marked(app) == {}
+
+
+@pytest.mark.parametrize("change", ["read", "unread", "bookmark", "unbookmark"])
+def test_marking_is_not_done_by_reading_an_address(
+    change: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+
+    answer = client.get(f"/items/{id_of('a')}/{change}")
+
+    # A link, an image or a prefetch of any page must not be able to mark anything.
+    assert answer.status_code == 405
+    assert "<title>Method not allowed - Threat Feed Aggregator</title>" in answer.text
+    assert "This address does not take that kind of request." in answer.text
+    assert marked(app) == {}
+
+
+@pytest.mark.parametrize(
+    "says",
+    [{}, {"sec-fetch-site": "cross-site"}, {"sec-fetch-site": "same-site"}, {"origin": "null"}],
+)
+def test_another_site_cannot_mark_anything(
+    says: dict[str, str], app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+
+    assert client.post(f"/items/{id_of('a')}/read", says=says).status_code == 403
+    assert client.post(f"/items/{id_of('a')}/bookmark", says=says).status_code == 403
+    assert client.post(the_day(app), says=says).status_code == 403
+    assert marked(app) == {}
+
+
+def test_what_a_request_carries_is_not_read(app: FastAPI) -> None:
+    add_items(app, entry("a"))
+    a = id_of("a")
+
+    async def send() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as c:
+            return await c.post(
+                f"/items/{a}/read",
+                headers={"sec-fetch-site": "same-origin"},
+                data={"cve": "CVE-2026-1000", "next": "https://attacker.example/"},
+            )
+
+    answer = asyncio.run(send())
+
+    assert answer.headers["location"] == f"/#item-{a}"
+    assert marked(app) == {"a": (True, False)}
+
+
+def test_marking_changes_no_item(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b"))
+    with app.state.engine.connect() as connection:
+        before = [tuple(row) for row in connection.execute(select(Item).order_by(Item.id))]
+
+    for change in ("read", "bookmark", "unread", "unbookmark", "read"):
+        client.post(f"/items/{id_of('a')}/{change}")
+    client.post(the_day(app))
+
+    with app.state.engine.connect() as connection:
+        assert [tuple(row) for row in connection.execute(select(Item).order_by(Item.id))] == before
+
+
+def test_a_request_waits_for_the_worker_and_says_so_when_it_waited_too_long(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(database, "BUSY_SECONDS", 0.2)
+    app = web.create_app(settings, clock=lambda: NOW)
+    client = Browser(app)
+    add_items(app, entry("a"))
+    worker = create_database_engine(settings)
+    try:
+        with worker.begin() as connection:
+            connection.execute(update(Item).values(score=40))
+            busy = client.post(f"/items/{id_of('a')}/read")
+            day = client.post(f"/today/read?at={at(NOW)}&last=1")
+            # What cannot be the id of an item, or a moment, is answered without a wait:
+            # nothing is asked of the database.
+            started = time.monotonic()
+            for no_id in ("A" * 64, "0" * 63, "0" * 65, id_of("a") + "0", "0" + id_of("a")):
+                assert client.post(f"/items/{no_id}/read").status_code == 404
+            assert client.post(f"/items/{id_of('a')}/delete").status_code == 404
+            assert client.post("/today/read?at=now&last=1").status_code == 400
+            assert client.post(f"/today/read?at={at(NOW)}&last=newest").status_code == 400
+            assert time.monotonic() - started < 0.15
+        # The worker is done: the same request goes through.
+        after = client.post(f"/items/{id_of('a')}/read")
+    finally:
+        worker.dispose()
+        app.state.engine.dispose()
+
+    for answer in (busy, day):
+        assert answer.status_code == 503
+        assert "<title>Service unavailable - Threat Feed Aggregator</title>" in answer.text
+        assert "The database is busy. Try again in a moment." in answer.text
+    assert after.status_code == 303
+
+
+def test_an_error_of_the_database_that_is_no_wait_is_not_called_one(tmp_path: Path) -> None:
+    app = web.create_app(load_settings())  # nothing has run `tfa migrate` on this folder
+    try:
+        answer = Browser(app, show_errors_as_pages=True).post(f"/items/{'0' * 64}/read")
+    finally:
+        app.state.engine.dispose()
+
+    assert answer.status_code == 500
+    assert "The database is busy" not in answer.text
+    assert "<title>Something went wrong - Threat Feed Aggregator</title>" in answer.text
+
+
+# The whole day
+
+
+def at(moment: datetime) -> int:
+    """A moment as a page writes it into its form: the microseconds since 1970."""
+    return (moment - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+
+
+def newest(app: FastAPI) -> int:
+    with app.state.engine.connect() as connection:
+        return newest_row(connection)
+
+
+def the_day(app: FastAPI, moment: datetime = NOW) -> str:
+    """The address that the form of Today is sent to, for a page made at that moment that
+    knew of every item stored so far.
+    """
+    return f"/today/read?at={at(moment)}&last={newest(app)}"
+
+
+def day_form(page: str) -> str:
+    return page.split('<form class="day"')[1].split("</form>")[0]
+
+
+def test_today_says_how_many_items_are_unread_and_offers_to_mark_them_all(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"), entry("b", minutes_ago=70), entry("c", minutes_ago=80))
+    mark(app, "b", read=True)
+
+    page = client.get("/").text
+
+    assert (
+        f'<form class="day" method="post" action="/today/read?at={at(NOW)}&amp;last={newest(app)}">'
+        '<span class="unread"><span id="unread">2</span> unread</span> '
+        '<button type="submit">Mark all as read</button></form>'
+    ) in page
+    assert at(NOW) == 1_797_595_200_000_000
+
+
+def test_a_day_that_is_all_read_offers_nothing(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"), entry("b", minutes_ago=70))
+    mark(app, "a", read=True)
+    mark(app, "b", read=True, bookmarked=True)
+
+    page = client.get("/").text
+
+    assert paths(page) == ["a", "b"]
+    assert '<form class="day"' not in page
+    assert 'id="unread"' not in page
+
+
+def test_the_unread_are_counted_as_the_items_of_the_day_are(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("row"),
+        entry("under-it", minutes_ago=70),
+        entry("hidden", minutes_ago=80),
+        entry("old", minutes_ago=25 * 60),
+        entry("read", minutes_ago=90),
+    )
+    cluster(app, "story", "row", "under-it")
+    rank(app, "hidden", 0, "stored")
+    mark(app, "read", read=True)
+
+    page = client.get("/").text
+
+    # The row and the item listed under it. Not the one that is stored only, and not the
+    # one from before the day.
+    assert '<span id="unread">2</span> unread' in day_form(page)
+
+
+def test_the_whole_day_is_marked_as_read_at_once(app: FastAPI, client: Browser) -> None:
+    add_items(
+        app,
+        entry("row"),
+        entry("under-it", minutes_ago=70),
+        entry("saved", minutes_ago=75),
+        entry("hidden", minutes_ago=80),
+        entry("old", minutes_ago=25 * 60),
+    )
+    cluster(app, "story", "row", "under-it")
+    rank(app, "hidden", 0, "stored")
+    mark(app, "saved", bookmarked=True)
+
+    answer = client.post(the_day(app))
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/"
+    assert marked(app) == {
+        "row": (True, False),
+        "under-it": (True, False),
+        "saved": (True, True),
+    }
+    page = client.get("/").text
+    assert '<form class="day"' not in page
+    assert page.count('<li class="item read') == 2
+
+
+def test_an_item_that_came_after_the_page_was_made_stays_unread(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("shown"))
+    page = client.get("/").text
+    form = re.search(r'action="(/today/read\?at=\d+&amp;last=\d+)"', page)
+    assert form is not None
+    # The worker stores one more while the page is open, published an hour ago like the
+    # other. It says that it saw the item when its cycle began, which was before the page
+    # was made: the time of an item cannot tell what a page showed.
+    with app.state.engine.begin() as connection:
+        store_entries(connection, CERT, [entry("late")], now=NOW - timedelta(minutes=1))
+
+    client.post(form[1].replace("&amp;", "&"))
+
+    assert marked(app) == {"shown": (True, False)}
+
+
+def test_the_day_that_is_marked_is_the_one_of_the_page(app: FastAPI, client: Browser) -> None:
+    # On the page that was made an hour ago: published 24 and a half hours before now.
+    yesterday = entry("yesterday", minutes_ago=24 * 60 + 30)
+    with app.state.engine.begin() as connection:
+        store_entries(connection, CERT, [yesterday, entry("new")], now=NOW - timedelta(hours=2))
+
+    client.post(the_day(app, NOW - timedelta(hours=1)))
+
+    assert marked(app) == {"yesterday": (True, False), "new": (True, False)}
+
+
+def test_a_moment_that_is_still_to_come_is_taken_as_now(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    answer = client.post(the_day(app, NOW + timedelta(days=400)))
+
+    # The day before that moment has no item yet. The day before now has one.
+    assert answer.status_code == 303
+    assert marked(app) == {"a": (True, False)}
+
+
+def test_a_number_beyond_the_newest_item_marks_what_is_stored(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+
+    assert client.post(f"/today/read?at={at(NOW)}&last={'9' * 18}").status_code == 303
+    assert marked(app) == {"a": (True, False)}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "?at=1797595200000000",
+        "?last=1",
+        "?at=&last=1",
+        "?at=now&last=1",
+        "?at=-1&last=1",
+        "?at=1.5&last=1",
+        "?at=1797595200000000&at=1797595200000000&last=1",
+        "?at=17975952000000000000000000000000&last=1",
+        "?at=%D9%A1%D9%A2%D9%A3&last=1",
+        "?at=1797595200000000%20&last=1",
+        "?when=1797595200000000&last=1",
+        "?at=1797595200000000&last=",
+        "?at=1797595200000000&last=newest",
+        "?at=1797595200000000&last=-1",
+        "?at=1797595200000000&last=1&last=1",
+        "?at=1797595200000000&last=9999999999999999999",
+        "?at=1797595200000000&last=%D9%A1",
+        "?at=1797595200000000&last=1%20",
+    ],
+)
+def test_the_day_is_not_marked_without_what_its_page_says(
+    query: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry("a"))
+
+    answer = client.post(f"/today/read{query}")
+
+    assert answer.status_code == 400
+    assert "<title>Bad request - Threat Feed Aggregator</title>" in answer.text
+    assert marked(app) == {}
+
+
+def test_the_day_is_not_marked_by_reading_an_address(app: FastAPI, client: Browser) -> None:
+    add_items(app, entry("a"))
+
+    assert client.get(the_day(app)).status_code == 405
+    assert marked(app) == {}
 
 
 # Health
