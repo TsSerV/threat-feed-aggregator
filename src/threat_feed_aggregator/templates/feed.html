@@ -34,7 +34,7 @@
 <p class="field"><label for="from">From</label> <input type="date" id="from" name="from" value="{{ since }}"></p>
 <p class="field"><label for="to">To</label> <input type="date" id="to" name="to" value="{{ until }}"></p>
 </div>
-<p class="hint">Days are counted in UTC.</p>
+<p class="hint">Days are counted in UTC. An item is kept for {{ kept_days }} days, and a bookmarked one for as long as it is bookmarked.</p>
 <p class="boxes">
 <label><input type="checkbox" name="stack" value="1"{% if asked.stack %} checked{% endif %}> Matches my stack</label>
 <label><input type="checkbox" name="unread" value="1"{% if asked.unread %} checked{% endif %}> Unread</label>

@@ -5,12 +5,12 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import Connection, Engine, event, func, inspect, select, update
+from sqlalchemy import Connection, Engine, event, func, insert, inspect, select, update
 from sqlalchemy.exc import StatementError
 
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.filters import Filters
-from threat_feed_aggregator.models import Item, ItemCve, SourceState
+from threat_feed_aggregator.models import DeletedItem, Item, ItemCve, SourceState
 from threat_feed_aggregator.normalise import CleanEntry, normalise
 from threat_feed_aggregator.rss import Entry
 from threat_feed_aggregator.settings import load_settings
@@ -291,6 +291,63 @@ def test_a_large_batch_is_stored(connection: Connection) -> None:
     assert store_entries(connection, CERT, batch, now=NOW) == 1000
     assert store_entries(connection, CERT, batch, now=NOW) == 0
     assert count(connection) == 1000
+
+
+def forget(connection: Connection, *paths: str) -> None:
+    """Note the items behind these addresses as deleted for their age, as retention.py does
+    for an item that had no date of its own.
+    """
+    rows = [{"item_id": item_id(f"https://example.com/{path}")} for path in paths]
+    connection.execute(insert(DeletedItem), rows)
+
+
+def test_an_entry_whose_item_was_deleted_for_its_age_is_not_stored_again(
+    connection: Connection,
+) -> None:
+    forget(connection, "gone")
+
+    assert store_entries(connection, CERT, [entry("gone", cves=("CVE-2026-1000",))], now=NOW) == 0
+
+    assert count(connection) == 0
+    assert mentions(connection) == []
+
+
+def test_the_other_entries_of_a_batch_are_stored_with_what_they_name(
+    connection: Connection,
+) -> None:
+    forget(connection, "gone", "gone-too")
+    batch = [
+        entry("gone", cves=("CVE-2026-1000",)),
+        entry("new", cves=("CVE-2026-2000", "CVE-2026-3000")),
+        entry("gone-too"),
+        entry("newer", cves=("CVE-2026-1000",)),
+    ]
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 2
+
+    assert [item.url.rpartition("/")[2] for item in stored(connection)] == ["new", "newer"]
+    assert mentions(connection) == [
+        ("new", "CVE-2026-2000"),
+        ("new", "CVE-2026-3000"),
+        ("newer", "CVE-2026-1000"),
+    ]
+
+
+def test_a_batch_of_nothing_but_deleted_items_stores_nothing(connection: Connection) -> None:
+    forget(connection, "a", "b")
+
+    assert store_entries(connection, CERT, [entry("a"), entry("b")], now=NOW) == 0
+    assert count(connection) == 0
+
+
+def test_a_batch_larger_than_a_statement_can_list_is_checked_for_deleted_items(
+    connection: Connection,
+) -> None:
+    # SQLite takes 32,766 values in one statement.
+    batch = [entry(str(number)) for number in range(33_000)]
+    forget(connection, "0", "32999")
+
+    assert store_entries(connection, CERT, batch, now=NOW) == 32_998
 
 
 def test_storing_is_part_of_the_callers_transaction(engine: Engine) -> None:

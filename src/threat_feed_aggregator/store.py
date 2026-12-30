@@ -4,9 +4,13 @@ An item's id is the SHA-256 of its canonical link, and the id is the primary key
 that is already there, from this source or from another, conflicts with the stored one and is
 left out. The first copy stays as it was: a later edit of the title does not reach it, and
 neither does a CVE that only the later copy names.
+
+Once means once for good where it has to: an entry whose item was deleted for its age and
+is remembered (retention.py) is not stored again.
 """
 
 import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
@@ -26,7 +30,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from threat_feed_aggregator import search
 from threat_feed_aggregator.filters import Filters
-from threat_feed_aggregator.models import Item, ItemCve, ItemState, SourceState
+from threat_feed_aggregator.models import DeletedItem, Item, ItemCve, ItemState, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.scoring import PRIORITY, STORED
 from threat_feed_aggregator.sources import Source
@@ -41,10 +45,14 @@ def store_entries(
     connection: Connection, source: Source, entries: Sequence[CleanEntry], *, now: datetime
 ) -> int:
     """Store the entries that are not stored yet, with the CVEs they name, and return how many
-    those were.
+    those were. An entry whose item was deleted for its age and is remembered is left out.
 
     Nothing is committed here: the caller decides what else belongs to the same transaction.
     """
+    # Read before the insert that decides what is new. Nothing can be written in between:
+    # the transaction of the worker took the write lock when it began (database.py).
+    deleted = _deleted(connection, [item_id(entry.url) for entry in entries])
+    entries = [entry for entry in entries if item_id(entry.url) not in deleted]
     if not entries:
         return 0
     rows = [
@@ -79,6 +87,14 @@ def store_entries(
     if mentions:
         connection.execute(insert(ItemCve), mentions)
     return len(new)
+
+
+def _deleted(connection: Connection, ids: Sequence[str]) -> set[str]:
+    """Of these ids, the ones of items that were deleted for their age and are remembered."""
+    # The ids go in as one value, a list: a statement takes 32,766 values and no more.
+    asked = func.json_each(json.dumps(ids)).table_valued("value")
+    remembered = select(DeletedItem.item_id).where(DeletedItem.item_id.in_(select(asked.c.value)))
+    return set(connection.scalars(remembered))
 
 
 def load_source_states(connection: Connection) -> dict[str, SourceState]:
@@ -130,8 +146,9 @@ class Day:
 
 
 # SQLite numbers the rows of a table in the order they are stored, and a row keeps its
-# number. The table of items is never built anew (docs/architecture.md, section 4), so the
-# numbers stay in that order.
+# number. The table of items is never built anew (docs/architecture.md, section 4), and the
+# item with the highest number is never deleted (`is_newest_row`), so the numbers stay in
+# that order.
 _row_number = literal_column("items.rowid", Integer)
 
 
@@ -144,6 +161,18 @@ def newest_row(connection: Connection) -> int:
     there.
     """
     return connection.scalar(select(func.max(_row_number)).select_from(Item)) or 0
+
+
+def is_newest_row() -> ColumnElement[bool]:
+    """The item that was stored last.
+
+    SQLite gives a new row the number after the highest one in the table. An item that is
+    deleted while it has the highest number frees it, and the next item to be stored takes
+    it: a page that was made before would take that item for one it knew of. So the item
+    with the highest number is never deleted, and the numbers only go up.
+    """
+    newest = select(func.max(_row_number)).select_from(Item).scalar_subquery()
+    return _row_number == newest
 
 
 def stored_by(row: int) -> ColumnElement[bool]:
