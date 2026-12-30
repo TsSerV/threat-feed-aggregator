@@ -167,9 +167,11 @@ def test_migrations_build_what_the_models_describe(settings: Settings, engine: E
     migrate(settings)
 
     tables = {
+        "deleted_items",
         "epss_scores",
         "items",
         "item_cves",
+        "item_state",
         "kev_entries",
         "nvd_lookups",
         "nvd_records",
@@ -607,3 +609,57 @@ def test_items_stored_before_there_was_a_state_have_none(
     assert states(engine) == []
     # The table of items was not touched: the mentions are what they were.
     assert mentions(engine) == [("a", "CVE-2026-1000")]
+
+
+# What was deleted for its age
+
+
+def test_the_ids_of_deleted_items_are_kept_in_one_tree(settings: Settings, engine: Engine) -> None:
+    # Only ever asked by its key, and the key is all a row holds: without a row id an id is
+    # stored once, and not once in the table and once more in the index of the key.
+    migrate(settings)
+
+    with engine.connect() as connection:
+        built = connection.scalar(
+            text("SELECT sql FROM sqlite_master WHERE name = 'deleted_items'")
+        )
+        plan = connection.execute(
+            text("EXPLAIN QUERY PLAN SELECT item_id FROM deleted_items WHERE item_id = 'a'")
+        ).all()
+
+    assert built.rstrip().endswith("WITHOUT ROWID")
+    assert "PRIMARY KEY" in plan[0].detail
+    assert Base.metadata.tables["deleted_items"].dialect_options["sqlite"]["with_rowid"] is False
+
+
+def test_a_deleted_item_is_remembered_once_and_needs_no_item(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate(settings)
+    remember = text("INSERT INTO deleted_items (item_id) VALUES ('gone')")
+    # The item is not stored any more, so nothing ties the row to the table of items.
+    with engine.begin() as connection:
+        connection.execute(remember)
+
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(remember)
+
+
+def test_items_stored_before_any_was_deleted_stay_as_they_were(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate_to(engine, "0011")
+    add_item(engine, "a", "Patch for CVE-2026-1000")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO item_cves VALUES ('a', 'CVE-2026-1000', 0)"))
+        connection.execute(
+            text("INSERT INTO item_state (item_id, read_at) VALUES ('a', '2026-12-18 12:00:00')")
+        )
+
+    migrate(settings)
+
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM deleted_items")) == 0
+    # The table of items was not touched: what points at it is what it was.
+    assert mentions(engine) == [("a", "CVE-2026-1000")]
+    assert states(engine) == [("a", "2026-12-18 12:00:00", None)]

@@ -34,6 +34,8 @@ What works today:
 - It finds the CVEs that articles name, and shows which articles name each.
 - Articles about the same CVE are one row, with the other sites listed under it.
 - You mark an item as read or bookmark it, and mark a whole day as read with one button.
+- It keeps an article for 180 days, and one that you bookmarked for as long as it is
+  bookmarked.
 - The Feed view lists everything that is stored, newest first. You search titles and
   excerpts, and filter by category, source, tag, day, what matches your stack, unread
   and bookmarked.

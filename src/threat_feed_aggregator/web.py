@@ -44,6 +44,7 @@ from threat_feed_aggregator.database import create_database_engine, is_busy
 from threat_feed_aggregator.filters import Filters, Refused, encode, is_tag
 from threat_feed_aggregator.filters import read as read_filters
 from threat_feed_aggregator.models import EpssScore, Item, KevEntry, NvdRecord
+from threat_feed_aggregator.retention import KEPT
 from threat_feed_aggregator.scoring import PRIORITY, STORED
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
@@ -760,6 +761,8 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             "until": asked.until.isoformat() if asked.until else "",
             # The filters beside the search are folded away until one of them is set.
             "unfolded": replace(asked, query="", page=1) != Filters(),
+            # Said next to the days to pick: an older range finds bookmarked items only.
+            "kept_days": KEPT.days,
             # What the lists offer: what stored items have, and what was asked for, or a
             # list would say "any" while the view is narrowed.
             "categories": sorted({*kinds.categories, asked.category} - {""}),
