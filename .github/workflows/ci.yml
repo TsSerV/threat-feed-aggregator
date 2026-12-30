@@ -102,11 +102,29 @@ jobs:
           # The same holds for the page of the CVEs that those feeds name.
           curl --fail --silent --show-error http://127.0.0.1:8000/vulnerabilities > vulnerabilities.html
           grep --quiet --extended-regexp 'class="(items|empty)"' vulnerabilities.html
+          # And for the Feed view, which lists everything that is stored.
+          curl --fail --silent --show-error http://127.0.0.1:8000/feed > feed.html
+          grep --quiet --extended-regexp 'class="(items|empty)"' feed.html
+          # A button of the dashboard is a form sent with POST: here the one that marks the day
+          # as read, as a page made now would send it. It is answered when the browser says that
+          # a page of the dashboard sent it, and it writes to the file that the worker writes
+          # to, from another container. Sent by a page of another site, it is refused.
+          mark="http://127.0.0.1:8000/today/read?at=$(date +%s)000000&last=0"
+          press() {
+            curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              --request POST --header "Sec-Fetch-Site: $1" "$mark"
+          }
+          test "$(press same-origin)" = 303
+          test "$(press cross-site)" = 403
           # Not published on any other interface of the host.
           test "$(docker compose port web 8000)" = 127.0.0.1:8000
           docker compose run --rm --no-deps worker sh -c 'test -w /data && test -w /tmp && ! test -w /app'
           # migrate has created the database on the shared volume, where the others see it.
           docker compose run --rm --no-deps web test -s /data/tfa.db
+          # The configuration is mounted into the worker alone. The dashboard has neither the
+          # sources nor the profile: what it shows of the stack, it reads from the database.
+          docker compose run --rm --no-deps worker test -r /config/profile.yaml
+          docker compose run --rm --no-deps web sh -c '! test -e /config/profile.yaml'
           # The sources that are read last, the EPSS scores and then NVD, had no turn before the
           # log above was taken. Give them a minute at most, then show what they answered a
           # runner. A source that fails is a line of the log and no failure of this step.
@@ -117,6 +135,10 @@ jobs:
             sleep 2
           done
           cat worker.log
+          # The worker read the profile of the example, of which the log says how much it holds
+          # and nothing else, and it made its pass over the items that are too old to keep.
+          grep --quiet --extended-regexp '"products": *2,.*"event": *"profile loaded"' worker.log
+          grep --quiet '"event": *"old items deleted"' worker.log
           # The worker stops when asked, without waiting to be killed.
           docker compose stop --timeout 10 worker
           test "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" = 0

@@ -75,8 +75,8 @@ The dashboard listens on your own machine only.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. The file is git-ignored, and the worker picks up a change
-within a minute or so. `config/profile.yaml` lists the products you run; the comments in
-it say how. Without it, the dashboard is a plain reader.
+within a minute or so. `config/profile.yaml` lists the products you run, and the copy you
+made holds two examples: [Your stack](#your-stack) says how to put your own there.
 
 The severity scores come from the NVD, which answers 5 requests in 30 seconds. The CVEs
 named last are asked about first and have their score within seconds; the older ones follow
@@ -87,6 +87,42 @@ over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-
 - `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the
   data.
 - To update: `git pull`, then `docker compose up -d --build`.
+
+## Your stack
+
+`config/profile.yaml` says what you run. With it the dashboard is more than a reader: an
+article that names one of your products, or a CVE that affects one, goes to the **Priority**
+group at the top of the page and says why. Without the file nothing matches, and the
+dashboard is a plain reader.
+
+```yaml
+products:
+  - name: Terraform
+    cpe: [hashicorp:terraform]
+  - name: Kubernetes
+    aliases: [k8s]
+    cpe: [kubernetes:kubernetes]
+muted_keywords: [webinar]
+```
+
+- `name` and `aliases` are looked for in titles and excerpts, as whole words, whatever
+  their case: `Java` is not found in "JavaScript". A full name works best: `Vault` alone
+  also finds "Azure Key Vault".
+- `cpe` is the name the NVD files the product under, as `vendor:product`. It is optional.
+  With it a CVE is matched to the product exactly, and without it by name.
+- `muted_keywords` take an article that has one of them off the page, unless much else
+  speaks for it.
+
+What is found adds to a score, and the article shows each reason: a product in the title
+adds 40, a CVE that affects a product 40, a CVE that is known to be exploited 30. From 70
+an article is a priority. Below 20 it is left out, unless it is news, analysis, a
+post-mortem or an alert of a CERT, and the Feed view lists what was left out when you
+ask it to. The weights and the two thresholds can be set in the file, and
+`config.example/profile.yaml` lists them with their defaults.
+
+The file is git-ignored, and only the worker reads it. The log says how many products it
+holds, never which. The worker notices a change within a minute or so and ranks every
+stored article again.
 
 ## Documentation
 
