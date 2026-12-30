@@ -10,13 +10,14 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import structlog
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Connection, Engine, select, update
 
 from threat_feed_aggregator import worker
 from threat_feed_aggregator.clusters import assign_clusters
@@ -34,6 +35,7 @@ from threat_feed_aggregator.models import (
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.profile import Profile, ProfileError
 from threat_feed_aggregator.ranking import score_all, score_some
+from threat_feed_aggregator.retention import delete_old
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import save_nvd_lookup
 from threat_feed_aggregator.sources import Source, SourcesError
@@ -147,10 +149,16 @@ def cycle(
     now: datetime = NOW,
     lookups: worker.NvdLookups | None = None,
     ranking: worker.Ranking | None = None,
+    retention: worker.Retention | None = None,
 ) -> None:
     asyncio.run(
         worker.run_cycle(
-            engine, list(sources), now=now, lookups=lookups or quickly(), ranking=ranking
+            engine,
+            list(sources),
+            now=now,
+            lookups=lookups or quickly(),
+            ranking=ranking,
+            retention=retention,
         )
     )
 
@@ -431,6 +439,7 @@ def test_a_poll_says_what_it_found(engine: Engine, feeds: Feeds, logs: Logs) -> 
         "source": "alpha",
         "read": 5,
         "dropped": 2,
+        "old": 0,
         "new": 3,
         "not_modified": False,
     }
@@ -2445,3 +2454,218 @@ def test_clusters_that_fail_are_logged_like_scoring_and_made_up_for(
 
     assert clustered(engine) == [["terraform"]]
     assert ranked(engine)["terraform"] == FOUND
+
+
+# Retention
+
+
+def dated(start: datetime, **days_before: float | None) -> bytes:
+    """A feed that gives each entry its date, that many days before `start`, and no date to
+    an entry that is given none here.
+    """
+    items = ""
+    for path, days in days_before.items():
+        date = "" if days is None else format_datetime(start - timedelta(days=days))
+        items += (
+            f"<item><title>Story {path}</title><link>https://example.com/{path}</link>"
+            f"{f'<pubDate>{date}</pubDate>' if date else ''}</item>"
+        )
+    return f"<rss><channel>{items}</channel></rss>".encode()
+
+
+def deleted(logs: Logs) -> list[int]:
+    """How many items each pass over the old items said it deleted."""
+    return [line["deleted"] for line in events(logs, "old items deleted")]
+
+
+def test_an_entry_too_old_to_keep_is_not_stored(engine: Engine, feeds: Feeds, logs: Logs) -> None:
+    feeds.answers["alpha"] = dated(NOW, archive=400, a_second_too_old=180 + 1 / 86400, last_day=180)
+
+    cycle(engine, source())
+
+    assert links(engine) == ["https://example.com/last_day"]
+    [polled] = events(logs, "source polled")
+    assert polled == {
+        "event": "source polled",
+        "log_level": "info",
+        "source": "alpha",
+        "read": 3,
+        "dropped": 0,
+        "old": 2,
+        "new": 1,
+        "not_modified": False,
+    }
+
+
+def test_old_items_are_deleted_once_a_day(engine: Engine, feeds: Feeds, logs: Logs) -> None:
+    keep(engine, "old", now=NOW - timedelta(days=181))
+    keep(engine, "older", now=NOW - timedelta(days=200))
+    keep(engine, "old-by-tonight", now=NOW - timedelta(days=179, hours=12))
+    retention = worker.Retention()
+
+    # The first cycle of a worker deletes what is old, whenever it last ran.
+    cycle(engine, source(), retention=retention)
+
+    assert links(engine) == ["https://example.com/alpha", "https://example.com/old-by-tonight"]
+    assert deleted(logs) == [2]
+
+    # An item that turns old in the meantime waits for the next pass, a day after the last.
+    cycle(engine, now=NOW + timedelta(hours=23, minutes=59), retention=retention)
+
+    assert links(engine) == ["https://example.com/alpha", "https://example.com/old-by-tonight"]
+    assert deleted(logs) == [2]
+
+    cycle(engine, now=NOW + timedelta(days=1), retention=retention)
+
+    assert links(engine) == ["https://example.com/alpha"]
+    assert deleted(logs) == [2, 1]
+
+
+def test_a_pass_over_the_old_items_says_how_many_went(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    keep(engine, "old", now=NOW - timedelta(days=181))
+    retention = worker.Retention()
+
+    cycle(engine, source(), retention=retention)
+    # Also when none did: the line shows that the pass was made.
+    cycle(engine, now=NOW + timedelta(days=1), retention=retention)
+
+    assert events(logs, "old items deleted") == [
+        {"event": "old items deleted", "log_level": "info", "deleted": 1},
+        {"event": "old items deleted", "log_level": "info", "deleted": 0},
+    ]
+
+
+def test_a_cycle_that_is_not_told_to_deletes_nothing(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    keep(engine, "old", now=NOW - timedelta(days=181))
+
+    cycle(engine, source())
+
+    assert links(engine) == ["https://example.com/alpha", "https://example.com/old"]
+    assert events(logs, "old items deleted") == []
+
+
+def test_a_deleted_item_does_not_come_back_while_its_feed_carries_it(
+    engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    retention = worker.Retention()
+    start = NOW - timedelta(days=181)
+    # One entry says when it was published. The other does not, and is taken as published
+    # when it is first seen.
+    feeds.answers["alpha"] = dated(start, with_date=10, without_date=None)
+    cycle(engine, source(), now=start, retention=retention)
+    assert links(engine) == ["https://example.com/with_date", "https://example.com/without_date"]
+
+    # Half a year on both are old. The feed is a slow one and carries them still.
+    feeds.answers["beta"] = feed("fresh")
+    cycle(engine, source(), source("beta"), retention=retention)
+
+    assert links(engine) == ["https://example.com/fresh"]
+    assert deleted(logs) == [0, 2]
+
+    cycle(engine, source(), now=NOW + timedelta(hours=2), retention=retention)
+
+    assert links(engine) == ["https://example.com/fresh"]
+    polled = events(logs, "source polled")[-1]
+    # The one with a date is told by its date. The other is remembered.
+    assert (polled["read"], polled["dropped"], polled["old"], polled["new"]) == (2, 0, 1, 0)
+
+
+def test_old_items_go_before_nvd_is_asked_about_their_cves(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "old", 24 * 181, 1000)
+    name_cves(engine, "young", 1, 2000)
+
+    cycle(engine, nvd_source(), retention=worker.Retention())
+
+    assert nvd.asked == ["CVE-2026-2000"]
+
+
+def test_old_items_go_when_the_sources_have_been_read_and_no_fetch_is_in_flight(
+    engine: Engine, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep(engine, "old", now=NOW - timedelta(days=181))
+    feeds.answers["epss"] = scores(1000)
+    feeds.seconds = 0.01
+    seen: list[tuple[int, int]] = []
+
+    def watched(connection: Connection, *, now: datetime) -> int:
+        seen.append((feeds.in_flight, len(feeds.calls)))
+        return delete_old(connection, now=now)
+
+    monkeypatch.setattr(worker, "delete_old", watched)
+    cycle(engine, source(), source("beta"), epss_source(), retention=worker.Retention())
+
+    # The pass holds the loop, and a fetch in flight meanwhile would run into its time limit.
+    assert seen == [(0, 3)]
+    assert "https://example.com/old" not in links(engine)
+
+
+def test_deleting_that_fails_says_where_and_not_what_and_is_tried_again(
+    engine: Engine, feeds: Feeds, logs: Logs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep(engine, "old", now=NOW - timedelta(days=181))
+    own, retention = ranking(), worker.Retention()
+    feeds.answers["alpha"] = feed("terraform")
+
+    def fail(connection: Connection, *, now: datetime) -> int:
+        delete_old(connection, now=now)
+        # What a failure says can hold what it was about: a row of the database.
+        raise RuntimeError(f"cannot delete the item about {OWN_PRODUCT}")
+
+    monkeypatch.setattr(worker, "delete_old", fail)
+    cycle(engine, source(), ranking=own, retention=retention)
+
+    # Nothing of the pass was kept, and the cycle went on: the new item has its score.
+    assert links(engine) == ["https://example.com/old", "https://example.com/terraform"]
+    assert ranked(engine)["terraform"] == FOUND
+    [failed] = events(logs, "deleting old items failed")
+    assert failed == {
+        "event": "deleting old items failed",
+        "log_level": "error",
+        "error": "RuntimeError",
+        "at": failed["at"],
+    }
+    assert failed["at"].startswith("test_worker.py:")
+    assert failed["at"].endswith(" in fail")
+    assert OWN_PRODUCT not in str(logs)
+    assert deleted(logs) == []
+
+    # The next cycle tries again, and not the one a day later.
+    monkeypatch.setattr(worker, "delete_old", delete_old)
+    cycle(engine, now=NOW + timedelta(minutes=1), ranking=own, retention=retention)
+
+    assert links(engine) == ["https://example.com/terraform"]
+    assert deleted(logs) == [1]
+
+
+def test_one_round_deletes_what_is_old(
+    settings: Settings, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    write_sources(settings, "alpha")
+    keep(engine, "old", now=datetime.now(UTC) - timedelta(days=181))
+
+    worker.run(settings, once=True)
+
+    assert links(engine) == ["https://example.com/alpha"]
+    assert deleted(logs) == [1]
+
+
+@pytest.mark.usefixtures("quick")
+def test_the_loop_deletes_old_items_once_and_not_with_every_cycle(
+    settings: Settings, engine: Engine, feeds: Feeds, logs: Logs
+) -> None:
+    write_sources(settings, "alpha")
+    keep(engine, "old", now=datetime.now(UTC) - timedelta(days=181))
+
+    async def scenario(_stop: asyncio.Event) -> None:
+        await until(lambda: bool(deleted(logs)))
+        await asyncio.sleep(0.1)  # many turns of the loop
+
+    serving(settings, scenario)
+
+    assert deleted(logs) == [1]

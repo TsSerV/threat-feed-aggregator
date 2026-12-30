@@ -14,6 +14,8 @@ ones, and those whose score can have changed. Every item is looked at again when
 starts, when the profile or the tier of a source changes, and when a catalog of
 vulnerability data was read anew.
 The profile is read again on every turn of the loop, like the sources file.
+
+Once a day the items that are too old to keep are deleted (retention.py).
 """
 
 import asyncio
@@ -44,6 +46,7 @@ from threat_feed_aggregator.models import SourceState
 from threat_feed_aggregator.normalise import normalise
 from threat_feed_aggregator.profile import Profile, ProfileError, load_profile
 from threat_feed_aggregator.ranking import score_all, score_some
+from threat_feed_aggregator.retention import delete_old, is_old
 from threat_feed_aggregator.scoring import Scorer
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import (
@@ -85,10 +88,19 @@ type Save = Callable[[Connection], dict[str, int | str]]
 def _read_feed(body: bytes, source: Source, now: datetime) -> Save:
     entries = rss.parse(body)
     clean = [entry for raw in entries if (entry := normalise(raw, now=now)) is not None]
+    # An entry that is too old to keep is not stored. Its item would be deleted with the
+    # next pass over the old items, and stored again with the next poll, for as long as the
+    # feed carries it.
+    kept = [entry for entry in clean if not is_old(entry.published_at, now=now)]
 
     def save(connection: Connection) -> dict[str, int | str]:
-        new = store_entries(connection, source, clean, now=now)
-        return {"read": len(entries), "dropped": len(entries) - len(clean), "new": new}
+        new = store_entries(connection, source, kept, now=now)
+        return {
+            "read": len(entries),
+            "dropped": len(entries) - len(clean),
+            "old": len(clean) - len(kept),
+            "new": new,
+        }
 
     return save
 
@@ -132,6 +144,9 @@ READERS: dict[str, Callable[[bytes, Source, datetime], Save]] = {
 # a fetch that is in flight meanwhile would run into its time limit, so a source of this
 # kind is polled when the other polls of the cycle are over, and one at a time.
 POLLED_ALONE = frozenset({"epss_csv"})
+
+# How long after a pass over the items that are too old to keep the next one is made.
+RETENTION_EVERY = timedelta(days=1)
 
 # What a fetch may take, for the adapters whose document is larger than a feed may be. The
 # file of EPSS scores is 3 MB packed in 2026, and 13 MB when a server has it unpacked on the
@@ -213,9 +228,17 @@ async def serve(settings: Settings, *, once: bool, stop: asyncio.Event) -> None:
     engine = create_database_engine(settings)
     key = settings.nvd_api_key.get_secret_value() if settings.nvd_api_key else None
     lookups = NvdLookups.with_key(key)
+    retention = Retention()
 
     def cycle() -> Awaitable[None]:
-        return run_cycle(engine, sources, now=datetime.now(UTC), lookups=lookups, ranking=ranking)
+        return run_cycle(
+            engine,
+            sources,
+            now=datetime.now(UTC),
+            lookups=lookups,
+            ranking=ranking,
+            retention=retention,
+        )
 
     try:
         if once:
@@ -362,6 +385,36 @@ class Ranking:
             )
 
 
+class Retention:
+    """When the worker last deleted the items that are too old to keep. One of these lives
+    as long as the worker, so the pass is made once a day and not with every cycle.
+    """
+
+    def __init__(self) -> None:
+        # Nothing before the first pass of this process: a start of the worker makes one.
+        self._last: datetime | None = None
+
+    def run(self, engine: Engine, *, now: datetime) -> None:
+        """Delete the items that are too old to keep at `now`, unless that was done within
+        the last day.
+
+        A failure is logged here, never raised, and the next cycle tries again.
+        """
+        if self._last is not None and now - self._last < RETENTION_EVERY:
+            return
+        try:
+            # In one transaction: a pass is kept whole or not at all.
+            with engine.begin() as connection:
+                deleted = delete_old(connection, now=now)
+        except Exception as error:
+            # As with scoring: where it happened and what kind of error it was, and not
+            # what it said. A statement that failed holds a row.
+            log.error("deleting old items failed", error=type(error).__name__, at=_where(error))
+            return
+        self._last = now
+        log.info("old items deleted", deleted=deleted)
+
+
 def _where(error: BaseException) -> str:
     """The place in the code where an error was raised, as `file.py:12 in function`."""
     frames = traceback.extract_tb(error.__traceback__)
@@ -377,15 +430,18 @@ async def run_cycle(
     now: datetime,
     lookups: NvdLookups | None = None,
     ranking: Ranking | None = None,
+    retention: Retention | None = None,
 ) -> None:
     """Poll every enabled source that is due at `now`, a few at a time.
 
     The sources whose document is large come after those, one by one: see POLLED_ALONE. Then
-    the items are scored, when no fetch is in flight that the work could hold up. Last of
-    all NVD is asked about the CVEs that items name, the items of this cycle among them, and
-    the items that name a CVE it answered about are scored once more.
+    the items that are too old to keep are deleted, once a day, and the items are scored,
+    both when no fetch is in flight that the work could hold up. Last of all NVD is asked
+    about the CVEs that items name, the items of this cycle among them, and the items that
+    name a CVE it answered about are scored once more.
     `lookups` is what the worker keeps about its questions to NVD; without it they start
     anew. `ranking` is what it keeps about scoring; without it nothing is scored.
+    `retention` is what it keeps about deleting; without it nothing is deleted.
     """
     with engine.connect() as connection:
         states = load_source_states(connection)
@@ -407,6 +463,10 @@ async def run_cycle(
         if source.adapter in POLLED_ALONE:
             fresh = await poll(engine, source, states.get(source.id), now=now)
             fresh_signals = fresh_signals or (fresh and source.kind == "signals")
+    # Before the items are scored, so that none is scored that goes, and before NVD is
+    # asked, so that it is not asked about a CVE whose last item goes.
+    if retention is not None:
+        retention.run(engine, now=now)
     # Before NVD is asked: its questions take half a minute, and a new item should not be
     # without a score for that long.
     if ranking is not None:

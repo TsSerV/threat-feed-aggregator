@@ -3980,6 +3980,14 @@ def test_the_feed_view_says_that_days_are_counted_in_utc(client: Browser) -> Non
     assert "Days are counted in UTC." in client.get("/feed").text
 
 
+def test_the_feed_view_says_how_long_an_item_is_kept(client: Browser) -> None:
+    # Next to the days to pick: a range from before that time finds bookmarked items only.
+    assert (
+        "Days are counted in UTC. An item is kept for 180 days, "
+        "and a bookmarked one for as long as it is bookmarked."
+    ) in client.get("/feed").text
+
+
 # Marking from the Feed view
 
 
