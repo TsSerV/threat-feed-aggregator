@@ -25,7 +25,7 @@ tfa = "threat_feed_aggregator.cli:main"
 [build-system]
 # The same range as required-version below: any uv 0.13 then builds the package with its own
 # copy of the backend, without downloading uv_build.
-requires = ["uv_build>=0.13,<0.14"]
+requires = ["uv_build>=0.13,<0.15"]
 build-backend = "uv_build"
 
 [dependency-groups]
