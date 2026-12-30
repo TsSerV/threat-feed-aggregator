@@ -46,7 +46,7 @@ def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> Non
     capsys.readouterr()
 
     assert main(["worker", "--once"]) == 0
-    loaded, profile, *failed = log_lines(capsys)
+    loaded, profile, *failed, deleted = log_lines(capsys)
     assert loaded["event"] == "sources loaded"
     assert loaded["role"] == "worker"
     # The example profile: how much it holds, and nothing of what.
@@ -70,6 +70,8 @@ def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> Non
     assert "nvd" not in {line["source"] for line in failed}
     assert {line["event"] for line in failed} == {"source failed"}
     assert {line["reason"] for line in failed} == {"the network is off in tests"}
+    # One round makes the pass over the items that are too old to keep.
+    assert (deleted["event"], deleted["deleted"]) == ("old items deleted", 0)
 
 
 def test_health_tells_whether_the_worker_is_alive(capsys: pytest.CaptureFixture[str]) -> None:

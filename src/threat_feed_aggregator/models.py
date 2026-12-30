@@ -122,6 +122,25 @@ class ItemState(Base):
     bookmarked_at: Mapped[datetime | None]
 
 
+class DeletedItem(Base):
+    """An item that was deleted for its age and had no date of its own: its feed gave none,
+    and the item was taken as published when it was first seen.
+
+    While its feed still carries the entry, nothing but this row tells it from a new one:
+    it would be stored again, as published today. An item whose feed gave its date needs no
+    row, because that date says that it is too old to store (retention.py).
+    """
+
+    __tablename__ = "deleted_items"
+    # Only ever asked by its key, and the key is all there is: without a row id SQLite
+    # keeps an id once, in the tree of the key itself.
+    # The lint exception: ruff wants ClassVar here, and SQLAlchemy's typing of the name forbids it.
+    __table_args__ = {"sqlite_with_rowid": False}  # noqa: RUF012
+
+    # The id the item had. No foreign key: the item is not stored any more.
+    item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
 class KevEntry(Base):
     """A CVE in the CISA catalog of Known Exploited Vulnerabilities, as the last read gave it.
 
