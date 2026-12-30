@@ -1,7 +1,7 @@
 """One entry, followed from a feed to the page, through the commands an operator runs.
 
 Only the network is replaced. Everything else is the real thing: the sources file, the
-commands, the database file and the pages.
+profile, the commands, the database file and the pages.
 """
 
 import asyncio
@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from html import unescape
 from pathlib import Path
 
 import httpx
@@ -58,6 +59,30 @@ PROFILE = """\
 products:
   - name: Email Security Gateway
     aliases: [Barracuda]
+"""
+
+# The same sources, and the bulletins of a vendor about its own products.
+SOURCES_WITH_A_VENDOR = (
+    SOURCES_WITH_SIGNALS
+    + """\
+- id: vendor-bulletins
+  adapter: rss
+  url: https://vendor.example/bulletins
+  category: vendor
+  tier: 1
+"""
+)
+
+# A made-up stack of two products. The first goes by names of the operator's own, which the
+# record of NVD does not have: a CVE affects it by the name that NVD files it under, and by
+# no word of the record or of an article.
+STACK = """\
+products:
+  - name: Mail Appliance
+    aliases: [mailgate]
+    cpe: [barracuda:email_security_gateway_300_firmware]
+  - name: Terraform
+muted_keywords: [webinar]
 """
 
 # In the three fixtures: in the catalog of CISA, with a score of FIRST and a record at NVD.
@@ -118,20 +143,112 @@ def feed_that_names_cves(now: datetime) -> bytes:
     )
 
 
-def get(path: str) -> httpx.Response:
+def bulletins(now: datetime) -> bytes:
+    return rss(
+        entry(
+            now,
+            f"Mail Appliance: update for {KNOWN}",
+            "https://vendor.example/bulletins/mail-appliance",
+            "<p>The mailgate series before 9.4.0 is affected. A command injection (CWE-78).</p>",
+            hours_ago=3,
+        ),
+        entry(
+            now,
+            "Update for a product nobody here runs",
+            "https://vendor.example/bulletins/display",
+            "Firmware 2.1 fixes a display issue.",
+            hours_ago=1,
+        ),
+    )
+
+
+def news_about_the_stack(now: datetime) -> bytes:
+    return rss(
+        # About the CVE of the bulletin, and without a word that the profile has.
+        entry(
+            now,
+            f"Attackers exploit {KNOWN} in the wild",
+            "https://news.example/2026/exploited",
+            "Seen since November.",
+            hours_ago=2,
+        ),
+        entry(
+            now,
+            "Terraform 2.0 is out",
+            "https://news.example/2026/terraform",
+            "A release with breaking changes.",
+            hours_ago=4,
+        ),
+        entry(
+            now,
+            "Webinar: Terraform in production",
+            "https://news.example/2026/webinar",
+            "Register today.",
+            hours_ago=5,
+        ),
+        entry(
+            now,
+            "Lessons learned from a week without mail",
+            "https://news.example/2026/lessons",
+            "What went wrong, hour by hour.",
+            hours_ago=6,
+        ),
+        entry(now, "A quiet story", "https://news.example/2026/quiet", "Nothing of note.", 7),
+        # Still in the feed after most of a year, and too old to keep.
+        entry(now, "From the archive", "https://news.example/2026/archive", "Old.", 200 * 24),
+    )
+
+
+def ask(method: str, path: str, headers: Mapping[str, str] | None = None) -> httpx.Response:
     app = web.create_app(load_settings())
 
-    async def ask() -> httpx.Response:
+    async def send() -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1:8000"
         ) as client:
-            return await client.get(path)
+            return await client.request(method, path, headers=headers)
 
     try:
-        return asyncio.run(ask())
+        return asyncio.run(send())
     finally:
         app.state.engine.dispose()
+
+
+def get(path: str) -> httpx.Response:
+    return ask("GET", path)
+
+
+def press(address: str, *, from_the_dashboard: bool = True) -> httpx.Response:
+    """Send the form of a button, as a browser does: with nothing but its address, and with
+    the word of the browser on whether a page of the dashboard sent it.
+    """
+    site = "same-origin" if from_the_dashboard else "cross-site"
+    return ask("POST", address, {"sec-fetch-site": site})
+
+
+def button(html: str, label: str) -> str:
+    """The address that the button with this label sends its form to."""
+    found = re.search(
+        r'action="([^"]+)"><button type="submit" data-other="[^"]*" aria-label="'
+        + re.escape(label)
+        + '"',
+        html,
+    )
+    assert found, label
+    return unescape(found[1])
+
+
+def row(html: str, title: str) -> str:
+    """The row of the item with this title, from its opening tag to its end."""
+    heading = html.index(f">{title}</a></h2>")
+    start = html.rindex("<li ", 0, heading)
+    return html[start : html.index("</li>", heading)]
+
+
+def titles(html: str) -> list[str]:
+    """The titles of the rows of a page, in its order."""
+    return re.findall(r'<h2 class="item-title"><a [^>]*>([^<]*)</a></h2>', html)
 
 
 def page(path: str = "/") -> str:
@@ -424,3 +541,238 @@ def test_a_cve_goes_from_a_feed_to_a_card_with_its_three_signals(
     assert page("/vulnerabilities") == listed
     assert page(f"/vulnerabilities/{KNOWN}") == detail
     assert rated() == before
+
+
+def test_an_entry_about_the_stack_goes_to_the_priority_group_with_its_reasons(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "sources.yaml").write_text(SOURCES_WITH_A_VENDOR)
+    (config / "profile.yaml").write_text(STACK)
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(config))
+    news = "https://news.example/feed"
+    vendor = "https://vendor.example/bulletins"
+    catalog = "https://kev.example/known_exploited_vulnerabilities.json"
+    scores = "https://epss.example/epss_scores-current.csv.gz"
+    record = "https://nvd.example/rest/json/cves/2.0?cveId=" + KNOWN
+    answers = {
+        news: lambda: news_about_the_stack(datetime.now(UTC)),
+        vendor: lambda: bulletins(datetime.now(UTC)),
+        catalog: (FIXTURES / "kev" / "catalog.json").read_bytes,
+        scores: lambda: gzip.compress((FIXTURES / "epss" / "scores.csv").read_bytes()),
+        record: (FIXTURES / "nvd" / f"{KNOWN}.json").read_bytes,
+    }
+    asked: list[str] = []
+
+    async def fetch(url: str, **_options: object) -> Fetched | NotModified:
+        asked.append(url)
+        return Fetched(body=answers[url](), etag=None, last_modified=None, content_type=None)
+
+    monkeypatch.setattr(worker, "fetch", fetch)
+
+    assert main(["migrate"]) == 0
+    assert main(["worker", "--once"]) == 0
+
+    assert sorted(asked[:3]) == [catalog, news, vendor]
+    assert asked[3:] == [scores, record]
+
+    # What each item scores, with the weights and the thresholds that the profile left at
+    # their defaults.
+    bulletin = f"Mail Appliance: update for {KNOWN}"
+    exploited = f"Attackers exploit {KNOWN} in the wild"
+    affects = f"{KNOWN} affects Mail Appliance"
+    signals = [f"{KNOWN} in KEV", f"{KNOWN} CVSS 9.8"]
+    named = "stack: Mail Appliance (title and excerpt)"
+    assert rated() == {
+        # The name in the title, the alias in the excerpt, a CVE that affects the product
+        # and is exploited and critical, from a source that speaks officially.
+        bulletin: (
+            40 + 20 + 40 + 30 + 10 + 10,
+            "priority",
+            [named, affects, *signals, "official source"],
+        ),
+        # No name of the stack in it: the CVE it names affects the product, by the name
+        # that NVD files the product under and the profile gives.
+        exploited: (40 + 30 + 10, "priority", [affects, *signals]),
+        "Terraform 2.0 is out": (40, "feed", ["stack: Terraform (title)"]),
+        # A muted keyword takes more than the name gives, and the floor of news with it.
+        "Webinar: Terraform in production": (
+            40 - 100,
+            "stored",
+            ["stack: Terraform (title)", "muted: webinar"],
+        ),
+        # News is in the feed whatever it scores, and a post-mortem is one by its title.
+        "Lessons learned from a week without mail": (10, "feed", ["post-mortem"]),
+        "A quiet story": (0, "feed", []),
+        # A bulletin has to earn its place, and being official is not enough.
+        "Update for a product nobody here runs": (10, "stored", ["official source"]),
+    }
+
+    # The dashboard is given neither file of the operator: Compose mounts the configuration
+    # into the worker alone. What a page says about the stack, it reads from the database.
+    config.rename(tmp_path / "out-of-reach")
+
+    # Today: the story about the stack stands in the Priority group, once. The bulletin
+    # scores more, so it stands for the two items, and the article is listed under it.
+    today = page()
+    assert titles(today) == [
+        bulletin,
+        "Terraform 2.0 is out",
+        "Lessons learned from a week without mail",
+        "A quiet story",
+    ]
+    assert (
+        today.index('id="group-priority"')
+        < today.index(bulletin)
+        < today.index('id="group-feed"')
+        < today.index("Terraform 2.0 is out")
+    )
+    assert "5 items from the last 24 hours. 2 more score too low to be shown." in today
+    assert '<span id="unread">5</span> unread' in today
+    story = row(today, bulletin)
+    assert (
+        '<p class="reasons"><span class="score">Score 150</span> '
+        f'<span class="reason">{named}</span> <span class="reason">{affects}</span> '
+        f'<span class="reason">{signals[0]}</span> <span class="reason">{signals[1]}</span> '
+        '<span class="reason">official source</span></p>'
+    ) in story
+    assert '<p class="tags"><a class="tag" href="/feed?tag=CWE-78">CWE-78</a></p>' in story
+    assert (
+        f'<p class="chips"><a class="chip chip-kev" href="/vulnerabilities/{KNOWN}">{KNOWN} '
+        '<span class="chip-mark">KEV</span></a></p>'
+    ) in story
+    assert (
+        '<p class="also">+1 source: <a href="https://news.example/2026/exploited" '
+        f'target="_blank" rel="noopener noreferrer" title="{exploited}" '
+        f'aria-label="news.example: {exploited}">news.example</a></p>'
+    ) in story
+    assert (
+        '<p class="reasons"><span class="score">Score 40</span> '
+        '<span class="reason">stack: Terraform (title)</span></p>'
+    ) in row(today, "Terraform 2.0 is out")
+    assert ('<a class="tag" href="/feed?tag=postmortem">postmortem</a>') in row(
+        today, "Lessons learned from a week without mail"
+    )
+    assert '<p class="reasons">' not in row(today, "A quiet story")
+    # Neither of the two that score too low is on the page, and the entry from the archive
+    # is nowhere: it was not stored.
+    for absent in ("Webinar", "nobody here runs", "From the archive"):
+        assert absent not in today
+
+    # The Feed view: what matches the stack, newest first, each item a row of its own.
+    matching = page("/feed?stack=1")
+    assert titles(matching) == [exploited, bulletin, "Terraform 2.0 is out"]
+    assert "3 items. 1 more is below the feed threshold." in matching
+    # The one below the threshold is listed when it is asked for, and its row says so.
+    with_low = page("/feed?stack=1&low=1")
+    assert titles(with_low) == [
+        exploited,
+        bulletin,
+        "Terraform 2.0 is out",
+        "Webinar: Terraform in production",
+    ]
+    assert " · below the feed threshold</p>" in row(with_low, "Webinar: Terraform in production")
+    assert "below the feed threshold" not in row(with_low, "Terraform 2.0 is out")
+    assert '<span class="reason">muted: webinar</span>' in with_low
+    everything = page("/feed?low=1")
+    assert len(titles(everything)) == 7
+    assert "From the archive" not in everything
+
+    # The reader marks one item as read and bookmarks another. A button is a form that is
+    # sent with POST, and the answer leads back to the row.
+    marked = press(button(today, "Mark read: Terraform 2.0 is out"))
+    assert marked.status_code == 303
+    assert re.fullmatch("/#item-[0-9a-f]{64}", marked.headers["location"])
+    kept = press(button(today, f"Bookmark: {bulletin}"))
+    assert kept.status_code == 303
+    today = page()
+    assert '<li class="item read" id="item-' in row(today, "Terraform 2.0 is out")
+    assert '<li class="item bookmarked" id="item-' in row(today, bulletin)
+    assert '<span id="unread">4</span> unread' in today
+    assert titles(page("/feed?bookmarked=1")) == [bulletin]
+    assert "Terraform 2.0 is out" not in titles(page("/feed?unread=1"))
+    # A page of another site cannot press a button of the dashboard.
+    refused = press(button(today, "Mark read: A quiet story"), from_the_dashboard=False)
+    assert refused.status_code == 403
+    assert '<span id="unread">4</span> unread' in page()
+
+    # One button marks the day: the items that the page showed, the one under another
+    # row among them, and not the two that it left out.
+    day = re.search(r'action="(/today/read\?at=[0-9]+&amp;last=[0-9]+)"', today)
+    assert day
+    assert press(unescape(day[1])).status_code == 303
+    today = page()
+    assert 'class="day"' not in today
+    # Every row is read now, and one of them is bookmarked too.
+    assert today.count('<li class="item read') == 4
+    assert today.count('<li class="item read bookmarked"') == 1
+    left = page("/feed?unread=1")
+    assert titles(left) == []
+    assert ("Nothing above the feed threshold matches: 2 items score too low to be shown.") in left
+    assert sorted(titles(page("/feed?unread=1&low=1"))) == [
+        "Update for a product nobody here runs",
+        "Webinar: Terraform in production",
+    ]
+
+    # The log says how much the profile holds and what each pass did, and nothing of the
+    # stack: no name, no alias, no muted keyword.
+    log = capsys.readouterr().err
+    lines = [json.loads(line) for line in log.splitlines()]
+    [profile] = [line for line in lines if line["event"] == "profile loaded"]
+    assert (profile["products"], profile["muted_keywords"]) == (2, 1)
+    polled = {line["source"]: line for line in lines if line["event"] == "source polled"}
+    counts = ("read", "dropped", "old", "new")
+    assert [polled["vendor-bulletins"][key] for key in counts] == [2, 0, 0, 2]
+    assert [polled["example-news"][key] for key in counts] == [6, 0, 1, 5]
+    # When the sources were read, with what KEV says, and when NVD had answered, for the
+    # product its record names and for its score.
+    passes = [line for line in lines if line["event"] == "items scored"]
+    assert [
+        (line["scored"], line["changed"], line["clustered"], line["all_items"]) for line in passes
+    ] == [(7, 6, 2, True), (7, 2, 0, False)]
+    [deleted] = [line for line in lines if line["event"] == "old items deleted"]
+    assert deleted["deleted"] == 0
+    for private in ("Terraform", "Mail Appliance", "mailgate", "webinar", "barracuda"):
+        assert private not in log
+
+    # The operator takes the profile away. The next start of the worker scores every item
+    # anew, and the dashboard is a plain reader: nothing of a stack is found, so none of
+    # these items is a priority, and what is known about a CVE still counts.
+    (tmp_path / "out-of-reach").rename(config)
+    (config / "profile.yaml").unlink()
+    assert main(["worker", "--once"]) == 0
+
+    # Nothing was due, so nobody was asked.
+    assert len(asked) == 5
+    assert rated() == {
+        bulletin: (30 + 10 + 10, "feed", [*signals, "official source"]),
+        exploited: (30 + 10, "feed", signals),
+        "Terraform 2.0 is out": (0, "feed", []),
+        "Webinar: Terraform in production": (0, "feed", []),
+        "Lessons learned from a week without mail": (10, "feed", ["post-mortem"]),
+        "A quiet story": (0, "feed", []),
+        "Update for a product nobody here runs": (10, "stored", ["official source"]),
+    }
+    plain = page()
+    assert 'id="group-priority"' not in plain
+    assert 'id="group-feed"' not in plain
+    # By score, and of equal scores the newer first. The bulletin still stands for its story.
+    assert titles(plain) == [
+        bulletin,
+        "Lessons learned from a week without mail",
+        "Terraform 2.0 is out",
+        "Webinar: Terraform in production",
+        "A quiet story",
+    ]
+    assert "6 items from the last 24 hours. 1 more scores too low to be shown." in plain
+    # What the reader marked is kept, and the item that no page had shown is unread.
+    assert '<span id="unread">1</span> unread' in plain
+    assert '<li class="item" id="item-' in row(plain, "Webinar: Terraform in production")
+    assert '<li class="item read bookmarked" id="item-' in row(plain, bulletin)
+    log = capsys.readouterr().err
+    lines = [json.loads(line) for line in log.splitlines()]
+    [profile] = [line for line in lines if line["event"] == "profile loaded"]
+    assert (profile["products"], profile["muted_keywords"]) == (0, 0)
+    [again] = [line for line in lines if line["event"] == "items scored"]
+    assert (again["scored"], again["changed"], again["all_items"]) == (7, 4, True)

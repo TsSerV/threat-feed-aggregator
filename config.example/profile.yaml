@@ -1,8 +1,9 @@
 # What you run, and how loud the dashboard should be. Copy this folder to config/ (git-ignored)
 # and edit the copy. The worker checks the file and names the place of a mistake without
-# repeating what the file says, so nothing of your stack reaches a log.
-# Ranking is not there yet: the file is checked and read once it is. Without the file the
-# dashboard is a plain reader. docs/architecture.md, section 5, describes the scoring.
+# repeating what the file says, so nothing of your stack reaches a log. While it runs it
+# reads the file again every minute or so, and after a change it ranks every stored
+# article anew: no restart is needed. Without the file the dashboard is a plain reader.
+# docs/architecture.md, section 5, describes the scoring.
 #
 # products        what you run. An article that names one, or a CVE that affects one, rises.
 #   name          what the dashboard calls the product. It is matched too, as a whole word,
