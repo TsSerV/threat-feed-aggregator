@@ -1086,7 +1086,21 @@ def violations(page: Page) -> list[str]:
 def every_page(
     serve: Callable[..., Served], open_tab: Callable[..., Tab], **screen: object
 ) -> Iterator[tuple[str, Page]]:
-    """Every kind of page that the dashboard shows, in every mode, opened on a screen."""
+    """Every kind of page that the dashboard shows, in every mode, opened on a screen, each
+    with everything it loads.
+    """
+    for name, page in kinds_of_pages(serve, open_tab, **screen):
+        # A form that was sent leads to a page whose style may still be on its way, and a
+        # page without its style would be judged for what it is not. A browser gives a page
+        # a margin until a style takes it away.
+        page.wait_for_load_state()
+        assert page.evaluate("getComputedStyle(document.body).marginTop") == "0px", name
+        yield name, page
+
+
+def kinds_of_pages(
+    serve: Callable[..., Served], open_tab: Callable[..., Tab], **screen: object
+) -> Iterator[tuple[str, Page]]:
     dashboard = serve(full=True)
     for address in PAGES:
         page = open_tab(dashboard.url + address, **screen).page
