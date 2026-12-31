@@ -343,13 +343,15 @@ services:
 
 ### Reaching it from other devices
 
-The project does not choose this for you. The deployment guide documents three patterns, safest first:
+The project does not choose this for you. There are three patterns, safest first:
 
 1. **Private overlay network** (Tailscale, WireGuard): nothing is published to the internet.
 2. **Identity-aware proxy** (oauth2-proxy, Authelia, Tailscale Serve) with `TFA_AUTH_MODE=proxy`. A tunnel that names the reader in a signed token and not in a header of its own, as Cloudflare Access does, is not read by that mode: behind it the dashboard keeps its own login.
 3. **Reverse proxy with TLS** (Caddy, nginx, Traefik) in front of the built-in login. Public exposure is at the operator's own risk and is labelled so.
 
 The app speaks plain HTTP; TLS always terminates in front of it. In each pattern the dashboard is told the address that a browser then uses, with `TFA_BASE_URL` (§6), and it takes one beyond its own machine only while `TFA_AUTH_MODE` is not `none`.
+
+The [deployment guide](deployment.md) describes a way only after it was followed for real. So far those are the quick start on one machine, the second pattern with Authelia and Caddy, and the third with Caddy; the first is not described yet. What an operator adds for a way is theirs and not the repository's: an override file next to `compose.yaml` and a folder for the files of the proxy, both ignored by git and both refused by the check on private files. Exposure is documented and not automated (ADR-008). The guide also says how to back up and restore the data volume, how to upgrade, and what to do about a lost password.
 
 ### Examples, not commitments
 
@@ -469,5 +471,5 @@ The app speaks plain HTTP; TLS always terminates in front of it. In each pattern
 | Container breakout or privilege gain | Non-root user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, no Docker socket, no host mounts except read-only `config/`. |
 | Secret leakage into the image | `.dockerignore` is an allow-list; secrets arrive at run time only. |
 | Tampered or vulnerable image | Digest-pinned base images; release images are scanned, signed and published with an SBOM and build provenance. |
-| Data loss | One SQLite file on a named volume; documented backup command. |
+| Data loss | One SQLite file on a named volume. The deployment guide has the commands that back it up and restore it, followed with the volume deleted in between, and says to back up before an upgrade: there is no way back from a migration but the backup. |
 | Leaks in logs | Structured logs; the profile, credentials and session IDs are never logged. Of the profile the log says how many products and muted keywords it holds. The reasons of a score name the operator's products: they are stored for the dashboard, a score that is printed leaves them out, and a pass of scoring, or of deleting old items, that fails is logged without the message of its error, which could hold a row of the database. A message about a mistake in the profile or in the sources file names the line or the entry and repeats no value of the file: a feed address can carry a token, and the profile is the operator's stack. Of the profile it repeats no key either. One reader for both files builds plain data only and quotes nothing of what it could not read. An error of the database names the statement that failed and not the values it was given, so what the reader searched for, the text of a feed and the reasons of a score do not reach the log through the message of an error. `web` writes no line for a request, and an address that it refuses is repeated neither on the error page nor in the refusal. Of a login the log says that someone signed in, failed to, or signed out, and never what was typed: a password typed into the wrong place is a password. A sign-in that succeeded or failed is logged with the address it came from. An attempt that was told to wait leaves no line, so whoever keeps asking does not fill the log. The settings do not show the hash when they are printed. A request that the proxy mode refuses is logged at the debug level alone, which is off unless the operator asks for it, with the reason and the address of its connection, and never with the name that was given or with what was asked for. The address of an attempt behind a proxy is logged only after it was read as an address; what else `X-Forwarded-For` held is not repeated. At its start `web` says how many addresses and readers it was told of, and not which. |

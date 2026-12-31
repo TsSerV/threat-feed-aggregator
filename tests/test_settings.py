@@ -1,5 +1,7 @@
+import os
 import re
 from collections.abc import Callable
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 import pytest
@@ -897,3 +899,102 @@ def test_the_configuration_is_mounted_into_the_worker_alone() -> None:
     assert targets("worker") == {"/data", "/config"}
     assert targets("web") == {"/data"}
     assert targets("migrate") == {"/data"}
+
+
+# The deployment guide
+
+GUIDE = ROOT / "docs" / "deployment.md"
+
+
+def blocks(language: str) -> list[str]:
+    """The blocks of the guide that are marked as that language, in order."""
+    return re.findall(rf"^```{language}\n(.*?)^```$", GUIDE.read_text(), re.M | re.S)
+
+
+def env_of(block: str) -> dict[str, str]:
+    """The settings that a fragment of `.env` in the guide sets."""
+    lines = [line for line in block.splitlines() if line and not line.startswith("#")]
+    return {name: value.strip("'") for name, _, value in (line.partition("=") for line in lines)}
+
+
+def test_the_readme_leads_to_the_guide() -> None:
+    assert "(docs/deployment.md)" in (ROOT / "README.md").read_text()
+    assert GUIDE.is_file()
+
+
+def test_every_setting_that_the_guide_names_is_one_that_a_role_reads() -> None:
+    named = set(re.findall(r"\bTFA_[A-Z_]+\b", GUIDE.read_text()))
+    fields = {f"TFA_{name.upper()}" for name in Settings.model_fields}
+
+    assert named <= fields
+    assert {
+        "TFA_AUTH_MODE",
+        "TFA_BASE_URL",
+        "TFA_PASSWORD_HASH",
+        "TFA_TRUSTED_PROXIES",
+        "TFA_PROXY_USER_HEADER",
+        "TFA_PROXY_USERS",
+    } <= named
+
+
+def test_the_settings_that_the_guide_gives_for_each_way_start_a_role(
+    made: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fragments = [env_of(block) for block in blocks("dotenv")]
+
+    assert {fragment["TFA_AUTH_MODE"] for fragment in fragments} == {"none", "password", "proxy"}
+    for fragment in fragments:
+        for name in list(os.environ):
+            if name.startswith("TFA_") and name != "TFA_DATA_DIR":
+                monkeypatch.delenv(name)
+        for name, value in fragment.items():
+            # The guide leaves the hash to the command that makes it.
+            monkeypatch.setenv(name, made if name == "TFA_PASSWORD_HASH" else value)
+
+        settings = load_settings()
+
+        assert settings.auth_mode == fragment["TFA_AUTH_MODE"]
+        if settings.auth_mode != "none":
+            # A way from other devices: under a name of its own with TLS, and behind a
+            # proxy that the dashboard knows by its address.
+            assert settings.base_url is not None
+            assert settings.base_url.secure
+            assert not settings.base_url.local
+            assert len(settings.trusted_proxies.networks) == 1
+
+
+def test_in_the_guide_the_proxy_has_the_one_address_that_the_dashboard_trusts() -> None:
+    overrides = [yaml.safe_load(block) for block in blocks("yaml")]
+    with_proxy = [override for override in overrides if "proxy" in override.get("services", {})]
+    trusted = {
+        fragment["TFA_TRUSTED_PROXIES"]
+        for fragment in map(env_of, blocks("dotenv"))
+        if "TFA_TRUSTED_PROXIES" in fragment
+    }
+
+    assert len(with_proxy) == 2
+    for override in with_proxy:
+        proxy = override["services"]["proxy"]
+        address = IPv4Address(proxy["networks"]["default"]["ipv4_address"])
+        [pool] = override["networks"]["default"]["ipam"]["config"]
+        subnet, handed_out = IPv4Network(pool["subnet"]), IPv4Network(pool["ip_range"])
+        # A fixed address of the network, outside what Compose hands out by itself, or
+        # another container could be given it first.
+        assert address in subnet
+        assert address not in handed_out
+        assert handed_out.subnet_of(subnet)
+        assert trusted == {str(address)}
+        # The proxy is what is published, and the dashboard stays where compose.yaml
+        # puts it.
+        assert proxy["ports"] == ["443:443", "80:80"]
+        assert "web" not in override["services"]
+
+
+def test_the_compose_fragments_of_the_guide_name_services_that_there_are() -> None:
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+
+    for block in blocks("yaml"):
+        override = yaml.safe_load(block)
+        for name, service in override.get("services", {}).items():
+            for other in service.get("depends_on", []):
+                assert other in services or other in override["services"], (name, other)

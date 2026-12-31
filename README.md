@@ -53,9 +53,10 @@ What works today:
 What does not yet:
 
 - One row for the same story where the articles name no CVE.
-- A guide to reaching it from another machine. With the login on, the dashboard can be
-  told the address it has behind a proxy or a tunnel (`TFA_BASE_URL` in `.env`), but that
-  proxy or tunnel is yours to set up: Compose publishes the port on your machine only.
+- A ready way to reach it from another machine. Compose publishes the port on your
+  machine only, and what leads to it from elsewhere is yours to set up: the
+  [deployment guide](docs/deployment.md) describes two ways that were followed, each with
+  a proxy in front.
 
 The design is in [Architecture and decisions](docs/architecture.md).
 
@@ -93,6 +94,7 @@ over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-
   data.
 - To update: `git pull`, then `docker compose up -d --build`. If the dashboard then says
   that it is locked, your `.env` is from before the login: the page names the line to add.
+  Back up first: [Deployment](docs/deployment.md#backup-and-restore) says how.
 - The dashboard asks for no password, because `.env` says `TFA_AUTH_MODE=none`. That suits
   a dashboard that only your machine can reach. To have a login all the same, run
   `docker compose run --rm web tfa hash-password`, put the line that it prints into
@@ -138,6 +140,8 @@ stored article again.
 
 - [Architecture and decisions](docs/architecture.md): how it works, what it stores, the
   threat model, and why each choice was made.
+- [Deployment](docs/deployment.md): reaching the dashboard from other devices, backup and
+  restore, upgrading, and a lost password.
 - [Development](docs/development.md): setting up, running the checks, and how changes are made.
 - [Security policy](SECURITY.md): how to report a vulnerability.
 
