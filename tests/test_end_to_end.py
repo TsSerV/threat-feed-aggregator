@@ -93,6 +93,12 @@ UNKNOWN = "CVE-2026-9999999"
 KEY = "11111111-2222-4333-8444-555555555555"
 
 
+@pytest.fixture(autouse=True)
+def without_a_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dashboard as the quick start has it: `.env.example` switches the login off."""
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+
+
 def entry(now: datetime, title: str, link: str, description: str, hours_ago: float) -> str:
     date = format_datetime(now - timedelta(hours=hours_ago))
     return (

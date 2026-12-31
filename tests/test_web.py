@@ -16,10 +16,11 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 import httpx
 import pytest
+import structlog
 import uvicorn
 from fastapi import FastAPI
 from sqlalchemy import select, update
@@ -29,8 +30,9 @@ from threat_feed_aggregator import database, epss, nvd, web
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.logs import configure_logging
-from threat_feed_aggregator.models import Item, SourceState
+from threat_feed_aggregator.models import Item, LoginSession, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
+from threat_feed_aggregator.passwords import hash_password
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
 from threat_feed_aggregator.sources import Source
@@ -64,6 +66,12 @@ SECURITY_HEADERS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def without_a_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dashboard as the quick start has it. The tests of the login switch it on."""
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+
+
 @pytest.fixture
 def settings() -> Settings:
     settings = load_settings()
@@ -80,6 +88,8 @@ class Browser:
     def __init__(self, app: FastAPI, *, show_errors_as_pages: bool = False) -> None:
         self.app = app
         self.show_errors_as_pages = show_errors_as_pages
+        # The cookies that the dashboard set, kept and sent back as a browser does.
+        self.cookies: dict[str, str] = {}
 
     def request(
         self,
@@ -88,13 +98,27 @@ class Browser:
         *,
         host: str | None = None,
         says: dict[str, str] | None = None,
+        form: dict[str, str] | None = None,
+        body: bytes | None = None,
+        kind: str | None = None,
+        sends: dict[str, str] | None = None,
     ) -> httpx.Response:
         """`says` is what the browser tells about where a request that changes something
         comes from. Left out, it is what a browser of today says of a form on a page of
-        the dashboard itself.
+        the dashboard itself. `form` is the fields of a form that is sent, `body` and
+        `kind` a body of another kind, and `sends` any other headers.
         """
         if says is None:
             says = {} if method in ("GET", "HEAD") else {"sec-fetch-site": "same-origin"}
+        headers = {**says, **(sends or {})}
+        if host is not None:
+            headers["host"] = host
+        if self.cookies and "cookie" not in headers:
+            headers["cookie"] = "; ".join(f"{name}={value}" for name, value in self.cookies.items())
+        if form is not None:
+            body, kind = urlencode(form).encode(), "application/x-www-form-urlencoded"
+        if kind is not None:
+            headers["content-type"] = kind
 
         async def send() -> httpx.Response:
             transport = httpx.ASGITransport(
@@ -104,16 +128,32 @@ class Browser:
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://127.0.0.1:8000"
             ) as client:
-                headers = says if host is None else {**says, "host": host}
-                return await client.request(method, path, headers=headers)
+                return await client.request(method, path, headers=headers, content=body)
 
-        return asyncio.run(send())
+        response = asyncio.run(send())
+        for line in response.headers.get_list("set-cookie"):
+            pair, _, attributes = line.partition(";")
+            name, _, value = pair.partition("=")
+            if "max-age=0" in attributes.lower():
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = value
+        return response
 
     def get(self, path: str, *, host: str | None = None) -> httpx.Response:
         return self.request("GET", path, host=host)
 
-    def post(self, path: str, *, says: dict[str, str] | None = None) -> httpx.Response:
-        return self.request("POST", path, says=says)
+    def post(
+        self,
+        path: str,
+        *,
+        says: dict[str, str] | None = None,
+        form: dict[str, str] | None = None,
+        body: bytes | None = None,
+        kind: str | None = None,
+        sends: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        return self.request("POST", path, says=says, form=form, body=body, kind=kind, sends=sends)
 
 
 @pytest.fixture
@@ -3102,6 +3142,44 @@ def test_the_server_is_started_as_the_settings_say(
     }
 
 
+@pytest.mark.parametrize(
+    ("mode", "with_hash", "said"),
+    [
+        ("none", False, ("web starts", "info", "none")),
+        ("password", True, ("web starts", "info", "password")),
+        # Nothing to sign in with: said where the operator looks first.
+        (
+            "password",
+            False,
+            ("no password is set: the dashboard is locked until one is", "warning", None),
+        ),
+    ],
+)
+def test_the_server_says_at_its_start_how_it_is_guarded(
+    mode: str,
+    with_hash: bool,
+    said: tuple[str, str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", mode)
+    if with_hash:
+        monkeypatch.setenv("TFA_PASSWORD_HASH", hash_password("correct horse battery staple").text)
+    settings = load_settings()
+    migrate(settings)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_options: web.close(app))
+    handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        with structlog.testing.capture_logs() as logs:
+            web.run(settings)
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+    first = logs[0]
+    assert (first["event"], first["log_level"], first.get("login")) == said
+    assert "argon2" not in repr(logs)
+
+
 # The real process
 
 
@@ -4168,3 +4246,689 @@ def test_the_key_for_the_search_goes_to_the_field_of_the_page(client: Browser) -
 
     assert 'document.getElementById("q")' in script
     assert '<input type="search" id="q"' in client.get("/feed").text
+
+
+# The login
+
+PHRASE = "correct horse battery staple"
+SESSION = "tfa_session"
+# Every page of the dashboard and the address of none.
+PAGES = ("/", "/feed", "/feed?q=ransomware", "/vulnerabilities", "/vulnerabilities/CVE-2026-1000")
+ELSEWHERE = ("/no-such-page", "/items", "/login/", "//login", "/logout", "/favicon.ico", "/docs")
+DAY = timedelta(days=1)
+
+
+@pytest.fixture(scope="module")
+def known() -> str:
+    """The hash of the phrase, as `tfa hash-password` makes it."""
+    return hash_password(PHRASE).text
+
+
+class Clock:
+    """A clock that a test sets."""
+
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+def guarded_app(clock: Clock) -> FastAPI:
+    settings = load_settings()
+    migrate(settings)
+    return web.create_app(settings, clock=clock)
+
+
+@pytest.fixture
+def guarded(known: str, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
+    """The dashboard with its login on and a password set."""
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", known)
+    app = guarded_app(clock)
+    yield app
+    web.close(app)
+
+
+@pytest.fixture
+def locked(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
+    """The dashboard with its login on and no password: an image that is run with nothing
+    set, or an install from before the login.
+    """
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    app = guarded_app(clock)
+    yield app
+    web.close(app)
+
+
+@pytest.fixture
+def visitor(guarded: FastAPI) -> Browser:
+    """A browser that has not signed in."""
+    return Browser(guarded)
+
+
+def sign_in(browser: Browser, phrase: str = PHRASE) -> httpx.Response:
+    return browser.post("/login", form={"password": phrase})
+
+
+@pytest.fixture
+def reader(guarded: FastAPI) -> Browser:
+    """A browser that has signed in."""
+    browser = Browser(guarded)
+    assert sign_in(browser).status_code == 303
+    return browser
+
+
+def sessions_of(app: FastAPI) -> list[tuple[str, datetime, datetime]]:
+    with app.state.engine.connect() as connection:
+        rows = connection.execute(select(LoginSession).order_by(LoginSession.created_at))
+        return [(row.id_hash, row.created_at, row.seen_at) for row in rows]
+
+
+# Without a login
+
+
+def test_without_a_login_there_is_no_page_to_sign_in_on(client: Browser) -> None:
+    assert client.get("/login").status_code == 404
+    assert sign_in(client).status_code == 404
+    assert client.post("/logout").status_code == 404
+    assert client.cookies == {}
+    assert "Sign out" not in client.get("/").text
+
+
+# Locked
+
+
+@pytest.mark.parametrize("path", [*PAGES, *ELSEWHERE, "/login"])
+def test_without_a_password_every_page_says_how_to_set_one(locked: FastAPI, path: str) -> None:
+    add_items(locked, entry("a", title="A story that is stored"))
+    browser = Browser(locked)
+
+    answer = browser.get(path)
+
+    assert answer.status_code == 503
+    assert "<h1>The dashboard is locked</h1>" in answer.text
+    assert "No password is set for it." in answer.text
+    # Both ways on: a password, or no login for a dashboard that only this machine reaches.
+    assert "<code>docker compose run --rm web tfa hash-password</code>" in answer.text
+    assert "<code>TFA_AUTH_MODE=none</code>" in answer.text
+    assert "<code>docker compose up -d</code>" in answer.text
+    # Nothing of what is stored, and no way further in.
+    assert "A story that is stored" not in answer.text
+    assert 'aria-label="Views"' not in answer.text
+    assert "Sign out" not in answer.text
+    assert "<form" not in answer.text
+    for name, value in SECURITY_HEADERS.items():
+        assert answer.headers[name] == value
+    assert answer.headers["cache-control"] == "no-store"
+
+
+def test_without_a_password_no_button_does_anything(locked: FastAPI) -> None:
+    add_items(locked, entry("a"))
+    browser = Browser(locked)
+    item = item_id("https://news.example/a")
+
+    for address in (f"/items/{item}/read", "/today/read?at=1&last=1", "/logout"):
+        assert browser.post(address).status_code == 503
+    assert sign_in(browser).status_code == 503
+
+    with locked.state.engine.connect() as connection:
+        assert load_states(connection, [item]) == {}
+    assert sessions_of(locked) == []
+    assert browser.cookies == {}
+
+
+def test_a_locked_dashboard_is_healthy_and_serves_its_style(locked: FastAPI) -> None:
+    # Or the container would be started again and again, and the page would be bare.
+    browser = Browser(locked)
+
+    assert browser.get("/health").text == "ok\n"
+    assert browser.get("/static/app.css").status_code == 200
+
+
+# Signed out
+
+
+@pytest.mark.parametrize("path", [*PAGES, *ELSEWHERE])
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_page_leads_to_the_login_while_nobody_is_signed_in(
+    guarded: FastAPI, visitor: Browser, method: str, path: str
+) -> None:
+    add_items(guarded, entry("a", title="A story that is stored", cves=("CVE-2026-1000",)))
+
+    answer = visitor.request(method, path)
+
+    # The same answer whether the address has a page or not.
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/login"
+    assert answer.text == ""
+    for name, value in SECURITY_HEADERS.items():
+        assert answer.headers[name] == value
+    assert answer.headers["cache-control"] == "no-store"
+
+
+def test_a_button_does_nothing_while_nobody_is_signed_in(
+    guarded: FastAPI, visitor: Browser
+) -> None:
+    add_items(guarded, entry("a"))
+    item = item_id("https://news.example/a")
+
+    for address in (
+        f"/items/{item}/read",
+        f"/items/{item}/bookmark",
+        "/today/read?at=1&last=1",
+        "/logout",
+        "/no-such-page",
+    ):
+        answer = visitor.post(address)
+
+        # No redirect: the script takes one for the sign that a change was made.
+        assert answer.status_code == 401
+        assert "<h1>You are signed out</h1>" in answer.text
+        assert '<a href="/login">Sign in</a>' in answer.text
+        assert 'aria-label="Views"' not in answer.text
+    with guarded.state.engine.connect() as connection:
+        assert load_states(connection, [item]) == {}
+
+
+@pytest.mark.parametrize("path", ["/health", "/static/app.css", "/static/app.js"])
+def test_what_is_no_secret_needs_no_session(visitor: Browser, path: str) -> None:
+    assert visitor.get(path).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        # Under the open folder and no file of it, as it arrives once it is decoded:
+        # /static/../feed. The static files answer, and they have no such file.
+        ("/static/..%2Ffeed", 404),
+        ("/static/%2E%2E/feed", 404),
+        # Names that only begin like an open one.
+        ("/static", 303),
+        ("/staticx/app.css", 303),
+        ("/health/", 303),
+        ("/healthy", 303),
+        ("/login/", 303),
+        ("/login/x", 303),
+        ("/loginx", 303),
+    ],
+)
+def test_only_those_addresses_themselves_are_open(
+    guarded: FastAPI, visitor: Browser, path: str, status: int
+) -> None:
+    add_items(guarded, entry("a", title="A story that is stored"))
+
+    answer = visitor.get(path)
+
+    assert answer.status_code == status
+    assert "A story that is stored" not in answer.text
+
+
+def test_the_login_page_asks_for_the_password_and_nothing_else(visitor: Browser) -> None:
+    answer = visitor.get("/login")
+
+    assert answer.status_code == 200
+    page = answer.text
+    assert "<title>Sign in - Threat Feed Aggregator</title>" in page
+    assert "<h1>Sign in</h1>" in page
+    assert '<form class="login" method="post" action="/login">' in page
+    assert (
+        '<input type="password" id="password" name="password" '
+        'autocomplete="current-password" required autofocus>'
+    ) in page
+    assert '<label for="password">Password</label>' in page
+    assert '<button type="submit">Sign in</button>' in page
+    assert page.count("<input") == 1
+    # No way further in, and nothing said that was not asked.
+    assert 'aria-label="Views"' not in page
+    assert "Sign out" not in page
+    assert 'role="alert"' not in page
+    for name, value in SECURITY_HEADERS.items():
+        assert answer.headers[name] == value
+    assert answer.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in answer.headers
+
+
+def test_the_login_page_has_nothing_inline(visitor: Browser) -> None:
+    page = visitor.get("/login").text
+
+    assert "<style" not in page
+    assert "style=" not in page
+    assert "<script" not in page
+    assert not re.search(r"\son[a-z]+=", page)
+
+
+# Signing in
+
+
+def test_the_right_password_starts_a_session_and_leads_to_today(
+    guarded: FastAPI, visitor: Browser
+) -> None:
+    add_items(guarded, entry("a", title="A story that is stored"))
+
+    answer = sign_in(visitor)
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/"
+    cookie = answer.headers["set-cookie"]
+    name, _, rest = cookie.partition("=")
+    value, *attributes = rest.split("; ")
+    assert name == SESSION
+    assert re.fullmatch("[A-Za-z0-9_-]{43}", value)
+    # Out of reach of a script, never sent with a request that another site started, and
+    # kept for as long as a session can live. Not marked secure: this is plain HTTP.
+    assert sorted(attributes) == ["HttpOnly", "Max-Age=2592000", "Path=/", "SameSite=strict"]
+    assert len(sessions_of(guarded)) == 1
+    assert "A story that is stored" in visitor.get("/").text
+
+
+@pytest.mark.parametrize("path", PAGES)
+def test_every_page_is_there_for_who_is_signed_in(
+    guarded: FastAPI, reader: Browser, path: str
+) -> None:
+    add_items(guarded, entry("a", cves=("CVE-2026-1000",)))
+
+    answer = reader.get(path)
+
+    assert answer.status_code == 200
+    # And each has the button that signs out.
+    assert (
+        '<form class="sign-out" method="post" action="/logout">'
+        '<button type="submit">Sign out</button></form>'
+    ) in answer.text
+
+
+def test_a_button_works_for_who_is_signed_in(guarded: FastAPI, reader: Browser) -> None:
+    add_items(guarded, entry("a"))
+    item = item_id("https://news.example/a")
+
+    assert reader.post(f"/items/{item}/read").status_code == 303
+
+    with guarded.state.engine.connect() as connection:
+        assert load_states(connection, [item])[item].read is True
+
+
+@pytest.mark.parametrize("phrase", ["", "wrong", PHRASE + " ", PHRASE.upper(), PHRASE[:-1]])
+def test_a_wrong_password_starts_nothing(guarded: FastAPI, visitor: Browser, phrase: str) -> None:
+    answer = sign_in(visitor, phrase)
+
+    assert answer.status_code == 401
+    assert '<p class="notice" role="alert">That is not the password.</p>' in answer.text
+    # The form again, without what was typed.
+    assert '<form class="login" method="post" action="/login">' in answer.text
+    assert 'value="' not in answer.text
+    assert "set-cookie" not in answer.headers
+    assert sessions_of(guarded) == []
+    assert visitor.get("/").status_code == 303
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        " leading and trailing ",
+        "plus + and & and = and % and ;",
+        "\u043f\u0430\u0440\u043e\u043b\u044c \u0437 \u043b\u0456\u0442\u0435\u0440",
+        "caf\u00e9 au lait, deux",
+        "\U0001f511" * 12,
+    ],
+)
+def test_a_password_reaches_the_check_as_it_was_typed(
+    phrase: str, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", hash_password(phrase).text)
+    app = guarded_app(clock)
+    try:
+        browser = Browser(app)
+
+        assert sign_in(browser, phrase + "x").status_code == 401
+        assert sign_in(browser, phrase).status_code == 303
+    finally:
+        web.close(app)
+
+
+def test_each_login_gives_a_new_id_and_takes_over_none(guarded: FastAPI, visitor: Browser) -> None:
+    # An id that someone else put into the browser beforehand, to use it afterwards.
+    planted = "A" * 43
+    visitor.cookies[SESSION] = planted
+
+    sign_in(visitor)
+    first = visitor.cookies[SESSION]
+    sign_in(visitor)
+    second = visitor.cookies[SESSION]
+
+    assert len({planted, first, second}) == 3
+    stranger = Browser(guarded)
+    stranger.cookies[SESSION] = planted
+    assert stranger.get("/").status_code == 303
+    # Both logins hold: two browsers, or one that signed in twice.
+    stranger.cookies[SESSION] = first
+    assert stranger.get("/").status_code == 200
+    assert visitor.get("/").status_code == 200
+
+
+def test_who_is_signed_in_is_led_past_the_login_page(reader: Browser) -> None:
+    answer = reader.get("/login")
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/"
+
+
+@pytest.mark.parametrize(
+    "says",
+    [{"sec-fetch-site": "cross-site"}, {"sec-fetch-site": "same-site"}, {}],
+)
+def test_another_site_cannot_sign_a_browser_in_or_out(
+    guarded: FastAPI, reader: Browser, says: dict[str, str]
+) -> None:
+    visitor = Browser(guarded)
+
+    # Signed in by another site, a reader would use a dashboard that someone else set up.
+    assert visitor.post("/login", says=says, form={"password": PHRASE}).status_code == 403
+    assert visitor.cookies == {}
+    assert reader.post("/logout", says=says).status_code == 403
+    assert reader.get("/").status_code == 200
+
+
+# The form of the login
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "application/x-www-form-urlencoded",
+        "application/x-www-form-urlencoded; charset=UTF-8",
+        "Application/X-WWW-Form-Urlencoded",
+    ],
+)
+def test_the_form_is_taken_as_a_browser_sends_it(visitor: Browser, kind: str) -> None:
+    body = b"password=correct+horse+battery+staple"
+
+    assert visitor.post("/login", body=body, kind=kind).status_code == 303
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        None,
+        "multipart/form-data; boundary=x",
+        "application/json",
+        "text/plain",
+        "application/x-www-form-urlencoded-not",
+    ],
+)
+def test_a_body_of_another_kind_is_not_read(
+    guarded: FastAPI, visitor: Browser, kind: str | None
+) -> None:
+    body = b"password=correct+horse+battery+staple"
+
+    assert visitor.post("/login", body=body, kind=kind).status_code == 415
+    assert sessions_of(guarded) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"password",
+        b"passwd=correct+horse+battery+staple",
+        b"password=correct+horse+battery+staple&password=correct+horse+battery+staple",
+        b"password=correct+horse+battery+staple&next=https://elsewhere.example/",
+        b'{"password": "correct horse battery staple"}',
+        b"password=\xff",
+    ],
+)
+def test_a_form_that_is_not_the_one_of_the_page_is_refused(
+    guarded: FastAPI, visitor: Browser, body: bytes
+) -> None:
+    answer = visitor.post("/login", body=body, kind="application/x-www-form-urlencoded")
+
+    assert answer.status_code == 400
+    assert sessions_of(guarded) == []
+    assert visitor.cookies == {}
+
+
+def test_a_form_larger_than_a_password_can_make_it_is_not_read(
+    guarded: FastAPI, visitor: Browser
+) -> None:
+    kind = "application/x-www-form-urlencoded"
+    exactly = b"password=" + b"a" * (16 * 1024 - len(b"password="))
+
+    assert visitor.post("/login", body=exactly, kind=kind).status_code == 401
+    assert visitor.post("/login", body=exactly + b"a", kind=kind).status_code == 413
+    # However long it says it is: what counts is what arrives.
+    lying = {"content-length": "10"}
+    assert visitor.post("/login", body=b"a" * 100_000, kind=kind, sends=lying).status_code in (
+        400,
+        413,
+    )
+    assert sessions_of(guarded) == []
+
+
+def test_a_login_names_no_address_to_go_on_to(visitor: Browser) -> None:
+    answer = visitor.post("/login?next=https://elsewhere.example/", form={"password": PHRASE})
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/"
+
+
+# How long a session lives
+
+
+def test_a_session_ends_after_a_week_without_a_visit(reader: Browser, clock: Clock) -> None:
+    clock.now = NOW + 7 * DAY - timedelta(seconds=1)
+    assert reader.get("/").status_code == 200
+
+    # That visit counts: the week starts anew.
+    clock.now += 7 * DAY - timedelta(seconds=1)
+    assert reader.get("/").status_code == 200
+
+    clock.now += 7 * DAY
+    assert reader.get("/").status_code == 303
+    assert reader.get("/login").status_code == 200
+
+
+def test_a_session_ends_a_month_after_the_login_however_often_it_is_used(
+    reader: Browser, clock: Clock
+) -> None:
+    for _day in range(29):
+        clock.now += DAY
+        assert reader.get("/").status_code == 200
+
+    clock.now = NOW + 30 * DAY - timedelta(seconds=1)
+    assert reader.get("/").status_code == 200
+    clock.now = NOW + 30 * DAY
+    assert reader.get("/").status_code == 303
+
+
+def test_a_visit_is_written_down_once_an_hour_and_not_with_every_page(
+    guarded: FastAPI, reader: Browser, clock: Clock
+) -> None:
+    def seen() -> datetime:
+        [(_id, _created, last)] = sessions_of(guarded)
+        return last
+
+    clock.now = NOW + timedelta(minutes=59)
+    reader.get("/")
+    reader.get("/feed")
+    assert seen() == NOW
+
+    clock.now = NOW + timedelta(hours=1)
+    reader.get("/")
+    assert seen() == NOW + timedelta(hours=1)
+
+    clock.now = NOW + timedelta(hours=1, minutes=30)
+    reader.get("/static/app.css")
+    reader.get("/")
+    assert seen() == NOW + timedelta(hours=1)
+
+
+def test_a_page_does_not_wait_for_the_worker_to_write_a_visit_down(
+    guarded: FastAPI, reader: Browser, clock: Clock
+) -> None:
+    add_items(guarded, entry("a"))
+    clock.now = NOW + timedelta(hours=2)
+    worker = create_database_engine(load_settings())
+    try:
+        # A transaction of the worker holds the write lock from its start to its end.
+        with worker.begin() as connection:
+            connection.execute(update(Item).values(score=40))
+            started = time.monotonic()
+            answer = reader.get("/")
+            waited = time.monotonic() - started
+    finally:
+        worker.dispose()
+
+    assert answer.status_code == 200
+    assert waited < 1
+    # Left out this time, and made up for with the next page.
+    assert sessions_of(guarded)[0][2] == NOW
+    reader.get("/")
+    assert sessions_of(guarded)[0][2] == NOW + timedelta(hours=2)
+
+
+def test_a_new_password_ends_every_session(
+    guarded: FastAPI, reader: Browser, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert reader.get("/").status_code == 200
+    # The operator sets another hash and starts the dashboard again, on the same database.
+    monkeypatch.setenv("TFA_PASSWORD_HASH", hash_password("another phrase altogether").text)
+    restarted = guarded_app(clock)
+    try:
+        reader.app = restarted
+
+        assert reader.get("/").status_code == 303
+        assert sign_in(reader).status_code == 401
+        assert sign_in(reader, "another phrase altogether").status_code == 303
+        # The login cleared the session of the old password away.
+        assert len(sessions_of(restarted)) == 1
+    finally:
+        web.close(restarted)
+
+
+def test_a_session_outlives_a_restart(guarded: FastAPI, reader: Browser, clock: Clock) -> None:
+    restarted = guarded_app(clock)
+    try:
+        reader.app = restarted
+
+        assert reader.get("/").status_code == 200
+    finally:
+        web.close(restarted)
+
+
+@pytest.mark.parametrize(
+    "cookie",
+    [
+        "tfa_session=",
+        "tfa_session=" + "A" * 43,
+        "tfa_session=not-an-id",
+        'tfa_session="quoted"',
+        "tfa_session=" + "A" * 100_000,
+        "other=1",
+    ],
+)
+def test_a_cookie_that_is_no_session_is_no_way_in(visitor: Browser, cookie: str) -> None:
+    answer = visitor.request("GET", "/", sends={"cookie": cookie})
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/login"
+
+
+def test_a_session_cookie_that_comes_twice_is_no_way_in(reader: Browser) -> None:
+    real = reader.cookies[SESSION]
+    twice = {"cookie": f"{SESSION}={'A' * 43}; {SESSION}={real}"}
+
+    assert reader.request("GET", "/", sends=twice).status_code == 303
+    assert reader.request("GET", "/", sends={"cookie": f"{SESSION}={real}"}).status_code == 200
+
+
+# Signing out
+
+
+def test_signing_out_ends_the_session_in_the_browser_and_in_the_database(
+    guarded: FastAPI, reader: Browser
+) -> None:
+    held = reader.cookies[SESSION]
+
+    answer = reader.post("/logout")
+
+    assert answer.status_code == 303
+    assert answer.headers["location"] == "/login"
+    cleared = answer.headers["set-cookie"]
+    assert cleared.startswith(f'{SESSION}="";') or cleared.startswith(f"{SESSION}=;")
+    assert "Max-Age=0" in cleared
+    assert "HttpOnly" in cleared
+    assert "Path=/" in cleared
+    assert SESSION not in reader.cookies
+    assert sessions_of(guarded) == []
+    assert reader.get("/").status_code == 303
+    # Whoever copied the cookie before cannot use it after.
+    thief = Browser(guarded)
+    thief.cookies[SESSION] = held
+    assert thief.get("/").status_code == 303
+
+
+def test_signing_out_ends_one_session_and_leaves_the_others(
+    guarded: FastAPI, reader: Browser
+) -> None:
+    other = Browser(guarded)
+    sign_in(other)
+
+    reader.post("/logout")
+
+    assert other.get("/").status_code == 200
+    assert len(sessions_of(guarded)) == 1
+
+
+def test_signing_out_is_never_done_by_reading_an_address(reader: Browser) -> None:
+    # A link, an image or a prefetch cannot sign anyone out.
+    assert reader.get("/logout").status_code == 405
+    assert reader.get("/").status_code == 200
+
+
+# What a login writes down
+
+
+def test_a_login_waits_for_the_worker_and_says_so_when_it_waited_too_long(
+    guarded: FastAPI, monkeypatch: pytest.MonkeyPatch, known: str, clock: Clock
+) -> None:
+    monkeypatch.setattr(database, "BUSY_SECONDS", 0.2)
+    slow = guarded_app(clock)
+    visitor = Browser(slow, show_errors_as_pages=True)
+    worker = create_database_engine(load_settings())
+    try:
+        with worker.begin() as connection:
+            connection.execute(update(Item).values(score=40))
+            answer = sign_in(visitor)
+    finally:
+        worker.dispose()
+        web.close(slow)
+
+    assert answer.status_code == 503
+    assert "The database is busy. Try again in a moment." in answer.text
+    assert visitor.cookies == {}
+
+
+def test_the_log_says_that_someone_signed_in_and_never_with_what(
+    guarded: FastAPI, visitor: Browser, caplog: pytest.LogCaptureFixture
+) -> None:
+    with structlog.testing.capture_logs() as logs:
+        sign_in(visitor, "hunter2-is-wrong")
+        sign_in(visitor)
+        visitor.get("/")
+        held = visitor.cookies[SESSION]
+        visitor.post("/logout")
+
+    assert [(line["event"], line["log_level"]) for line in logs] == [
+        ("sign-in failed", "warning"),
+        ("signed in", "info"),
+        ("signed out", "info"),
+    ]
+    said = repr(logs) + caplog.text
+    for secret in ("hunter2", PHRASE, held, "argon2"):
+        assert secret not in said

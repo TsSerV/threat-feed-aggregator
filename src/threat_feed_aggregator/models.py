@@ -141,6 +141,29 @@ class DeletedItem(Base):
     item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
 
 
+class LoginSession(Base):
+    """A browser that is signed in to the dashboard. One row for each, and none while the
+    login is switched off. `web` writes this table, through `sessions.py`, and no other role
+    touches it.
+    """
+
+    __tablename__ = "sessions"
+    # Asked by its key with every page, and by nothing else: without a row id SQLite keeps
+    # the rows in the tree of the key itself.
+    # The lint exception: ruff wants ClassVar here, and SQLAlchemy's typing of the name forbids it.
+    __table_args__ = {"sqlite_with_rowid": False}  # noqa: RUF012
+
+    # The SHA-256 of the id that the cookie holds, in hex. The id itself is stored nowhere.
+    id_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # When the reader signed in. A session ends a fixed time after it.
+    created_at: Mapped[datetime]
+    # When the session was last used, to the hour. It ends when that is too long ago.
+    seen_at: Mapped[datetime]
+    # A mark of the password that was set at the login (`sessions.mark_of`): a session from
+    # before a new password has ended.
+    made_with: Mapped[str] = mapped_column(String(16))
+
+
 class KevEntry(Base):
     """A CVE in the CISA catalog of Known Exploited Vulnerabilities, as the last read gave it.
 

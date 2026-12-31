@@ -33,12 +33,22 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from threat_feed_aggregator.access import (
+    COOKIE,
+    LOGIN,
+    LOGOUT,
+    MAX_FORM_BYTES,
+    Door,
+    Refusal,
+    password_in,
+)
 from threat_feed_aggregator.cve import is_id
 from threat_feed_aggregator.database import create_database_engine, is_busy
 from threat_feed_aggregator.filters import Filters, Refused, encode, is_tag
@@ -46,6 +56,7 @@ from threat_feed_aggregator.filters import read as read_filters
 from threat_feed_aggregator.models import EpssScore, Item, KevEntry, NvdRecord
 from threat_feed_aggregator.retention import KEPT
 from threat_feed_aggregator.scoring import PRIORITY, STORED
+from threat_feed_aggregator.sessions import MAX_AGE
 from threat_feed_aggregator.settings import Settings
 from threat_feed_aggregator.signals import load_epss, load_kev, load_nvd
 from threat_feed_aggregator.state import (
@@ -158,10 +169,20 @@ class Guard:
 
     A request that is no plain read is answered only when the browser says that it comes
     from a page of the dashboard: `_from_own_page`.
+
+    While the login is on, a request then has to pass the door: `access.Door`. What the door
+    does not let in is answered by `turn_away`, and never reaches a page.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        door: Door | None = None,
+        turn_away: Callable[[Request, Refusal], Response] | None = None,
+    ) -> None:
         self.app = app
+        self.door = door
+        self.turn_away = turn_away
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -184,6 +205,14 @@ class Guard:
             )
             await refusal(scope, receive, send_with_headers)
             return
+        if self.door is not None and self.turn_away is not None:
+            # In a thread: finding a session asks the database.
+            why = await run_in_threadpool(self.door.refusal, scope["path"], scope["headers"])
+            if why is not None:
+                await self.turn_away(Request(scope), why)(scope, receive, send_with_headers)
+                return
+            # For the pages: whoever got past the door to anything but the login is signed in.
+            scope.setdefault("state", {})["signed_in"] = scope["path"] != LOGIN
         await self.app(scope, receive, send_with_headers)
 
 
@@ -657,11 +686,17 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
     """Build the application. `clock` exists for tests."""
     # Without the write lock at the start of a transaction: a page never waits for the worker.
     engine = create_database_engine(settings, write_lock_at_begin=False)
+    door: Door | None = None
+    impatient: Engine | None = None
+    if settings.auth_mode == "password":
+        # A second engine, for the one write that is left out when the worker is busy.
+        impatient = create_database_engine(settings, write_lock_at_begin=False, wait_for_lock=False)
+        door = Door(engine, impatient, settings.password_hash, clock)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
-        engine.dispose()
+        close(app)
 
     # No interactive documentation and no description of an API: there is no API.
     app = FastAPI(
@@ -672,9 +707,16 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         redirect_slashes=False,
         lifespan=lifespan,
     )
-    app.add_middleware(Guard)
     app.state.engine = engine
+    app.state.impatient = impatient
+
+    def who(request: Request) -> dict[str, bool]:
+        """What every page is told about its reader. Without a login everyone is one."""
+        signed_in = getattr(request.state, "signed_in", False)
+        return {"nav": door is None or signed_in, "sign_out": door is not None and signed_in}
+
     app.state.templates = templates = Jinja2Templates(
+        context_processors=[who],
         env=Environment(
             loader=FileSystemLoader(PACKAGE / "templates"),
             # For every template, whatever its file name: all text in the database came
@@ -685,9 +727,26 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             # A template tag on a line of its own leaves no empty line behind.
             trim_blocks=True,
             lstrip_blocks=True,
-        )
+        ),
     )
     app.mount("/static", StaticFiles(directory=PACKAGE / "static"), name="static")
+
+    def turn_away(request: Request, why: Refusal) -> Response:
+        """The answer to a request that the door does not let in."""
+        if why is Refusal.LOCKED:
+            return templates.TemplateResponse(
+                request, "locked.html", {"view": None}, status_code=HTTPStatus.SERVICE_UNAVAILABLE
+            )
+        if request.method in READS:
+            # The same answer whatever was asked for, and whether or not there is such a page.
+            return RedirectResponse(LOGIN, status_code=HTTPStatus.SEE_OTHER)
+        # No redirect for a button: the script of a page takes one as the sign that the
+        # change was made.
+        return templates.TemplateResponse(
+            request, "signed_out.html", {"view": None}, status_code=HTTPStatus.UNAUTHORIZED
+        )
+
+    app.add_middleware(Guard, door=door, turn_away=turn_away)
 
     @app.get("/")
     def today(request: Request) -> Response:
@@ -857,17 +916,22 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         return templates.TemplateResponse(request, "cve.html", context)
 
     @contextmanager
-    def marking() -> Iterator[Connection]:
-        """A transaction for what the reader marks. The statement in it waits while the
-        worker holds the write lock, and a wait that was too long is said as that.
+    def waiting() -> Iterator[None]:
+        """Around a write of the dashboard: it waits while the worker holds the write lock,
+        and a wait that was too long is said as that.
         """
         try:
-            with engine.begin() as connection:
-                yield connection
+            yield
         except OperationalError as error:
             if is_busy(error):
                 raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE) from error
             raise
+
+    @contextmanager
+    def marking() -> Iterator[Connection]:
+        """A transaction for what the reader marks."""
+        with waiting(), engine.begin() as connection:
+            yield connection
 
     @app.post("/items/{item_id}/{change}")
     def mark_item(request: Request, item_id: str, change: str) -> Response:
@@ -901,6 +965,59 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         with marking() as connection:
             mark_day_read(connection, since=made - TODAY, last=int(newest[0]), now=now)
         return RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
+
+    def login_form(request: Request, *, failed: bool) -> Response:
+        status = HTTPStatus.UNAUTHORIZED if failed else HTTPStatus.OK
+        context = {"view": None, "failed": failed}
+        return templates.TemplateResponse(request, "login.html", context, status_code=status)
+
+    @app.get(LOGIN)
+    def login_page(request: Request) -> Response:
+        if door is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND)
+        if door.signed_in(request.scope["headers"]):
+            return RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
+        return login_form(request, failed=False)
+
+    @app.post(LOGIN)
+    async def login(request: Request) -> Response:
+        """Check the password of the form and start a session. The answer leads to Today,
+        and never to an address that the request names.
+        """
+        if door is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND)
+        password = await _password_sent(request)
+        with waiting():
+            # In a thread: the check takes a tenth of a second and more, by design.
+            session_id = await run_in_threadpool(door.sign_in, password)
+        if session_id is None:
+            log.warning("sign-in failed")
+            return login_form(request, failed=True)
+        log.info("signed in")
+        response = RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
+        response.set_cookie(
+            COOKIE,
+            session_id,
+            # Kept for as long as a session can live, so closing the browser ends nothing.
+            max_age=int(MAX_AGE.total_seconds()),
+            path="/",
+            # Out of reach of a script, and never sent with a request that another site
+            # started.
+            httponly=True,
+            samesite="strict",
+        )
+        return response
+
+    @app.post(LOGOUT)
+    def logout(request: Request) -> Response:
+        if door is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND)
+        with waiting():
+            door.sign_out(request.scope["headers"])
+        log.info("signed out")
+        response = RedirectResponse(LOGIN, status_code=HTTPStatus.SEE_OTHER)
+        response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
+        return response
 
     @app.get("/health")
     def health() -> Response:
@@ -936,12 +1053,42 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
     return app
 
 
+def close(app: FastAPI) -> None:
+    """Let go of the database."""
+    app.state.engine.dispose()
+    if app.state.impatient is not None:
+        app.state.impatient.dispose()
+
+
+async def _password_sent(request: Request) -> str:
+    """The password in the body of the login form. The body is read up to what a password
+    can make it and no further, and only when it says that it is a form.
+    """
+    kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if kind != "application/x-www-form-urlencoded":
+        raise HTTPException(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_FORM_BYTES:
+            raise HTTPException(HTTPStatus.CONTENT_TOO_LARGE)
+    password = password_in(bytes(body))
+    if password is None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST)
+    return password
+
+
 def run(settings: Settings) -> None:
     # uvicorn shuts down on a signal and then sends itself the same signal again, which
     # would end the process as if it had been killed. With these handlers in place the
     # second signal does nothing, and the role ends like the others.
     for stop_signal in (signal.SIGTERM, signal.SIGINT):
         signal.signal(stop_signal, lambda _number, _frame: None)
+    if settings.auth_mode == "password" and settings.password_hash is None:
+        # The pages say the same, to whoever opens one. This is for whoever reads the log.
+        log.warning("no password is set: the dashboard is locked until one is")
+    else:
+        log.info("web starts", login=settings.auth_mode)
     uvicorn.run(
         create_app(settings),
         host=settings.web_host,

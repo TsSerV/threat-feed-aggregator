@@ -140,6 +140,26 @@ def test_a_statement_waits_ten_seconds_for_a_lock(engine: Engine) -> None:
         assert connection.scalar(text("PRAGMA busy_timeout")) == 10_000
 
 
+@pytest.mark.usefixtures("tables")
+def test_an_engine_can_be_told_not_to_wait_for_a_lock(settings: Settings, engine: Engine) -> None:
+    # For a write that can be left out when the worker is busy, and made up for later.
+    impatient = create_database_engine(settings, write_lock_at_begin=False, wait_for_lock=False)
+    try:
+        with impatient.connect() as connection:
+            assert connection.scalar(text("PRAGMA busy_timeout")) == 0
+        with engine.begin() as worker:
+            worker.execute(text("INSERT INTO marks VALUES (1)"))
+            started = time.monotonic()
+            with pytest.raises(OperationalError) as refusal, impatient.begin() as connection:
+                connection.execute(text("INSERT INTO marks VALUES (2)"))
+            waited = time.monotonic() - started
+    finally:
+        impatient.dispose()
+
+    assert database.is_busy(refusal.value)
+    assert waited < 1
+
+
 @pytest.mark.parametrize("write_lock_at_begin", [True, False])
 def test_an_error_of_the_database_does_not_repeat_what_a_statement_was_given(
     write_lock_at_begin: bool, settings: Settings
@@ -175,6 +195,7 @@ def test_migrations_build_what_the_models_describe(settings: Settings, engine: E
         "kev_entries",
         "nvd_lookups",
         "nvd_records",
+        "sessions",
         "source_state",
     }
     assert tables <= set(inspect(engine).get_table_names())
@@ -660,6 +681,71 @@ def test_items_stored_before_any_was_deleted_stay_as_they_were(
 
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM deleted_items")) == 0
+    # The table of items was not touched: what points at it is what it was.
+    assert mentions(engine) == [("a", "CVE-2026-1000")]
+    assert states(engine) == [("a", "2026-12-18 12:00:00", None)]
+
+
+# Who is signed in
+
+
+def test_the_sessions_are_kept_in_one_tree_keyed_by_the_hash_of_their_id(
+    settings: Settings, engine: Engine
+) -> None:
+    # Asked by its key with every page, and by nothing else.
+    migrate(settings)
+
+    with engine.connect() as connection:
+        built = connection.scalar(text("SELECT sql FROM sqlite_master WHERE name = 'sessions'"))
+        plan = connection.execute(
+            text("EXPLAIN QUERY PLAN SELECT seen_at FROM sessions WHERE id_hash = 'a'")
+        ).all()
+
+    assert built.rstrip().endswith("WITHOUT ROWID")
+    assert "PRIMARY KEY" in plan[0].detail
+    assert Base.metadata.tables["sessions"].dialect_options["sqlite"]["with_rowid"] is False
+
+
+@pytest.mark.parametrize("missing", ["created_at", "seen_at", "made_with"])
+def test_a_session_says_when_it_was_made_and_seen_and_with_which_password(
+    missing: str, settings: Settings, engine: Engine
+) -> None:
+    migrate(settings)
+    values = {
+        "id_hash": "a" * 64,
+        "created_at": "2026-12-18 12:00:00",
+        "seen_at": "2026-12-18 12:00:00",
+        "made_with": "b" * 16,
+    }
+    add = text(
+        "INSERT INTO sessions (id_hash, created_at, seen_at, made_with)"
+        " VALUES (:id_hash, :created_at, :seen_at, :made_with)"
+    )
+
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(add, values | {missing: None})
+    with engine.begin() as connection:
+        connection.execute(add, values)
+    # One session for an id.
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(add, values)
+
+
+def test_items_stored_before_there_was_a_login_stay_as_they_were(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate_to(engine, "0012")
+    add_item(engine, "a", "Patch for CVE-2026-1000")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO item_cves VALUES ('a', 'CVE-2026-1000', 0)"))
+        connection.execute(
+            text("INSERT INTO item_state (item_id, read_at) VALUES ('a', '2026-12-18 12:00:00')")
+        )
+
+    migrate(settings)
+
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM sessions")) == 0
     # The table of items was not touched: what points at it is what it was.
     assert mentions(engine) == [("a", "CVE-2026-1000")]
     assert states(engine) == [("a", "2026-12-18 12:00:00", None)]

@@ -1,8 +1,11 @@
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 
+from threat_feed_aggregator.passwords import Hash, hash_password, matches
 from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
 
 
@@ -226,3 +229,265 @@ def test_an_empty_key_variable_means_no_key(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TFA_NVD_API_KEY_FILE", "")
 
     assert load_settings().nvd_api_key is None
+
+
+# How the dashboard is guarded
+
+PHRASE = "correct horse battery staple"
+
+
+@pytest.fixture(scope="module")
+def made() -> str:
+    """The hash of the phrase, as `tfa hash-password` makes it."""
+    return hash_password(PHRASE).text
+
+
+def test_the_dashboard_asks_for_a_password_unless_it_is_told_otherwise() -> None:
+    # An image that is run without the example file is locked, not open.
+    assert load_settings().auth_mode == "password"
+    assert Settings.model_fields["auth_mode"].default == "password"
+
+
+@pytest.mark.parametrize("written", ["none", "NONE", "None"])
+def test_the_login_can_be_switched_off(written: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", written)
+
+    assert load_settings().auth_mode == "none"
+
+
+@pytest.mark.parametrize("written", ["proxy", "oidc", "off", "false", "0"])
+def test_a_mode_that_this_release_does_not_have_is_rejected(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", written)
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == "TFA_AUTH_MODE: Input should be 'password' or 'none'"
+
+
+def test_there_is_no_hash_unless_one_is_given() -> None:
+    assert load_settings().password_hash is None
+
+
+def test_the_hash_comes_from_its_variable(made: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TFA_PASSWORD_HASH", made)
+
+    known = load_settings().password_hash
+
+    assert known == Hash(made)
+    assert known is not None
+    assert matches(known, PHRASE)
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"])
+def test_the_hash_comes_from_a_file_when_the_variable_names_one(
+    ending: str, made: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # How Docker and Kubernetes hand a secret to a container.
+    secret = tmp_path / "password_hash"
+    secret.write_text(made + ending)
+    monkeypatch.setenv("TFA_PASSWORD_HASH_FILE", str(secret))
+
+    assert load_settings().password_hash == Hash(made)
+
+
+def test_a_hash_given_twice_is_rejected(
+    made: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    secret = tmp_path / "password_hash"
+    secret.write_text(made)
+    monkeypatch.setenv("TFA_PASSWORD_HASH", made)
+    monkeypatch.setenv("TFA_PASSWORD_HASH_FILE", str(secret))
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == "TFA_PASSWORD_HASH_FILE: set this or TFA_PASSWORD_HASH, not both"
+
+
+NO_HASH = (
+    "not an Argon2id hash as `tfa hash-password` prints it. In .env the hash stands in "
+    "single quotes: outside them Compose reads a $ as the start of a variable"
+)
+
+
+@pytest.mark.parametrize(
+    ("written", "reason"),
+    [
+        # The password itself, where its hash belongs.
+        ("hunter2-is-the-password", NO_HASH),
+        # What Compose leaves of a hash that stands in .env without single quotes.
+        ("=19=65536,t=3,p=4", NO_HASH),
+        (
+            "$argon2id$v=19$m=4096,t=3,p=1$aHVudGVyMmh1bnRlcjI$" + "h" * 43,
+            "the memory cost is below 19 MiB",
+        ),
+        (
+            "$argon2id$v=19$m=4194304,t=3,p=4$aHVudGVyMmh1bnRlcjI$" + "h" * 43,
+            "the memory cost is above 256 MiB",
+        ),
+    ],
+)
+def test_a_hash_that_cannot_be_used_is_rejected_and_not_repeated(
+    written: str, reason: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    secret = tmp_path / "password_hash"
+    secret.write_text(written)
+    for name, value in (("TFA_PASSWORD_HASH", written), ("TFA_PASSWORD_HASH_FILE", str(secret))):
+        monkeypatch.delenv("TFA_PASSWORD_HASH", raising=False)
+        monkeypatch.delenv("TFA_PASSWORD_HASH_FILE", raising=False)
+        monkeypatch.setenv(name, value)
+
+        with pytest.raises(SettingsError) as error:
+            load_settings()
+
+        message = str(error.value)
+        assert message == f"{name}: {reason}"
+        for part in ("hunter2", "aHVudGVy", "hhhh"):
+            assert part not in message
+        assert error.value.__cause__ is None
+        assert error.value.__context__ is None or error.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        (lambda path: None, "cannot read the file: No such file or directory"),
+        (lambda path: path.mkdir(), "cannot read the file: Is a directory"),
+        (lambda path: path.write_text(""), "the file is empty"),
+        (lambda path: path.write_text("  \n"), "the file is empty"),
+        (lambda path: path.write_bytes(b"\xff\xfe\xfd"), "the file is not text"),
+        (lambda path: path.write_text("x" * 5000), "the file is too large to be a hash"),
+    ],
+)
+def test_a_hash_file_that_cannot_be_used_is_rejected(
+    make: Callable[[Path], object], reason: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    secret = tmp_path / "private-name-of-the-hash-file"
+    make(secret)
+    monkeypatch.setenv("TFA_PASSWORD_HASH_FILE", str(secret))
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == f"TFA_PASSWORD_HASH_FILE: {reason}"
+
+
+def test_the_hash_is_not_shown_when_the_settings_are_printed(
+    made: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_PASSWORD_HASH", made)
+
+    settings = load_settings()
+
+    # Whoever holds the hash can guess at the password.
+    for shown in (
+        repr(settings),
+        str(settings),
+        repr(settings.password_hash),
+        f"{settings.password_hash}",
+        settings.model_dump_json(),
+        repr(settings.model_dump()),
+    ):
+        assert made not in shown
+        assert "argon2" not in shown
+
+
+def test_an_empty_hash_variable_means_no_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TFA_PASSWORD_HASH", "")
+    monkeypatch.setenv("TFA_PASSWORD_HASH_FILE", "")
+
+    assert load_settings().password_hash is None
+
+
+def test_a_hash_may_be_set_while_the_login_is_off_and_missing_while_it_is_on(
+    made: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Neither stops a role: without a hash the dashboard says itself what to do.
+    assert load_settings().auth_mode == "password"
+    assert load_settings().password_hash is None
+
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", made)
+
+    assert load_settings().password_hash == Hash(made)
+
+
+# The files that the quick start copies and runs
+
+ROOT = Path(__file__).parent.parent
+
+
+def documented() -> set[str]:
+    """Every setting that `.env.example` names, set there or left as a comment."""
+    return set(re.findall(r"^#? ?(TFA_[A-Z_]+)=", (ROOT / ".env.example").read_text(), re.M))
+
+
+def passed_to(role: str) -> set[str]:
+    """The settings that `compose.yaml` hands to a role."""
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    return {name for name in services[role]["environment"] if name.startswith("TFA_")}
+
+
+def test_every_setting_of_the_example_file_is_one_that_a_role_reads() -> None:
+    fields = {f"TFA_{name.upper()}" for name in Settings.model_fields}
+
+    assert documented() <= fields
+    assert {"TFA_AUTH_MODE", "TFA_PASSWORD_HASH", "TFA_NVD_API_KEY"} <= documented()
+
+
+def test_every_setting_of_the_example_file_reaches_a_role() -> None:
+    # A setting that Compose hands to nobody would be read by nobody, and say nothing.
+    everyone = passed_to("migrate") | passed_to("worker") | passed_to("web")
+
+    assert documented() <= everyone
+
+
+def test_a_secret_goes_to_the_one_role_that_needs_it() -> None:
+    key = {"TFA_NVD_API_KEY", "TFA_NVD_API_KEY_FILE"}
+    login = {"TFA_AUTH_MODE", "TFA_PASSWORD_HASH", "TFA_PASSWORD_HASH_FILE"}
+
+    assert key <= passed_to("worker")
+    assert login <= passed_to("web")
+    # The dashboard never has the key of NVD, and the worker never the hash of the password.
+    assert not key & (passed_to("web") | passed_to("migrate"))
+    assert not login & (passed_to("worker") | passed_to("migrate"))
+
+
+def test_no_role_is_given_the_env_file_whole() -> None:
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+
+    for name, service in services.items():
+        assert "env_file" not in service, name
+
+
+def test_every_setting_is_handed_on_as_it_is_set_or_left_empty() -> None:
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+
+    for service in services.values():
+        for name, value in service["environment"].items():
+            # Empty means the default: a role is never given a value of Compose's own.
+            assert value == f"${{{name}:-}}"
+
+
+def test_the_quick_start_is_a_dashboard_without_a_login() -> None:
+    # One command, for a dashboard that only this machine reaches. The program itself asks
+    # for a password: the example file is where the login is switched off.
+    assert "\nTFA_AUTH_MODE=none\n" in (ROOT / ".env.example").read_text()
+    assert Settings.model_fields["auth_mode"].default == "password"
+
+
+def test_the_configuration_is_mounted_into_the_worker_alone() -> None:
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+
+    def targets(role: str) -> set[str]:
+        mounts = services[role]["volumes"]
+        return {
+            mount["target"] if isinstance(mount, dict) else mount.split(":")[1] for mount in mounts
+        }
+
+    assert targets("worker") == {"/data", "/config"}
+    assert targets("web") == {"/data"}
+    assert targets("migrate") == {"/data"}

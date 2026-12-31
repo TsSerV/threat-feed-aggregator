@@ -139,6 +139,48 @@ jobs:
           # and nothing else, and it made its pass over the items that are too old to keep.
           grep --quiet --extended-regexp '"products": *2,.*"event": *"profile loaded"' worker.log
           grep --quiet '"event": *"old items deleted"' worker.log
+          # The login. The example file switches it off, and all of the above ran without it.
+          # Switched on and without a password, the dashboard is locked, healthy all the
+          # same, and says how to set one.
+          dashboard() {
+            docker compose up --detach web
+            web=$(docker compose ps --quiet web)
+            for _attempt in $(seq 1 30); do
+              [ "$(docker inspect --format '{{.State.Health.Status}}' "$web")" = healthy ] && return 0
+              sleep 2
+            done
+            docker compose logs web
+            return 1
+          }
+          answer() {
+            curl --silent --show-error --output "$1" --write-out '%{http_code}' "${@:2}"
+          }
+          sed 's/^TFA_AUTH_MODE=none$/TFA_AUTH_MODE=password/' .env.example > .env
+          dashboard
+          test "$(answer locked.html http://127.0.0.1:8000/)" = 503
+          grep --quiet 'tfa hash-password' locked.html
+          # With the hash that the image makes, as the page says: the line goes into .env as
+          # it is printed, quotes and all. The password is made up here, for this run alone.
+          phrase="a phrase for this runner alone"
+          printf '%s\n' "$phrase" |
+            docker compose run --rm --no-deps -T web tfa hash-password --stdin >> .env
+          dashboard
+          # A page leads to the login, a wrong password opens nothing, and the right one
+          # starts a session, in a cookie, that the pages then take.
+          test "$(answer /dev/null http://127.0.0.1:8000/feed)" = 303
+          sign_in() {
+            answer /dev/null --cookie-jar cookies.txt --header 'Sec-Fetch-Site: same-origin' \
+              --data-urlencode "password=$1" http://127.0.0.1:8000/login
+          }
+          test "$(sign_in 'not the phrase')" = 401
+          test "$(answer /dev/null --cookie cookies.txt http://127.0.0.1:8000/)" = 303
+          test "$(sign_in "$phrase")" = 303
+          test "$(answer signed-in.html --cookie cookies.txt http://127.0.0.1:8000/)" = 200
+          grep --quiet 'action="/logout"' signed-in.html
+          # The hash went to the dashboard and to no other role, and the key of NVD would go
+          # to the worker alone.
+          docker compose run --rm --no-deps -T web sh -c 'test -n "$TFA_PASSWORD_HASH"'
+          docker compose run --rm --no-deps -T worker sh -c 'test -z "${TFA_PASSWORD_HASH:-}"'
           # The worker stops when asked, without waiting to be killed.
           docker compose stop --timeout 10 worker
           test "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" = 0

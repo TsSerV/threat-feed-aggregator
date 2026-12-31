@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Locked{% endblock %}
+{% block main %}
+<h1>The dashboard is locked</h1>
+<p>No password is set for it. There are two ways on, and each is a line in the file <code>.env</code>, next to <code>compose.yaml</code>.</p>
+<ul class="ways">
+<li>To sign in with a password, run <code>docker compose run --rm web tfa hash-password</code> and put the line that it prints into <code>.env</code>.</li>
+<li>To use the dashboard without a login, put <code>TFA_AUTH_MODE=none</code> into <code>.env</code>. That is safe only while nothing but this machine can reach the dashboard.</li>
+</ul>
+<p>Then start it again with <code>docker compose up -d</code>.</p>
+{% endblock %}

@@ -23,7 +23,9 @@ log = structlog.stdlib.get_logger()
 BUSY_SECONDS = 10.0
 
 
-def create_database_engine(settings: Settings, *, write_lock_at_begin: bool = True) -> Engine:
+def create_database_engine(
+    settings: Settings, *, write_lock_at_begin: bool = True, wait_for_lock: bool = True
+) -> Engine:
     """The engine of a process that writes, or with `write_lock_at_begin=False` of the
     dashboard.
 
@@ -33,6 +35,10 @@ def create_database_engine(settings: Settings, *, write_lock_at_begin: bool = Tr
     worker takes the write lock when it begins, and a write of the dashboard waits for it.
     The dashboard takes no lock at the start, or every page would wait for the worker. A
     write of the dashboard is therefore one statement that reads nothing before it.
+
+    With `wait_for_lock=False` a statement that finds the lock taken fails at once. That is
+    for a write of the dashboard that can be left out and made up for later, so that no
+    page waits for it.
     """
     url = URL.create("sqlite", database=str(settings.data_dir / DATABASE_FILE))
     engine = create_engine(
@@ -48,7 +54,7 @@ def create_database_engine(settings: Settings, *, write_lock_at_begin: bool = Tr
             # default of `autocommit` is due to change.
             "autocommit": sqlite3.LEGACY_TRANSACTION_CONTROL,
             "isolation_level": None,
-            "timeout": BUSY_SECONDS,
+            "timeout": BUSY_SECONDS if wait_for_lock else 0,
         },
     )
     event.listen(engine, "connect", _set_up_connection)
