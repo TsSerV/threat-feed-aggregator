@@ -139,8 +139,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | `epss_scores` | `cve_id`, `epss`, `percentile` - the EPSS score of every CVE that has one, as the last file of FIRST gave it, whether an item names the CVE or not: a CVE named for the first time has its score at once, and not after the next daily file. A new file takes the place of the stored scores whole, in one transaction. The table has no row id of its own (`WITHOUT ROWID`), which keeps its 430,000 rows in 17 MB where they would take 27. |
 | `item_cves` | `item_id`, `cve_id`, `position` - which item names which CVE, for the per-CVE view and for re-scoring. `position` is the order in which the item names them, the title first: the whole text is not stored, so the order could not be worked out later. Rows go when their item goes. |
 | `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at`, `kind` - `kind` is what the source gives, `items` or `signals`. The sources file is the worker's alone, so this is how the dashboard tells a feed that was read from a catalog that was read. |
-| `users` | `id`, `username`, `password_hash` (single row) |
-| `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at` |
+| `sessions` | `id_hash`, `created_at`, `expires_at` - arrives with the login. There is no table of users: the password of the login is a hash that the operator supplies (ADR-008). |
 | `item_state` | `item_id`, `read_at`, `bookmarked_at` - what the reader has marked: when an item was marked as read, and when it was bookmarked. One row for an item, none for an item that was never marked, and a row whose times are both missing says the same as none. There is no column for a user: the dashboard has one reader by design, and a login guards the same rows. Rows go when their item goes. This is the only table that `web` writes. |
 | `deleted_items` | `item_id` - the id of an item that was deleted for its age and whose feed had given it no date, so that the entry is not stored again while the feed carries it (Retention, below). Nothing else of the item is kept, and the id is the hash of its link. The table has no row id of its own (`WITHOUT ROWID`), since the id is all a row holds. |
 
@@ -293,7 +292,7 @@ A row ends with two buttons: mark the item as read or as unread, and bookmark it
 
 | `TFA_AUTH_MODE` | Behaviour | Availability |
 |---|---|---|
-| `password` (default) | Built-in single-user login. Argon2id hash, rate-limited attempts, server-side sessions in `HttpOnly; SameSite=Strict` cookies (`Secure` when the base URL is `https`), CSRF tokens on every state-changing request. | First release |
+| `password` (default) | Built-in single-user login. The password is given as an Argon2id hash, in `TFA_PASSWORD_HASH` or in a file that `TFA_PASSWORD_HASH_FILE` names, and `tfa hash-password` makes one. Rate-limited attempts, server-side sessions in `HttpOnly; SameSite=Strict` cookies (`Secure` when the base URL is `https`), CSRF tokens on every state-changing request. | First release |
 | `proxy` | Trusts an identity header only from configured proxy addresses. For oauth2-proxy, Authelia, Cloudflare Access, Tailscale Serve and similar. | First release |
 | `oidc` | Built-in OpenID Connect login. SAML is reached through an IdP that bridges it (for example Keycloak or Authentik), not implemented natively. | Later |
 | `none` | No login. Must be set explicitly; intended for loopback-only use. | First release |
@@ -326,7 +325,7 @@ services:
     ports: ["127.0.0.1:8000:8000"]                     # loopback only
 ```
 
-`worker` and `web` start after `migrate` exits successfully. Secrets (optional NVD key, admin password hash) come from `.env` or `*_FILE` variables and go only to the role that needs them.
+`worker` and `web` start after `migrate` exits successfully. Secrets (the optional NVD key, the hash of the password) come from `.env` or `*_FILE` variables and go only to the role that needs them.
 
 ### Reaching it from other devices
 
@@ -397,12 +396,13 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 ### ADR-008 - Private by default, authentication in layers
 
 - **Decision.** Compose binds to loopback. Built-in single-user login is the default mode; a trusted-proxy mode covers external identity; OIDC follows; `none` is explicit. Exposure patterns are documented, not automated.
-- **Alternatives.** No built-in auth, proxy only (unsafe for the operator who skips the proxy); a full identity stack in the app (large surface for a personal tool).
+- **The password.** The login has one password, and the dashboard holds its hash and nothing else of it. The operator makes the hash with `tfa hash-password` and supplies it like every other secret, in the environment or in a file (ADR-003). There is no table of users and no command that writes one: no process ever stores a credential, the database and its backups hold none, and a deployment that is declared needs no step by hand. A new password is a new hash and a restart of `web`. Several people are let in through the proxy mode, where accounts, resets and removals belong to the identity provider in front, and they share one dashboard: one read state, one set of bookmarks, one profile.
+- **Alternatives.** No built-in auth, proxy only (unsafe for the operator who skips the proxy); a full identity stack in the app (large surface for a personal tool); a table of users with a command that sets a password (a password changed without a restart, at the price of a credential in the database and of a step by hand in every deployment).
 - **Consequences.** Safe out of the box on a laptop; sensible on a home server; possible, with eyes open, on the internet.
 
 ### ADR-009 - Python toolchain
 
-- **Decision.** Python 3.14, `uv` with a committed lock file, FastAPI and uvicorn, Jinja2, SQLAlchemy and Alembic, httpx, pydantic-settings, PyYAML, structlog; ruff, mypy in strict mode, pytest. Multi-stage Dockerfile on digest-pinned slim images, non-root user.
+- **Decision.** Python 3.14, `uv` with a committed lock file, FastAPI and uvicorn, Jinja2, SQLAlchemy and Alembic, httpx, pydantic-settings, PyYAML, structlog, argon2-cffi; ruff, mypy in strict mode, pytest. Multi-stage Dockerfile on digest-pinned slim images, non-root user.
 - **Consequences.** Mature libraries for HTTP, templates and the database; strict typing; a reproducible build from the lock file. Feeds are read with the XML parser of the standard library behind one guarded entry (§9), and a failed source is tried again by the worker's own schedule (§3), so there is no library for either.
 
 ### ADR-010 - Notifications are a separate concern
@@ -434,7 +434,7 @@ The app speaks plain HTTP; TLS always terminates in front of it.
 |---|---|
 | Another site reading the dashboard through the reader's browser | A site can point a name of its own at `127.0.0.1`, and the browser then treats the dashboard as part of that site. Only requests whose `Host` header is a loopback name are answered, until a base URL can be configured. |
 | Unauthenticated access | Loopback bind by default; login required unless `none` is set explicitly; trusted-proxy header honoured only from configured addresses. |
-| Credential attacks | Argon2id; attempt rate limiting and lockout back-off; generic error messages; no default password - the first-run hash is supplied by the operator. |
+| Credential attacks | The password is kept as an Argon2id hash, through the bindings of the reference implementation and in one module, with the parameters that RFC 9106 recommends where memory is limited: 64 MiB, 3 passes, 4 lanes, which is 35 ms on eight cores and 0.3 s on half of one. There is no default password: the operator supplies the hash, and `tfa hash-password` makes it. The password is asked for without an echo, or read from standard input, and is never an argument of the command, where the history of the shell and the list of processes would keep it; it has 12 to 1,024 characters, and no rule about which. A hash says itself how much memory and time verifying it takes, so one from outside is checked before anything is verified against it: only Argon2id, at least 19 MiB and 2 passes, so that a guess is not cheap, and at most 256 MiB, 10 passes and 16 lanes, so that an attempt to sign in cannot use up the container. No message repeats a password or a hash. With the login: attempt rate limiting and lockout back-off, and generic error messages. |
 | Session theft and fixation | Random 256-bit session IDs stored hashed; `HttpOnly; SameSite=Strict`; rotation at login; idle and absolute expiry; sign-out deletes the session. |
 | CSRF | A request that is no plain read, which is every method but GET and HEAD, is answered only when the browser says that it comes from a page of the dashboard. The browser says so in headers that a page cannot write: `Sec-Fetch-Site`, which has to be `same-origin` wherever it is sent, and for an older browser `Origin`, which has to be the dashboard's own, plain http on the host name the request is for. A request that says neither is refused. This holds until there is a login, when there is a session to tie a token to. With the login: a per-session token on every state-changing request, checked server-side, plus `SameSite=Strict`. |
 | Stored XSS from feed content | No HTML is stored. Templates auto-escape; scripts use `textContent` only. CSP: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. No inline scripts or styles. |
