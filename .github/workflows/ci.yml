@@ -40,6 +40,36 @@ jobs:
       - run: uv sync
       - run: make check
 
+  browser:
+    # The required status check on main refers to this name. Keep it stable.
+    name: browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Fail instead of rewriting uv.lock when it no longer matches pyproject.toml.
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # As in the check job.
+          version: latest-known
+          require-checksums: true
+          enable-cache: true
+
+      - run: uv sync
+
+      # The build of Chromium that the locked Playwright names, and the system libraries it
+      # needs. The version of the browser moves only with Playwright in uv.lock.
+      - run: uv run playwright install --with-deps --only-shell chromium
+
+      # The dashboard behind a real server and in a real browser: what its script does, and
+      # an accessibility check of every page. The tests ask no other site for anything.
+      - run: make browser
+
   image:
     # The required status check on main refers to this name. Keep it stable.
     name: image

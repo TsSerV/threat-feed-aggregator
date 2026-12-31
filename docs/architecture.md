@@ -281,12 +281,14 @@ A row ends with two buttons: mark the item as read or as unread, and bookmark it
 
 - Content-first single column, generous line height, readable measure; no sidebar chrome, no cards-in-cards.
 - System font stack; light and dark themes from `prefers-color-scheme`; no web fonts, icons inline.
-- Responsive from 360 px; touch targets ≥ 44 px.
+- Responsive from 360 px, and no sideways scroll down to 320 px; touch targets ≥ 44 px tall, a link inside a sentence excepted.
 - WCAG 2.2 AA: contrast, visible focus, semantic landmarks, full keyboard operation (`j`/`k` move, `o` open, `m` read or unread, `b` bookmark, `/` search), `prefers-reduced-motion` respected.
 - Works without JavaScript; scripts only enhance.
 - Filter state lives in the URL, so every view is linkable and the back button works.
 - Explicit states: empty ("nothing above threshold today"), no feed read yet, and a stale-data banner when no feed has been read for 24 hours. Every source is tried at least once a day, so that long without one success is an outage. A catalog of vulnerability data that was read does not count: it says nothing about whether the news is fresh.
 - Budget: under 50 KB of compressed CSS and JavaScript.
+
+These rules are checked in a real browser (`tests/test_browser.py`, the CI job `browser`): the keys and the buttons, every kind of page in every mode against the WCAG 2.2 AA rules of axe, light and dark, at 360 and 900 px, the height of what is pressed, the order and the outline of the focus, and what the browser hands to a screen reader. What no tool hears, a walk with a screen reader, is done by hand; `docs/development.md` says when.
 
 ### Access
 

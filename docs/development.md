@@ -31,6 +31,22 @@ uv run tfa worker --once
 
 Settings are `TFA_` environment variables; `.env.example` lists the ones an operator sets. `TFA_DATA_DIR` is the folder of the database. It defaults to `/data`, the volume in the container, so a run from the checkout needs its own; `data/` is git-ignored. `TFA_CONFIG_DIR` is the folder with `sources.yaml` and `profile.yaml`, `/config` by default; point it at `config.example`, or at your own `config/`. Logs are JSON, one object per line on stderr. `TFA_LOG_FORMAT=console` makes them easier to read, and `TFA_LOG_LEVEL=debug` shows more.
 
+## Tests in a browser
+
+```sh
+uv run playwright install --only-shell chromium
+make browser
+```
+
+`make browser` runs `tests/test_browser.py`, which starts the dashboard behind a real server and drives Chromium with [Playwright](https://playwright.dev/python/). The other tests read a page as text; these show what only a browser can: the keys, a button that marks without a new page, the article that becomes read when it is opened, the login form, and that the content security policy lets the dashboard's own script and style in. They also judge every kind of page with [axe](https://github.com/dequelabs/axe-core), in every mode, light and dark, at 360 and 900 px, by the rules for WCAG 2.2 at level AA. What axe cannot decide fails the test like what it finds, so that a person looks at it.
+
+The first command downloads the build of Chromium that the locked version of Playwright names, about 110 MB, into the cache of Playwright; on Linux, add `--with-deps` for the system libraries, as CI does. It is needed once, and again when Playwright moves in `uv.lock`. `make check` leaves these tests out, and CI runs them in a job of its own, `browser`. One of them alone needs the mark as well: `uv run pytest -m browser -k finger`. A test asks no other site for anything: a request that leaves the dashboard is answered by the test itself.
+
+Two things no tool judges, so they are done by hand after a change to a page, to the style sheet or to the script:
+
+- **The keyboard alone**, in a browser window, light and dark. Tab reaches the link that skips to the content first, and then everything in the order of the page. What is in focus shows its outline, and nothing covers it. A button that is pressed with Enter or Space keeps the focus. The keys that the page names work, and none of them does anything while a field is typed in.
+- **A screen reader**, such as VoiceOver with Safari on a Mac or NVDA with Firefox on Windows. The landmarks and the headings of each view. A row, from its title to its buttons, each button with the title of its item. A button that is pressed, and what is said then. The filters, each field with its label, and their fold with its state. The login after a wrong password, which is said at once. A page that turns the reader away, and the way on from it.
+
 ## Changing the database
 
 The tables are described in `models.py`, and every change to them needs a migration. With the variables above set and the database up to date, change the model and generate one:
@@ -78,7 +94,7 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
-tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row
+tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row. test_browser.py drives the dashboard in a real browser, and `make browser` runs it
 scripts/                      repository tooling, such as the private-files check
 docs/                         design and guides
 ```
