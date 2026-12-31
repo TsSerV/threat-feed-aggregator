@@ -207,6 +207,21 @@ jobs:
           test "$(sign_in "$phrase")" = 303
           test "$(answer signed-in.html --cookie cookies.txt http://127.0.0.1:8000/)" = 200
           grep --quiet 'action="/logout"' signed-in.html
+          # Behind the login a button needs the session as a page does. With it the day is
+          # marked. Without it the button is told so with a page and no redirect, which
+          # the script of a page would take for a mark that is made.
+          press_with() {
+            answer /dev/null --request POST --header 'Sec-Fetch-Site: same-origin' \
+              --cookie "$1" "$mark"
+          }
+          test "$(press_with cookies.txt)" = 303
+          test "$(press_with /dev/null)" = 401
+          # Signing out ends the session: the cookie opens nothing where someone kept it.
+          cp cookies.txt kept.txt
+          test "$(answer /dev/null --cookie cookies.txt --cookie-jar cookies.txt \
+            --request POST --header 'Sec-Fetch-Site: same-origin' \
+            http://127.0.0.1:8000/logout)" = 303
+          test "$(answer /dev/null --cookie kept.txt http://127.0.0.1:8000/)" = 303
           # Wrong passwords are answered at once until there were five of them. After that
           # an attempt is told how long to wait, twice as long each time, and while it
           # waits not even the right password is looked at.

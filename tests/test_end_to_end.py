@@ -1,13 +1,19 @@
-"""One entry, followed from a feed to the page, through the commands an operator runs.
+"""What an operator does, followed through the commands an operator runs: an entry from a
+feed to the page, and a password from the command that hashes it to a dashboard behind
+the login.
 
 Only the network is replaced. Everything else is the real thing: the sources file, the
 profile, the commands, the database file and the pages.
 """
 
 import asyncio
+import getpass
 import gzip
+import hashlib
+import io
 import json
 import re
+import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -22,7 +28,7 @@ from threat_feed_aggregator import web, worker
 from threat_feed_aggregator.cli import main
 from threat_feed_aggregator.database import create_database_engine
 from threat_feed_aggregator.fetcher import Fetched, NotModified
-from threat_feed_aggregator.models import Item
+from threat_feed_aggregator.models import Item, LoginSession
 from threat_feed_aggregator.settings import load_settings
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -91,6 +97,10 @@ KNOWN = "CVE-2026-151754"
 UNKNOWN = "CVE-2026-9999999"
 # The shape of a key of NVD, and plain enough that no scanner for secrets takes it for one.
 KEY = "11111111-2222-4333-8444-555555555555"
+# The passwords of an operator, made up for the tests: the first, and the one that takes its
+# place.
+PHRASE = "a phrase that only the operator knows"
+NEW_PHRASE = "another phrase, after the first got out"
 
 
 @pytest.fixture(autouse=True)
@@ -205,7 +215,15 @@ def news_about_the_stack(now: datetime) -> bytes:
     )
 
 
-def ask(method: str, path: str, headers: Mapping[str, str] | None = None) -> httpx.Response:
+def ask(
+    method: str,
+    path: str,
+    headers: Mapping[str, str] | None = None,
+    form: Mapping[str, str] | None = None,
+) -> httpx.Response:
+    """Ask the dashboard, started anew for every request, as after a restart: what holds
+    from one request to the next is in the database or in the browser.
+    """
     app = web.create_app(load_settings())
 
     async def send() -> httpx.Response:
@@ -213,24 +231,38 @@ def ask(method: str, path: str, headers: Mapping[str, str] | None = None) -> htt
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1:8000"
         ) as client:
-            return await client.request(method, path, headers=headers)
+            return await client.request(method, path, headers=headers, data=form)
 
     try:
         return asyncio.run(send())
     finally:
-        app.state.engine.dispose()
+        web.close(app)
 
 
-def get(path: str) -> httpx.Response:
-    return ask("GET", path)
+def get(path: str, session: str | None = None) -> httpx.Response:
+    """Ask for a page, with the cookie of a session where the browser has one."""
+    return ask("GET", path, {"cookie": session} if session else None)
 
 
-def press(address: str, *, from_the_dashboard: bool = True) -> httpx.Response:
-    """Send the form of a button, as a browser does: with nothing but its address, and with
-    the word of the browser on whether a page of the dashboard sent it.
+def press(
+    address: str, *, from_the_dashboard: bool = True, session: str | None = None
+) -> httpx.Response:
+    """Send the form of a button, as a browser does: with nothing but its address, with the
+    word of the browser on whether a page of the dashboard sent it, and with the cookie of
+    a session where the browser has one.
     """
     site = "same-origin" if from_the_dashboard else "cross-site"
-    return ask("POST", address, {"sec-fetch-site": site})
+    return ask("POST", address, {"sec-fetch-site": site} | ({"cookie": session} if session else {}))
+
+
+def sign_in(password: str) -> httpx.Response:
+    """Send the form of the login page, as a browser does."""
+    return ask("POST", "/login", {"sec-fetch-site": "same-origin"}, {"password": password})
+
+
+def session_of(answer: httpx.Response) -> str:
+    """The cookie that an answer sets, as a browser sends it back: its name and its value."""
+    return answer.headers["set-cookie"].split(";")[0]
 
 
 def button(html: str, label: str) -> str:
@@ -257,8 +289,8 @@ def titles(html: str) -> list[str]:
     return re.findall(r'<h2 class="item-title"><a [^>]*>([^<]*)</a></h2>', html)
 
 
-def page(path: str = "/") -> str:
-    return get(path).text
+def page(path: str = "/", session: str | None = None) -> str:
+    return get(path, session).text
 
 
 def without_its_moment(html: str) -> str:
@@ -782,3 +814,208 @@ def test_an_entry_about_the_stack_goes_to_the_priority_group_with_its_reasons(
     assert (profile["products"], profile["muted_keywords"]) == (0, 0)
     [again] = [line for line in lines if line["event"] == "items scored"]
     assert (again["scored"], again["changed"], again["all_items"]) == (7, 4, True)
+
+
+def signed_in() -> list[str]:
+    """What the database holds of the sessions: one value for each."""
+    engine = create_database_engine(load_settings())
+    try:
+        with engine.connect() as connection:
+            return list(connection.execute(select(LoginSession.id_hash)).scalars())
+    finally:
+        engine.dispose()
+
+
+class Terminal(io.StringIO):
+    """Standard input where someone sits at a keyboard."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_an_operator_sets_a_password_and_reads_the_dashboard_behind_the_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "sources.yaml").write_text(SOURCES)
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(config))
+
+    async def fetch(url: str, **_options: object) -> Fetched | NotModified:
+        assert url == "https://news.example/feed"
+        return Fetched(
+            body=feed(datetime.now(UTC)), etag=None, last_modified=None, content_type=None
+        )
+
+    monkeypatch.setattr(worker, "fetch", fetch)
+    story = "Attackers exploit a flaw in Example Server"
+
+    # A copy whose `.env` says nothing about the login, as one from before there was a
+    # login: the program asks for a password, and none is set.
+    monkeypatch.delenv("TFA_AUTH_MODE")
+    assert main(["migrate"]) == 0
+    assert main(["worker", "--once"]) == 0
+
+    # The dashboard runs and is locked: every page says how to go on, and nothing of what
+    # is stored. It is healthy all the same, so the container is not started over and over.
+    for path in ("/", "/feed", "/vulnerabilities", "/login"):
+        locked = get(path)
+        assert locked.status_code == 503
+        assert "The dashboard is locked" in locked.text
+        assert "docker compose run --rm web tfa hash-password" in locked.text
+        assert "TFA_AUTH_MODE=none" in locked.text
+        assert story not in locked.text
+    assert get("/health").status_code == 200
+    assert get("/static/app.css").status_code == 200
+
+    # The operator runs the command that the page names and types a password, twice, at a
+    # terminal that does not show it.
+    typed = [PHRASE, PHRASE]
+    asked: list[str] = []
+
+    def answer(question: str) -> str:
+        asked.append(question)
+        return typed.pop(0)
+
+    monkeypatch.setattr(getpass, "getpass", answer)
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    capsys.readouterr()
+    assert main(["hash-password"]) == 0
+    printed = capsys.readouterr()
+    assert asked == ["Password: ", "Again: "]
+    # One line comes out, for `.env`: the name of the setting and the hash, in the single
+    # quotes without which Compose would take the $ signs of a hash for variables.
+    line = re.fullmatch(r"TFA_PASSWORD_HASH='(\$argon2id\$[^'\n]+)'\n", printed.out)
+    assert line
+    password_hash = line[1]
+    assert PHRASE not in printed.out + printed.err
+    # Into `.env` it goes, with the login switched on, and the dashboard is started again.
+    # A role is given what stands between the quotes.
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", password_hash)
+
+    # Every address leads to the login now, whether or not there is a page at it, and the
+    # login page says nothing of what is stored.
+    for path in ("/", "/feed", "/vulnerabilities", "/vulnerabilities/CVE-2026-1", "/nothing"):
+        turned_away = get(path)
+        assert (turned_away.status_code, turned_away.headers["location"]) == (303, "/login")
+    login = get("/login")
+    assert login.status_code == 200
+    assert '<input type="password" id="password" name="password"' in login.text
+    assert story not in login.text
+    assert "set-cookie" not in login.headers
+
+    # A wrong password opens nothing and says no more than that it is wrong.
+    wrong = sign_in("not the phrase")
+    assert wrong.status_code == 401
+    assert "That is not the password." in wrong.text
+    assert "set-cookie" not in wrong.headers
+    # The right one starts a session and leads to Today.
+    right = sign_in(PHRASE)
+    assert (right.status_code, right.headers["location"]) == (303, "/")
+    session = session_of(right)
+    name, _, session_id = session.partition("=")
+    assert name == "tfa_session"
+    assert len(session_id) >= 43
+    flags = right.headers["set-cookie"].lower()
+    assert "httponly" in flags
+    assert "samesite=strict" in flags
+
+    # With the cookie of the session the pages are there, each with the way out.
+    today = page("/", session)
+    assert titles(today) == [story, "An older story"]
+    assert '<form class="sign-out" method="post" action="/logout">' in today
+    # The Feed view lists everything that is stored, the story of last week too.
+    assert len(titles(page("/feed", session))) == 3
+    assert get("/vulnerabilities", session).status_code == 200
+    # Someone else's browser, which has no session, still gets the login.
+    assert get("/").status_code == 303
+
+    # A mark needs the session as a page does. Without it a button is told so with a page,
+    # and not with a redirect, which the script of a page would take for a mark that is made.
+    mark = button(today, f"Mark read: {story}")
+    refused = press(mark)
+    assert refused.status_code == 401
+    assert "You are signed out" in refused.text
+    assert "location" not in refused.headers
+    assert '<span id="unread">2</span> unread' in page("/", session)
+    # With it the mark is made, by a page of the dashboard and by no page of another site.
+    assert press(mark, from_the_dashboard=False, session=session).status_code == 403
+    made = press(mark, session=session)
+    assert made.status_code == 303
+    assert made.headers["location"].startswith("/#item-")
+    today = page("/", session)
+    assert '<li class="item read" id="item-' in row(today, story)
+    assert '<span id="unread">1</span> unread' in today
+
+    # Of the session the database holds the SHA-256 of its id. Neither the id, nor the
+    # password, nor its hash is in any file of the data folder, so a backup signs nobody in.
+    assert signed_in() == [hashlib.sha256(session_id.encode()).hexdigest()]
+    files = [file for file in tmp_path.iterdir() if file.is_file()]
+    assert "tfa.db" in {file.name for file in files}
+    for file in files:
+        held = file.read_bytes()
+        for secret in (session_id, PHRASE, password_hash):
+            assert secret.encode() not in held, file.name
+
+    # Signing out ends the session: the browser is told to drop the cookie, and the cookie
+    # opens nothing where someone kept it.
+    out = ask("POST", "/logout", {"sec-fetch-site": "same-origin", "cookie": session})
+    assert (out.status_code, out.headers["location"]) == (303, "/login")
+    assert out.headers["set-cookie"].startswith('tfa_session="";')
+    assert "max-age=0" in out.headers["set-cookie"].lower()
+    assert get("/", session).status_code == 303
+    assert press(mark.replace("/read", "/unread"), session=session).status_code == 401
+
+    # Signed in again, the reader finds the mark as it was left: what is marked belongs to
+    # the dashboard and not to a session.
+    again = session_of(sign_in(PHRASE))
+    assert again != session
+    assert '<li class="item read" id="item-' in row(page("/", again), story)
+
+    # The password got out, so the operator makes a new hash, this time from a pipe, and
+    # starts the dashboard with it. The session from before the new password has ended, the
+    # old password opens nothing, and the new one does.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(NEW_PHRASE + "\n"))
+    log = capsys.readouterr().err
+    assert main(["hash-password", "--stdin", "--bare"]) == 0
+    new_hash = capsys.readouterr().out.removesuffix("\n")
+    assert new_hash.startswith("$argon2id$")
+    assert new_hash != password_hash
+    monkeypatch.setenv("TFA_PASSWORD_HASH", new_hash)
+    assert get("/", again).status_code == 303
+    assert sign_in(PHRASE).status_code == 401
+    newest = session_of(sign_in(NEW_PHRASE))
+    assert get("/", newest).status_code == 200
+    # A login clears away the sessions that have ended, so the table holds the one browser
+    # that is signed in.
+    assert signed_in() == [hashlib.sha256(newest.partition("=")[2].encode()).hexdigest()]
+
+    # The operator switches the login off again, for a dashboard that only this machine
+    # reaches: a plain reader, with the mark as it was, no login page and no way out to
+    # press. A cookie that a browser still has does nothing.
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+    plain = get("/", again)
+    assert plain.status_code == 200
+    assert '<li class="item read" id="item-' in row(plain.text, story)
+    assert 'action="/logout"' not in plain.text
+    assert get("/login").status_code == 404
+    assert sign_in(NEW_PHRASE).status_code == 404
+    assert press("/logout", session=again).status_code == 404
+
+    # The log names what happened at the login, with the address it came from, and nothing
+    # that was typed, no hash and no id of a session.
+    log += capsys.readouterr().err
+    events = [json.loads(line) for line in log.splitlines()]
+    said = [(event["event"], event.get("client")) for event in events]
+    assert said == [
+        ("sign-in failed", "127.0.0.1"),
+        ("signed in", "127.0.0.1"),
+        ("signed out", None),
+        ("signed in", "127.0.0.1"),
+        ("sign-in failed", "127.0.0.1"),
+        ("signed in", "127.0.0.1"),
+    ]
+    for secret in (PHRASE, NEW_PHRASE, "not the phrase", password_hash, new_hash, session_id):
+        assert secret not in log
+    assert again.partition("=")[2] not in log
