@@ -177,6 +177,24 @@ jobs:
           test "$(sign_in "$phrase")" = 303
           test "$(answer signed-in.html --cookie cookies.txt http://127.0.0.1:8000/)" = 200
           grep --quiet 'action="/logout"' signed-in.html
+          # Wrong passwords are answered at once until there were five of them. After that
+          # an attempt is told how long to wait, twice as long each time, and while it
+          # waits not even the right password is looked at.
+          told_to_wait() {
+            curl --silent --show-error --output /dev/null --write-out '%header{retry-after}' \
+              --header 'Sec-Fetch-Site: same-origin' --data-urlencode "password=$1" \
+              http://127.0.0.1:8000/login
+          }
+          seconds=0
+          for _attempt in $(seq 1 12); do
+            seconds=$(told_to_wait 'not the phrase')
+            # A wrong password that was looked at names no wait.
+            seconds=${seconds:-0}
+            [ "$seconds" -ge 4 ] && break
+            sleep "$seconds"
+          done
+          test "$seconds" -ge 4
+          test "$(sign_in "$phrase")" = 429
           # The hash went to the dashboard and to no other role, and the key of NVD would go
           # to the worker alone.
           docker compose run --rm --no-deps -T web sh -c 'test -n "$TFA_PASSWORD_HASH"'

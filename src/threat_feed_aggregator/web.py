@@ -9,6 +9,7 @@ is loaded from another site, so the content security policy can refuse all of th
 
 import re
 import signal
+import time
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -49,6 +50,7 @@ from threat_feed_aggregator.access import (
     Refusal,
     password_in,
 )
+from threat_feed_aggregator.attempts import Attempts, TooSoon
 from threat_feed_aggregator.cve import is_id
 from threat_feed_aggregator.database import create_database_engine, is_busy
 from threat_feed_aggregator.filters import Filters, Refused, encode, is_tag
@@ -670,6 +672,14 @@ def _cve_summary(shown: int, total: int) -> str:
     return f"{total} item names it." if total == 1 else f"{total} items name it."
 
 
+def _wait(seconds: int) -> str:
+    """How long to wait before signing in again, as the page says it."""
+    if seconds < 60:
+        return _count(seconds, "second")
+    # Rounded up: the wait is over when the page says so, and not a moment before.
+    return _count(-(-seconds // 60), "minute")
+
+
 def _stale_notice(read_at: datetime | None, now: datetime) -> str | None:
     if read_at is None or now - read_at <= STALE_AFTER:
         return None
@@ -682,8 +692,15 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) -> FastAPI:
-    """Build the application. `clock` exists for tests."""
+def create_app(
+    settings: Settings,
+    *,
+    clock: Callable[[], datetime] = _utc_now,
+    timer: Callable[[], float] = time.monotonic,
+) -> FastAPI:
+    """Build the application. `clock` and `timer` exist for tests: the time of day, and the
+    seconds that the limits on attempts to sign in go by.
+    """
     # Without the write lock at the start of a transaction: a page never waits for the worker.
     engine = create_database_engine(settings, write_lock_at_begin=False)
     door: Door | None = None
@@ -691,7 +708,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
     if settings.auth_mode == "password":
         # A second engine, for the one write that is left out when the worker is busy.
         impatient = create_database_engine(settings, write_lock_at_begin=False, wait_for_lock=False)
-        door = Door(engine, impatient, settings.password_hash, clock)
+        door = Door(engine, impatient, settings.password_hash, clock, Attempts(timer))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -966,9 +983,8 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             mark_day_read(connection, since=made - TODAY, last=int(newest[0]), now=now)
         return RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
 
-    def login_form(request: Request, *, failed: bool) -> Response:
-        status = HTTPStatus.UNAUTHORIZED if failed else HTTPStatus.OK
-        context = {"view": None, "failed": failed}
+    def login_form(request: Request, status: HTTPStatus, notice: str | None = None) -> Response:
+        context = {"view": None, "notice": notice}
         return templates.TemplateResponse(request, "login.html", context, status_code=status)
 
     @app.get(LOGIN)
@@ -977,7 +993,7 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
             raise HTTPException(HTTPStatus.NOT_FOUND)
         if door.signed_in(request.scope["headers"]):
             return RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
-        return login_form(request, failed=False)
+        return login_form(request, HTTPStatus.OK)
 
     @app.post(LOGIN)
     async def login(request: Request) -> Response:
@@ -987,13 +1003,29 @@ def create_app(settings: Settings, *, clock: Callable[[], datetime] = _utc_now) 
         if door is None:
             raise HTTPException(HTTPStatus.NOT_FOUND)
         password = await _password_sent(request)
-        with waiting():
-            # In a thread: the check takes a tenth of a second and more, by design.
-            session_id = await run_in_threadpool(door.sign_in, password)
+        client = request.client.host if request.client else None
+        # The log names the address of an attempt where it is known, and never what was
+        # typed: a password typed into the wrong field is a password.
+        who = {"client": client} if client else {}
+        try:
+            with waiting():
+                # In a thread: the check takes a tenth of a second and more, by design, and
+                # an attempt may wait there for the ones before it.
+                session_id = await run_in_threadpool(door.sign_in, password, client)
+        except TooSoon as early:
+            # No line in the log: whoever keeps asking would fill it.
+            response = login_form(
+                request,
+                HTTPStatus.TOO_MANY_REQUESTS,
+                f"Too many attempts to sign in. Try again in {_wait(early.seconds)}.",
+            )
+            response.headers["Retry-After"] = str(early.seconds)
+            return response
         if session_id is None:
-            log.warning("sign-in failed")
-            return login_form(request, failed=True)
-        log.info("signed in")
+            log.warning("sign-in failed", **who)
+            # The same answer whatever was wrong with the password.
+            return login_form(request, HTTPStatus.UNAUTHORIZED, "That is not the password.")
+        log.info("signed in", **who)
         response = RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
         response.set_cookie(
             COOKIE,

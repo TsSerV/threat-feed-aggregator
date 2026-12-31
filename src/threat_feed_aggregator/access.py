@@ -6,6 +6,9 @@ of its session in a cookie, and nothing else says who it is.
 
 The form of the login is the one request of the dashboard that carries a body: a password
 cannot stand in an address, which the history of the browser keeps. This module reads it.
+
+How often a password may be tried is the matter of `attempts`, and the door verifies none
+that was not taken there.
 """
 
 from collections.abc import Callable, Iterable
@@ -17,6 +20,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
 
 from threat_feed_aggregator import sessions
+from threat_feed_aggregator.attempts import Attempts
 from threat_feed_aggregator.database import is_busy
 from threat_feed_aggregator.passwords import Hash, matches
 
@@ -90,6 +94,7 @@ class Door:
         impatient: Engine,
         known: Hash | None,
         clock: Callable[[], datetime],
+        attempts: Attempts,
     ) -> None:
         self._engine = engine
         # For the one write that can be left out: it does not wait for a lock.
@@ -97,6 +102,7 @@ class Door:
         self._known = known
         self._mark = sessions.mark_of(known) if known is not None else ""
         self._clock = clock
+        self._attempts = attempts
 
     def refusal(self, path: str, headers: Iterable[tuple[bytes, bytes]]) -> Refusal | None:
         """Why a request for that path is not let in, or None if it is."""
@@ -122,9 +128,15 @@ class Door:
             self._note_visit(session_id, now)
         return True
 
-    def sign_in(self, password: str) -> str | None:
-        """Start a session if the password is the one that is set, and return its id."""
-        if self._known is None or not matches(self._known, password):
+    def sign_in(self, password: str, client: str | None) -> str | None:
+        """Start a session if the password is the one that is set, and return its id.
+
+        `client` is the address the attempt comes from, where that is known. An attempt
+        that comes too soon after wrong ones, or while too many others wait, is not
+        verified: `attempts.TooSoon` says how long to wait.
+        """
+        known = self._known
+        if known is None or not self._attempts.take(client, lambda: matches(known, password)):
             return None
         with self._engine.begin() as connection:
             return sessions.start(connection, made_with=self._mark, now=self._clock())
