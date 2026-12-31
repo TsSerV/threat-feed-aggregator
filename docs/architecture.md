@@ -464,6 +464,8 @@ The [deployment guide](deployment.md) describes a way only after it was followed
 | The dashboard changing what `worker` stored | `web` writes `item_state` and `sessions` and nothing else (ADR-006), the first only for an item that is stored. Marking is never done by reading an address: a link, an image or a prefetch cannot mark anything. |
 | Third-party code in the browser | None: no CDN, no analytics, no external requests. No interactive API documentation and no JSON API either; errors are plain HTML pages. |
 
+Every row of this table has tests that show it, and `tests/test_web_security.py` names them row by row. That file also walks the routes of the application as it is built, in every mode, and asks every page of a database that is full of hostile text. A route that is added to the dashboard is covered by it without anyone remembering to, and a row that is added here fails it until its tests are named.
+
 ### Container and host
 
 | Threat | Control |
