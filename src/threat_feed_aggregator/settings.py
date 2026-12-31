@@ -5,6 +5,7 @@ config/profile.yaml. A setting is added together with the code that uses it.
 """
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -17,16 +18,17 @@ from pydantic import (
     ValidationError,
 )
 from pydantic_core import PydanticCustomError
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from threat_feed_aggregator import base_url, passwords
+from threat_feed_aggregator import base_url, passwords, proxies
 
 ENV_PREFIX = "TFA_"
 
 type LogLevel = Literal["debug", "info", "warning", "error"]
 type LogFormat = Literal["json", "console"]
-# How the dashboard is guarded: by a login with a password, or not at all.
-type AuthMode = Literal["password", "none"]
+# How the dashboard is guarded: by a login with a password, by a proxy in front of it that
+# has asked who the reader is, or not at all.
+type AuthMode = Literal["password", "proxy", "none"]
 
 AnyCase = BeforeValidator(lambda value: value.lower() if isinstance(value, str) else value)
 
@@ -79,6 +81,23 @@ def _read_base_url(value: object) -> object:
 BaseUrl = Annotated[base_url.BaseUrl, BeforeValidator(_read_base_url)]
 
 
+def _said_of_a_proxy(read: Callable[[str], object]) -> BeforeValidator:
+    """Reads what the operator wrote of a proxy with `read`, which refuses what it cannot
+    use with a reason that repeats nothing of the value.
+    """
+
+    def check(value: object) -> object:
+        if not isinstance(value, str):
+            # The default, which is checked like a value: nothing of a proxy is set.
+            return value
+        try:
+            return read(value)
+        except proxies.Rejected as refusal:
+            raise PydanticCustomError("proxy", "{reason}", {"reason": str(refusal)}) from refusal
+
+    return BeforeValidator(check)
+
+
 class SettingsError(Exception):
     """The environment holds a value that cannot be used. The message is safe to print."""
 
@@ -123,6 +142,22 @@ class Settings(BaseSettings):
     # https://tfa.example.net: behind a proxy or a tunnel the dashboard cannot tell. It then
     # answers to that name as well. Without it, to the names of this machine alone.
     base_url: BaseUrl | None = None
+    # The addresses or networks of the proxies in front of the dashboard, as a list. What a
+    # proxy says is believed from them alone: who the reader is, in the proxy mode, and
+    # where an attempt to sign in comes from, with the login. Without them nobody is
+    # believed. NoDecode: a list is read here, as the operator writes it, and not as JSON.
+    trusted_proxies: Annotated[
+        proxies.TrustedProxies, NoDecode, _said_of_a_proxy(proxies.read_proxies)
+    ] = proxies.TrustedProxies()
+    # For the proxy mode: the header in which the proxy names the reader, such as
+    # Remote-User. No default: each proxy has its own, and a wrong one is a header that
+    # anyone may write.
+    proxy_user_header: Annotated[str | None, _said_of_a_proxy(proxies.read_header)] = None
+    # For the proxy mode: the readers that are let in, by the names the proxy gives them.
+    # "Whoever the proxy lets through" is said here, by the operator, and not implied.
+    proxy_users: Annotated[frozenset[str], NoDecode, _said_of_a_proxy(proxies.read_users)] = (
+        frozenset()
+    )
 
 
 def load_settings() -> Settings:
@@ -135,7 +170,9 @@ def load_settings() -> Settings:
         ]
         # from None: the original error holds the rejected values.
         raise SettingsError("\n".join(problems)) from None
-    return _private_or_guarded(_with_hash_from_file(_with_key_from_file(settings)))
+    return _private_or_guarded(
+        _whole_proxy_mode(_with_hash_from_file(_with_key_from_file(settings)))
+    )
 
 
 def _with_key_from_file(settings: Settings) -> Settings:
@@ -165,6 +202,36 @@ def _with_hash_from_file(settings: Settings) -> Settings:
     except passwords.Rejected as refusal:
         raise SettingsError(f"{name}: {refusal}") from None
     return settings.model_copy(update={"password_hash": known})
+
+
+def _whole_proxy_mode(settings: Settings) -> Settings:
+    """The settings, unless the proxy mode is on and was not told all it needs. None of the
+    three has a default that would be safe: the mode would let nobody in, or anybody.
+    """
+    if settings.auth_mode != "proxy":
+        return settings
+    needs = {
+        "TRUSTED_PROXIES": (
+            settings.trusted_proxies.networks,
+            "the addresses of the proxy: what it says of the reader is taken from them alone",
+        ),
+        "PROXY_USER_HEADER": (
+            settings.proxy_user_header,
+            "the name of the header in which the proxy names the reader",
+        ),
+        "PROXY_USERS": (
+            settings.proxy_users,
+            "the names of the readers that are let in, as the proxy writes them",
+        ),
+    }
+    missing = [
+        f"{ENV_PREFIX}{name}: {ENV_PREFIX}AUTH_MODE=proxy needs {what}"
+        for name, (value, what) in needs.items()
+        if not value
+    ]
+    if missing:
+        raise SettingsError("\n".join(missing))
+    return settings
 
 
 def _private_or_guarded(settings: Settings) -> Settings:

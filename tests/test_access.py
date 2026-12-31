@@ -4,9 +4,12 @@ from threat_feed_aggregator.access import (
     COOKIE,
     MAX_FORM_BYTES,
     SECURE_COOKIE,
+    ProxyDoor,
+    Refusal,
     password_in,
     session_id_in,
 )
+from threat_feed_aggregator.proxies import TrustedProxies, read_proxies
 
 ID = "Zm9vYmFyYmF6cXV4LWFuZC1zb21lLW1vcmUtYnl0ZXM"
 OTHER = "b3RoZXItb3RoZXItb3RoZXItb3RoZXItb3RoZXItb3Q"
@@ -187,3 +190,115 @@ def test_the_form_may_be_sixteen_kilobytes() -> None:
     longest = "password=" + "%F0%9F%94%91" * 1024
     assert len(longest) < MAX_FORM_BYTES
     assert password_in(longest.encode()) == "\U0001f511" * 1024
+
+
+# The door where a proxy has asked who the reader is
+
+PROXY = "172.18.0.5"
+PAGES = ("/", "/feed", "/vulnerabilities", "/items/x/read", "/login", "/logout", "/no-such-page")
+
+
+def proxy_door(
+    proxies: str = PROXY, header: str | None = "remote-user", users: tuple[str, ...] = ("alice",)
+) -> ProxyDoor:
+    return ProxyDoor(read_proxies(proxies), header, frozenset(users))
+
+
+def says(*names: str, header: bytes = b"remote-user") -> list[tuple[bytes, bytes]]:
+    """The headers of a request in which that header names these readers, among others."""
+    sent = [(b"host", b"tfa.example.net"), (b"accept", b"text/html")]
+    return sent + [(header, name.encode("latin-1")) for name in names]
+
+
+@pytest.mark.parametrize("path", PAGES)
+def test_a_reader_that_the_proxy_names_is_let_in(path: str) -> None:
+    assert proxy_door().refusal(path, says("alice"), PROXY) is None
+
+
+@pytest.mark.parametrize("path", PAGES)
+@pytest.mark.parametrize("peer", ["172.18.0.6", "127.0.0.1", "203.0.113.7", "::1", None, ""])
+def test_from_any_other_peer_a_request_is_refused_whatever_it_says(
+    path: str, peer: str | None
+) -> None:
+    door = proxy_door()
+
+    # The name of a reader that is let in, as anyone who reaches the port can write it.
+    assert door.refusal(path, says("alice"), peer) is Refusal.NOT_THE_PROXY
+    assert door.refusal(path, says(), peer) is Refusal.NOT_THE_PROXY
+    # And no address in another header makes a peer a proxy.
+    forged = [*says("alice"), (b"x-forwarded-for", PROXY.encode())]
+    assert door.refusal(path, forged, peer) is Refusal.NOT_THE_PROXY
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        (),
+        # Twice: the line of the proxy and one that came with the request.
+        ("alice", "alice"),
+        ("mallory", "alice"),
+        ("",),
+        ("alice, mallory",),
+        ("b\u00f6b",),
+    ],
+)
+def test_a_request_of_the_proxy_that_names_no_one_reader_is_refused(
+    names: tuple[str, ...],
+) -> None:
+    for path in PAGES:
+        assert proxy_door().refusal(path, says(*names), PROXY) is Refusal.UNNAMED
+
+
+@pytest.mark.parametrize(
+    "name", ["mallory", "Alice", "ALICE", "alice2", "alic", "alice@example.com"]
+)
+def test_a_reader_that_is_not_on_the_list_is_refused(name: str) -> None:
+    for path in PAGES:
+        assert proxy_door().refusal(path, says(name), PROXY) is Refusal.NOT_LET_IN
+
+
+def test_each_reader_on_the_list_is_let_in() -> None:
+    door = proxy_door(users=("alice", "bob@example.com"))
+
+    assert door.refusal("/", says("alice"), PROXY) is None
+    assert door.refusal("/", says("bob@example.com"), PROXY) is None
+    assert door.refusal("/", says("bob"), PROXY) is Refusal.NOT_LET_IN
+
+
+def test_the_name_is_read_from_the_header_that_the_operator_named() -> None:
+    door = proxy_door(header="x-forwarded-email", users=("alice@example.com",))
+
+    named = says("alice@example.com", header=b"x-forwarded-email")
+    assert door.refusal("/", named, PROXY) is None
+    # Another header with the name of a reader says nothing.
+    assert door.refusal("/", says("alice@example.com"), PROXY) is Refusal.UNNAMED
+    assert door.named(named) == "alice@example.com"
+    assert door.named(says("alice@example.com")) is None
+
+
+@pytest.mark.parametrize("path", ["/health", "/static/app.css", "/static/app.js", "/static/x"])
+def test_what_is_no_secret_needs_no_proxy(path: str) -> None:
+    # The health check of the container asks from inside it, and a page that turns a
+    # visitor away wants its style.
+    door = proxy_door()
+
+    for peer in ("127.0.0.1", "203.0.113.7", None):
+        assert door.refusal(path, says(), peer) is None
+
+
+@pytest.mark.parametrize(
+    "path", ["/healthy", "/health/", "/static", "/staticx/app.css", "//health"]
+)
+def test_only_those_addresses_themselves_need_no_proxy(path: str) -> None:
+    assert proxy_door().refusal(path, says("alice"), "203.0.113.7") is Refusal.NOT_THE_PROXY
+
+
+def test_a_door_that_was_told_too_little_lets_nobody_in() -> None:
+    # The settings refuse a mode that is not whole. Whatever comes past them opens nothing.
+    named = says("alice")
+
+    assert ProxyDoor(TrustedProxies(), "remote-user", frozenset({"alice"})).refusal(
+        "/", named, PROXY
+    ) is (Refusal.NOT_THE_PROXY)
+    assert proxy_door(header=None).refusal("/", named, PROXY) is Refusal.UNNAMED
+    assert proxy_door(users=()).refusal("/", named, PROXY) is Refusal.NOT_LET_IN

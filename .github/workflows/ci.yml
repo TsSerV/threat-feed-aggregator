@@ -224,6 +224,51 @@ jobs:
           cat refused.txt
           test "$started" = 2
           grep --quiet '^TFA_BASE_URL: without a login' refused.txt
+          # Behind a proxy that has asked who the reader is. First with an address on the
+          # list that is not this host's: a request is refused whatever name it carries,
+          # the dashboard is healthy all the same, and with every line of the log asked
+          # for it names the address the request came from, which is how an operator
+          # finds what to put on the list.
+          sed -i.bak 's/^TFA_AUTH_MODE=password$/TFA_AUTH_MODE=proxy/' .env
+          {
+            echo 'TFA_LOG_LEVEL=debug'
+            echo 'TFA_PROXY_USER_HEADER=Remote-User'
+            echo 'TFA_PROXY_USERS=reader@example.com'
+            echo 'TFA_TRUSTED_PROXIES=192.0.2.1'
+          } >> .env
+          dashboard
+          as_reader() {
+            answer "$1" --header 'Remote-User: reader@example.com' "${@:2}"
+          }
+          test "$(as_reader not-the-proxy.html http://127.0.0.1:8000/)" = 403
+          grep --quiet 'TFA_TRUSTED_PROXIES' not-the-proxy.html
+          peer=$(docker compose logs web | grep '"request refused"' |
+            grep --only-matching '"peer": *"[^"]*"' | tail -1 | cut -d '"' -f 4)
+          test -n "$peer"
+          # With that address on the list, the reader that the proxy names is let in, and
+          # nobody else: not a request without a name, and not another name. There is no
+          # page to sign in on.
+          sed -i.bak "s/^TFA_TRUSTED_PROXIES=.*/TFA_TRUSTED_PROXIES=$peer/" .env
+          dashboard
+          test "$(as_reader /dev/null http://127.0.0.1:8000/)" = 200
+          test "$(answer /dev/null http://127.0.0.1:8000/)" = 403
+          test "$(answer /dev/null --header 'Remote-User: someone@example.com' \
+            http://127.0.0.1:8000/)" = 403
+          test "$(as_reader /dev/null http://127.0.0.1:8000/login)" = 404
+          # With the login again, behind the same proxy: it says where an attempt to sign
+          # in comes from, so a client that keeps failing does not make another one wait.
+          sed -i.bak 's/^TFA_AUTH_MODE=proxy$/TFA_AUTH_MODE=password/' .env
+          dashboard
+          attempt() {
+            answer /dev/null --header 'Sec-Fetch-Site: same-origin' \
+              --header "X-Forwarded-For: $1" --data-urlencode 'password=not the phrase' \
+              http://127.0.0.1:8000/login
+          }
+          for _attempt in $(seq 1 5); do
+            test "$(attempt 203.0.113.7)" = 401
+          done
+          test "$(attempt 203.0.113.7)" = 429
+          test "$(attempt 198.51.100.9)" = 401
           # The hash went to the dashboard and to no other role, and the key of NVD would go
           # to the worker alone.
           docker compose run --rm --no-deps -T web sh -c 'test -n "$TFA_PASSWORD_HASH"'

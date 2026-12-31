@@ -37,6 +37,8 @@ What works today:
 - It keeps an article for 180 days, and one that you bookmarked for as long as it is
   bookmarked.
 - It can ask for a password before it shows anything. The quick start leaves that off.
+  Or it leaves the question to a proxy in front of it that already knows who you are
+  (oauth2-proxy, Authelia, Tailscale Serve).
 - The Feed view lists everything that is stored, newest first. You search titles and
   excerpts, and filter by category, source, tag, day, what matches your stack, unread
   and bookmarked.

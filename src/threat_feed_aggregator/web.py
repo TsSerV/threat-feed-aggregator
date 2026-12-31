@@ -48,6 +48,7 @@ from threat_feed_aggregator.access import (
     MAX_FORM_BYTES,
     SECURE_COOKIE,
     Door,
+    ProxyDoor,
     Refusal,
     password_in,
 )
@@ -176,14 +177,15 @@ class Guard:
     A request that is no plain read is answered only when the browser says that it comes
     from a page of the dashboard: `_from_own_page`.
 
-    While the login is on, a request then has to pass the door: `access.Door`. What the door
+    While the login is on, a request then has to pass the door: `access.Door`, or
+    `access.ProxyDoor` where a proxy in front has asked who the reader is. What the door
     does not let in is answered by `turn_away`, and never reaches a page.
     """
 
     def __init__(
         self,
         app: ASGIApp,
-        door: Door | None = None,
+        door: Door | ProxyDoor | None = None,
         turn_away: Callable[[Request, Refusal], Response] | None = None,
         base: BaseUrl | None = None,
     ) -> None:
@@ -218,8 +220,10 @@ class Guard:
             await refusal(scope, receive, send_with_headers)
             return
         if self.door is not None and self.turn_away is not None:
+            # The address the connection comes from, which no header can change.
+            peer = scope["client"][0] if scope.get("client") else None
             # In a thread: finding a session asks the database.
-            why = await run_in_threadpool(self.door.refusal, scope["path"], scope["headers"])
+            why = await run_in_threadpool(self.door.refusal, scope["path"], scope["headers"], peer)
             if why is not None:
                 await self.turn_away(Request(scope), why)(scope, receive, send_with_headers)
                 return
@@ -746,8 +750,14 @@ def create_app(
     # Where a browser reaches the dashboard with https, the cookie of a session is one that
     # only TLS carries, under the name that goes with that.
     secure = base is not None and base.secure
+    # The door of the built-in login, or the one of the proxy mode, or none.
     door: Door | None = None
+    proxy: ProxyDoor | None = None
     impatient: Engine | None = None
+    if settings.auth_mode == "proxy":
+        proxy = ProxyDoor(
+            settings.trusted_proxies, settings.proxy_user_header, settings.proxy_users
+        )
     if settings.auth_mode == "password":
         # A second engine, for the one write that is left out when the worker is busy.
         impatient = create_database_engine(settings, write_lock_at_begin=False, wait_for_lock=False)
@@ -759,6 +769,8 @@ def create_app(
             Attempts(timer),
             SECURE_COOKIE if secure else COOKIE,
         )
+    # The door that a request passes.
+    gate = door or proxy
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -780,7 +792,9 @@ def create_app(
     def who(request: Request) -> dict[str, bool]:
         """What every page is told about its reader. Without a login everyone is one."""
         signed_in = getattr(request.state, "signed_in", False)
-        return {"nav": door is None or signed_in, "sign_out": door is not None and signed_in}
+        # A button that signs out only where there is a session to end: with a proxy in
+        # front, signing out is the proxy's.
+        return {"nav": gate is None or signed_in, "sign_out": door is not None and signed_in}
 
     app.state.templates = templates = Jinja2Templates(
         context_processors=[who],
@@ -804,16 +818,35 @@ def create_app(
             return templates.TemplateResponse(
                 request, "locked.html", {"view": None}, status_code=HTTPStatus.SERVICE_UNAVAILABLE
             )
-        if request.method in READS:
-            # The same answer whatever was asked for, and whether or not there is such a page.
-            return RedirectResponse(LOGIN, status_code=HTTPStatus.SEE_OTHER)
-        # No redirect for a button: the script of a page takes one as the sign that the
-        # change was made.
+        if why is Refusal.SIGNED_OUT:
+            if request.method in READS:
+                # The same answer whatever was asked for, and whether or not there is such
+                # a page.
+                return RedirectResponse(LOGIN, status_code=HTTPStatus.SEE_OTHER)
+            # No redirect for a button: the script of a page takes one as the sign that the
+            # change was made.
+            return templates.TemplateResponse(
+                request, "signed_out.html", {"view": None}, status_code=HTTPStatus.UNAUTHORIZED
+            )
+        # The proxy mode. A page for a button as well, and never a redirect.
+        peer = request.client.host if request.client else None
+        # For the operator who sets the mode up, at the level that is off otherwise:
+        # whoever keeps asking does not fill the log. The address is the one that is
+        # missing from the list where the request did come from the proxy. Neither what
+        # was asked for nor the name that was given is said.
+        log.debug("request refused", reason=why.value, **({"peer": peer} if peer else {}))
+        # The name as the request gives it. The page says it only to a reader whom the
+        # proxy names and the dashboard does not let in, so that the name can be put on
+        # the list as it is written.
+        name = proxy.named(request.scope["headers"]) if proxy is not None else None
         return templates.TemplateResponse(
-            request, "signed_out.html", {"view": None}, status_code=HTTPStatus.UNAUTHORIZED
+            request,
+            "refused.html",
+            {"view": None, "why": why.value, "name": name},
+            status_code=HTTPStatus.FORBIDDEN,
         )
 
-    app.add_middleware(Guard, door=door, turn_away=turn_away, base=base)
+    app.add_middleware(Guard, door=gate, turn_away=turn_away, base=base)
 
     @app.get("/")
     def today(request: Request) -> Response:
@@ -1053,7 +1086,11 @@ def create_app(
         if door is None:
             raise HTTPException(HTTPStatus.NOT_FOUND)
         password = await _password_sent(request)
-        client = request.client.host if request.client else None
+        # Where the attempt comes from: the peer of the connection, or what a proxy that
+        # the operator named says of it. Read as an address, or it is not known.
+        client = settings.trusted_proxies.client(
+            request.client.host if request.client else None, request.scope["headers"]
+        )
         # The log names the address of an attempt where it is known, and never what was
         # typed: a password typed into the wrong field is a password.
         who = {"client": client} if client else {}
@@ -1177,9 +1214,16 @@ def run(settings: Settings) -> None:
         # The pages say the same, to whoever opens one. This is for whoever reads the log.
         log.warning("no password is set: the dashboard is locked until one is")
     else:
-        # The base URL as it was understood, which is what a request is compared with.
-        where = {"base_url": settings.base_url.origin} if settings.base_url else {}
-        log.info("web starts", login=settings.auth_mode, **where)
+        said: dict[str, object] = {"login": settings.auth_mode}
+        if settings.base_url:
+            # As it was understood, which is what a request is compared with.
+            said["base_url"] = settings.base_url.origin
+        if settings.auth_mode != "none" and settings.trusted_proxies.networks:
+            # How many, and not which: the names of the readers are those of people.
+            said["trusted_proxies"] = len(settings.trusted_proxies.networks)
+        if settings.auth_mode == "proxy":
+            said["users"] = len(settings.proxy_users)
+        log.info("web starts", **said)
     uvicorn.run(
         create_app(settings),
         host=settings.web_host,
