@@ -77,7 +77,8 @@ The first start builds the image, which takes about a minute. Then open
 the top of the page, lists the CVEs that the articles of the last week name, and says of
 each whether it is known to be exploited (CISA KEV), how likely it is to be (EPSS), and how
 severe it is (CVSS). **Feed** lists everything that is stored, with a search and filters.
-The dashboard listens on your own machine only.
+The dashboard listens on your own machine only, which is why it asks for no password. The
+last point of the list below says how to have a login all the same.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. The file is git-ignored, and the worker picks up a change

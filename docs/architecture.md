@@ -54,13 +54,15 @@ flowchart LR
   USR -. optional: VPN, tunnel or reverse proxy .-> WEB
 ```
 
-One image, three commands:
+One image, three roles:
 
 | Role | Command | Responsibility | Network |
 |---|---|---|---|
 | `migrate` | `tfa migrate` | Applies database migrations, then exits. The other roles start only if it succeeds. | none |
 | `worker` | `tfa worker` | In-process scheduler. For each due source: safe fetch → adapter → normalise → deduplicate → store → score. Scores items again when the profile, the tier of a source or what is known about a CVE changes (§5). Once a day it deletes the items that are too old to keep (§4). | outbound only; publishes no port |
 | `web` | `tfa web` | Serves the dashboard, login, read state and bookmarks. Never fetches anything from the internet. | inbound only |
+
+Two more commands are no roles and serve the one who runs them: `tfa hash-password` makes the hash of the password for the login (§6) and touches neither the database nor the network, and `tfa health worker` is what the health check of the worker's container asks.
 
 **Trust boundaries**
 
@@ -140,7 +142,7 @@ Relational, accessed through SQLAlchemy with Alembic migrations. SQLite in WAL m
 | `item_cves` | `item_id`, `cve_id`, `position` - which item names which CVE, for the per-CVE view and for re-scoring. `position` is the order in which the item names them, the title first: the whole text is not stored, so the order could not be worked out later. Rows go when their item goes. |
 | `source_state` | `source_id`, `etag`, `last_modified`, `last_success_at`, `consecutive_failures`, `next_poll_at`, `kind` - `kind` is what the source gives, `items` or `signals`. The sources file is the worker's alone, so this is how the dashboard tells a feed that was read from a catalog that was read. |
 | `sessions` | `id_hash`, `created_at`, `seen_at`, `made_with` - a browser that is signed in. `id_hash` is the SHA-256 of the id that its cookie holds, so that nothing in the database, or in a backup of it, signs anyone in. `seen_at` is when the session was last used, written once an hour at the most. `made_with` is a mark of the password that was set at the login, 16 hexadecimal digits of the hash of its hash: a session from before a new password has ended. A login deletes the rows of sessions that have ended, so the table holds as many rows as there are browsers signed in. The table has no row id of its own (`WITHOUT ROWID`). `web` writes it and no other role touches it. There is no table of users: the password of the login is a hash that the operator supplies (ADR-008). |
-| `item_state` | `item_id`, `read_at`, `bookmarked_at` - what the reader has marked: when an item was marked as read, and when it was bookmarked. One row for an item, none for an item that was never marked, and a row whose times are both missing says the same as none. There is no column for a user: the dashboard has one reader by design, and a login guards the same rows. Rows go when their item goes. This is the only table that `web` writes. |
+| `item_state` | `item_id`, `read_at`, `bookmarked_at` - what the reader has marked: when an item was marked as read, and when it was bookmarked. One row for an item, none for an item that was never marked, and a row whose times are both missing says the same as none. There is no column for a user: the dashboard has one reader by design, and a login guards the same rows. Rows go when their item goes. With `sessions`, this is all that `web` writes. |
 | `deleted_items` | `item_id` - the id of an item that was deleted for its age and whose feed had given it no date, so that the entry is not stored again while the feed carries it (Retention, below). Nothing else of the item is kept, and the id is the hash of its link. The table has no row id of its own (`WITHOUT ROWID`), since the id is all a row holds. |
 
 - Indexes on `items(published_at)`, `items(score)`, `items(cluster_id)`.
@@ -313,7 +315,7 @@ With the built-in login behind a reverse proxy, the same list serves the limits 
 
 **Signing in and out.** While the login is on, every request passes a door before it reaches a page, and what is open is named there: the health check and the static files, which say nothing of what is stored, and the login page. Everything else needs a session, so a page that is added later is guarded without anyone remembering to guard it. Without a session a page leads to the login, whatever was asked for and whether or not there is such a page. A button is refused with a page that says so and not with a redirect, because the script of a page takes a redirect as the sign that a change was made. The login page has one field. After a login the answer leads to Today, and never to an address that the request names. Every page has a button that signs out, which is a form sent with POST like every other button.
 
-**Attempts to sign in.** One password is verified at a time: a verification costs 64 MiB by design, and eight at once reach the memory limit of the container. Four attempts wait for their turn, and one that finds the line full is answered 429 at once. After wrong passwords the next attempt has to wait. An address may send five wrong passwords without a wait, because people mistype; after that the wait is a second, and twice as long after every further wrong password, up to 15 minutes, which leaves four guesses an hour. All addresses together may send twenty, and then everyone waits in the same way, up to a minute: whoever guesses can have many addresses, and a minute is what whoever knows the password can sit out. An attempt that comes during a wait is answered 429 with `Retry-After`, by the login page, which says when to try again. It is not verified, the right password included, and it does not make the wait longer. The right password forgets the wrong ones of its address, and an hour without a wrong password forgets them, for an address and for everyone. An IPv6 address is counted with its network of 64 bits, which one subscriber is given whole. The address is the one that the connection comes from. Behind the published port of Compose that is one address for every browser, and behind a reverse proxy it is the address of the proxy, so all of them wait together, unless the operator names the proxy (below). The counts are kept in memory: a wrong password writes nothing to the database, and a restart of `web` forgets them. A browser that is signed in is asked for no password, so no wait reaches it.
+**Attempts to sign in.** One password is verified at a time: a verification costs 64 MiB by design, and eight at once reach the memory limit of the container. Four attempts wait for their turn, and one that finds the line full is answered 429 at once. After wrong passwords the next attempt has to wait. An address may send five wrong passwords without a wait, because people mistype; after that the wait is a second, and twice as long after every further wrong password, up to 15 minutes, which leaves four guesses an hour. All addresses together may send twenty, and then everyone waits in the same way, up to a minute: whoever guesses can have many addresses, and a minute is what whoever knows the password can sit out. An attempt that comes during a wait is answered 429 with `Retry-After`, by the login page, which says when to try again. It is not verified, the right password included, and it does not make the wait longer. The right password forgets the wrong ones of its address, and an hour without a wrong password forgets them, for an address and for everyone. An IPv6 address is counted with its network of 64 bits, which one subscriber is given whole. The address is the one that the connection comes from. Behind the published port of Compose that is one address for every browser, and behind a reverse proxy it is the address of the proxy, so all of them wait together, unless the operator names the proxy (above). The counts are kept in memory: a wrong password writes nothing to the database, and a restart of `web` forgets them. A browser that is signed in is asked for no password, so no wait reaches it.
 
 ---
 
@@ -330,14 +332,18 @@ x-app: &app
   security_opt: ["no-new-privileges:true"]
   volumes:
     - data:/data
-    - ./config:/config:ro
 
 services:
   migrate: { <<: *app, command: ["tfa", "migrate"] }
-  worker:  { <<: *app, command: ["tfa", "worker"] }   # no ports
+  worker:                                              # no ports
+    <<: *app
+    command: ["tfa", "worker"]
+    environment: { TFA_NVD_API_KEY: … }                # the key of NVD, for this role alone
+    volumes: [data:/data, ./config:/config:ro]         # the sources and the profile, too
   web:
     <<: *app
     command: ["tfa", "web"]
+    environment: { TFA_AUTH_MODE: …, TFA_PASSWORD_HASH: … }   # how it is guarded
     ports: ["127.0.0.1:8000:8000"]                     # loopback only
 ```
 
@@ -407,7 +413,7 @@ The [deployment guide](deployment.md) describes a way only after it was followed
 ### ADR-007 - Server-rendered dashboard with a small backend
 
 - **Context.** The dashboard is the only way to read items, and it must meet a high security bar.
-- **Decision.** FastAPI serves auto-escaped templates plus a few form endpoints for read state and bookmarks. No public JSON API.
+- **Decision.** FastAPI serves auto-escaped templates plus a few form endpoints: for read state and bookmarks, and for signing in and out. No public JSON API.
 - **Alternatives.** A static site built from pre-computed JSON (no server code at all, but no read state across devices); a single-page application with an API (more code and a larger surface for the same views).
 - **Consequences.** Read state and bookmarks work across devices. There is server code to keep patched; §9 lists the controls. A form carries no body: what a request changes is in its address, so there is nothing to parse and no library for it. The login is the one exception, because a password cannot stand in an address, which the history of the browser keeps. Its body is read only where it says that it is a form, up to 16 KiB, with the standard library, and it has to be the one field of the page and nothing else; there is no multipart, and no library for that either.
 
@@ -440,7 +446,7 @@ The [deployment guide](deployment.md) describes a way only after it was followed
 | Threat | Control |
 |---|---|
 | SSRF, including into the operator's own network | Fetch only registry URLs; `https` only, with the certificate verified. The fetcher resolves the host itself, refuses it if any of its addresses is private, loopback, link-local, multicast or otherwise not public (cloud metadata addresses included), and connects to an address that passed, so a second DNS answer cannot send it elsewhere. Redirects are followed by hand and checked the same way: `https` only, to the same host or a parent or sub-domain of it, at most 3. A host on a private network cannot be allowed yet. Proxy settings from the environment are ignored, and no cookie is kept or sent. Article links found inside feeds are never fetched. The address that asks NVD about one CVE is the registry address of that source with the id of the CVE added to its query, and an id is stored in one form only, letters, digits and hyphens (§5). |
-| The NVD API key reaching a log or another host | Only `worker` reads the key, from `TFA_NVD_API_KEY` or from the file that `TFA_NVD_API_KEY_FILE` names, such as a Docker secret; setting both is an error, and so is a key that is not one word of printable ASCII. Compose gives `.env` to no other role. The key is held as a value that prints as asterisks, and it travels in the `apiKey` request header, never in the address, which proxies and servers write to their logs. The fetcher sends a header that a caller adds with the first request only, to the registry address, and drops it at any redirect, even one to the same host. It refuses a header of its own, such as `Host`, and a name or value that is not printable ASCII, so nothing a caller adds can change where a request goes or split it. No message of the fetcher repeats a request header, and a test reads the log of a cycle for the key. |
+| The NVD API key reaching a log or another host | Only `worker` reads the key, from `TFA_NVD_API_KEY` or from the file that `TFA_NVD_API_KEY_FILE` names, such as a Docker secret; setting both is an error, and so is a key that is not one word of printable ASCII. Compose hands the key to `worker` by name and gives `.env` whole to no role. The key is held as a value that prints as asterisks, and it travels in the `apiKey` request header, never in the address, which proxies and servers write to their logs. The fetcher sends a header that a caller adds with the first request only, to the registry address, and drops it at any redirect, even one to the same host. It refuses a header of its own, such as `Host`, and a name or value that is not printable ASCII, so nothing a caller adds can change where a request goes or split it. No message of the fetcher repeats a request header, and a test reads the log of a cycle for the key. |
 | Oversized or slow responses | 5 MB cap on the body, which also holds for a compressed body after decompression; 5 s to connect and 20 s for the whole fetch, name lookup included; max 200 entries per poll, bounded concurrency. One adapter has limits of its own, set in the code and not in the sources file: the file of EPSS scores may be 32 MB and take 60 s, because it is 3 MB packed and 13 MB when a server has it unpacked on the way. |
 | A small file that unpacks into a very large one | The EPSS file is a gzip file, and the adapter unpacks it itself. Unpacking stops at 64 MB, five times the real file, however much the file claims to hold; a file that is cut short, damaged, or followed by more data is refused. At most 20 lines may stand before the names of the columns and 2,000,000 after them, empty lines included, so a file of millions of short lines is not read to its end. |
 | XML attacks (XXE, entity expansion) | One parser for all XML. It refuses any document with a DOCTYPE, so no entity can be declared, expanded or fetched, and it caps the depth and the size of the tree it builds. |
