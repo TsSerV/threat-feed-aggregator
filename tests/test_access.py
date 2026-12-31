@@ -1,6 +1,12 @@
 import pytest
 
-from threat_feed_aggregator.access import COOKIE, MAX_FORM_BYTES, password_in, session_id_in
+from threat_feed_aggregator.access import (
+    COOKIE,
+    MAX_FORM_BYTES,
+    SECURE_COOKIE,
+    password_in,
+    session_id_in,
+)
 
 ID = "Zm9vYmFyYmF6cXV4LWFuZC1zb21lLW1vcmUtYnl0ZXM"
 OTHER = "b3RoZXItb3RoZXItb3RoZXItb3RoZXItb3RoZXItb3Q"
@@ -21,8 +27,8 @@ def test_the_cookie_is_named_for_the_dashboard() -> None:
 
 
 def test_a_request_without_a_cookie_has_no_session() -> None:
-    assert session_id_in(cookies()) is None
-    assert session_id_in([]) is None
+    assert session_id_in(cookies(), COOKIE) is None
+    assert session_id_in([], COOKIE) is None
 
 
 @pytest.mark.parametrize(
@@ -35,12 +41,12 @@ def test_a_request_without_a_cookie_has_no_session() -> None:
     ],
 )
 def test_the_id_is_read_from_the_cookie_among_the_others(line: str) -> None:
-    assert session_id_in(cookies(line)) == ID
+    assert session_id_in(cookies(line), COOKIE) == ID
 
 
 def test_the_cookie_may_come_on_a_line_of_its_own() -> None:
     # As HTTP/2 sends cookies: each on its own line.
-    assert session_id_in(cookies("theme=dark", f"tfa_session={ID}")) == ID
+    assert session_id_in(cookies("theme=dark", f"tfa_session={ID}"), COOKIE) == ID
 
 
 @pytest.mark.parametrize(
@@ -54,7 +60,7 @@ def test_the_cookie_may_come_on_a_line_of_its_own() -> None:
 def test_a_cookie_that_is_sent_twice_is_no_session(lines: tuple[str, ...]) -> None:
     # A site next to the dashboard can put a cookie of the same name in front of the real
     # one. Which of two is the dashboard's cannot be told.
-    assert session_id_in(cookies(*lines)) is None
+    assert session_id_in(cookies(*lines), COOKIE) is None
 
 
 @pytest.mark.parametrize(
@@ -75,12 +81,51 @@ def test_a_cookie_that_is_sent_twice_is_no_session(lines: tuple[str, ...]) -> No
     ],
 )
 def test_what_is_not_the_cookie_with_an_id_is_no_session(line: str) -> None:
-    assert session_id_in(cookies(line)) is None
+    assert session_id_in(cookies(line), COOKIE) is None
 
 
 def test_a_very_long_cookie_line_is_read_without_a_session() -> None:
-    assert session_id_in(cookies("a=" + "b" * 1_000_000)) is None
-    assert session_id_in(cookies("tfa_session=" + "b" * 1_000_000)) is None
+    assert session_id_in(cookies("a=" + "b" * 1_000_000), COOKIE) is None
+    assert session_id_in(cookies("tfa_session=" + "b" * 1_000_000), COOKIE) is None
+
+
+# The cookie of a session where the dashboard is reached with https
+
+
+def test_with_https_the_cookie_has_a_name_that_only_the_host_itself_can_set() -> None:
+    # A browser takes a cookie whose name starts like this only from the host itself, over
+    # TLS and for every path: a site next to the dashboard cannot set one.
+    assert SECURE_COOKIE == "__Host-tfa_session"
+
+
+def test_the_id_is_read_from_the_cookie_of_the_name_that_is_in_use() -> None:
+    plain, secure = f"tfa_session={ID}", f"__Host-tfa_session={OTHER}"
+
+    assert session_id_in(cookies(f"{plain}; {secure}"), COOKIE) == ID
+    assert session_id_in(cookies(f"{plain}; {secure}"), SECURE_COOKIE) == OTHER
+    assert session_id_in(cookies(secure, plain), SECURE_COOKIE) == OTHER
+    # The cookie of the other name is no session, whoever set it.
+    assert session_id_in(cookies(plain), SECURE_COOKIE) is None
+    assert session_id_in(cookies(secure), COOKIE) is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"__host-tfa_session={ID}",
+        f"__HOST-tfa_session={ID}",
+        f"__Secure-tfa_session={ID}",
+        f"Host-tfa_session={ID}",
+        f"__Host-tfa_session2={ID}",
+        f"__Host-={ID}",
+        f"__Host-tfa_session={ID}; __Host-tfa_session={OTHER}",
+        f"__Host-tfa_session={ID}; __Host-tfa_session={ID}",
+        "__Host-tfa_session=",
+        f"__Host-tfa_session={ID}x",
+    ],
+)
+def test_what_is_not_the_cookie_of_that_name_with_an_id_is_no_session(line: str) -> None:
+    assert session_id_in(cookies(line), SECURE_COOKIE) is None
 
 
 # The form of the login

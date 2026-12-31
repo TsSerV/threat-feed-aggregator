@@ -168,6 +168,24 @@ def test_a_wrong_setting_stops_the_role_with_a_clear_message(
     assert "Traceback" not in err
 
 
+def test_a_dashboard_without_a_login_is_not_started_under_another_name(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+    monkeypatch.setenv("TFA_BASE_URL", "https://tfa.example.net")
+    monkeypatch.setattr(web, "run", lambda _settings: pytest.fail("the dashboard was started"))
+
+    assert main(["web"]) == 2
+    err = capsys.readouterr().err
+    assert err == (
+        "tfa: invalid settings\n"
+        "TFA_BASE_URL: without a login the dashboard answers to this machine alone. "
+        "Set TFA_AUTH_MODE=password, or leave TFA_BASE_URL out\n"
+    )
+    # What is wrong is said in the words of the settings, and the address is not repeated.
+    assert "tfa.example.net" not in err
+
+
 def test_version_works_with_wrong_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TFA_LOG_LEVEL", "loud")
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from threat_feed_aggregator.base_url import BaseUrl, read
 from threat_feed_aggregator.passwords import Hash, hash_password, matches
 from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
 
@@ -415,6 +416,179 @@ def test_a_hash_may_be_set_while_the_login_is_off_and_missing_while_it_is_on(
     assert load_settings().password_hash == Hash(made)
 
 
+# The base URL
+
+EXPOSED = (
+    "TFA_BASE_URL: without a login the dashboard answers to this machine alone. "
+    "Set TFA_AUTH_MODE=password, or leave TFA_BASE_URL out"
+)
+
+
+def test_there_is_no_base_url_unless_one_is_given() -> None:
+    # The dashboard then answers to the names of this machine and to no other.
+    assert load_settings().base_url is None
+    assert Settings.model_fields["base_url"].default is None
+
+
+@pytest.mark.parametrize(
+    ("written", "origin"),
+    [
+        ("https://tfa.example.net", "https://tfa.example.net"),
+        ("HTTPS://TFA.Example.NET:443/", "https://tfa.example.net"),
+        ("  http://nas:8000  ", "http://nas:8000"),
+    ],
+)
+def test_the_base_url_comes_from_its_variable(
+    written: str, origin: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_BASE_URL", written)
+
+    base = load_settings().base_url
+
+    assert isinstance(base, BaseUrl)
+    assert base.origin == origin
+
+
+@pytest.mark.parametrize(
+    ("written", "reason"),
+    [
+        ("tfa.example.net", "an address of the dashboard starts with http:// or https://"),
+        (
+            "https://reader:hunter2@tfa.example.net",
+            "an address of the dashboard names no user and no password",
+        ),
+        (
+            "https://tfa.example.net/hunter2",
+            "the dashboard cannot live under a path: the address ends after the host and its port",
+        ),
+        (
+            "https://tfa.example.net?token=hunter2",
+            "an address of the dashboard has no ? and no # in it",
+        ),
+        (
+            "https://hunter2_.example.net",
+            "the host is not a name of plain letters, digits, hyphens and dots, or an address",
+        ),
+        ("https://tfa.example.net:hunter2", "the port is not a number from 1 to 65535"),
+    ],
+)
+def test_a_base_url_that_cannot_be_used_is_rejected_and_not_repeated(
+    written: str, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_BASE_URL", written)
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    message = str(error.value)
+    assert message == f"TFA_BASE_URL: {reason}"
+    assert "hunter2" not in message
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None or error.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        # Values that the reader of the environment takes for JSON before they are checked.
+        '{"scheme": "https", "host": "tfa.example.net/tfa", "port": null}',
+        '{"scheme": "https", "host": "tfa.example.net", "port": null}',
+        '{"scheme": "https", "host": "TFA.example.net", "port": 443}',
+        '["https://tfa.example.net"]',
+        "123",
+        "true",
+        "{}",
+    ],
+)
+def test_a_base_url_is_an_address_and_not_its_parts(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_BASE_URL", written)
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == (
+        "TFA_BASE_URL: an address of the dashboard starts with http:// or https://"
+    )
+
+
+def test_an_empty_base_url_variable_means_no_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TFA_BASE_URL", "")
+
+    assert load_settings().base_url is None
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "https://tfa.example.net",
+        "http://nas:8000",
+        "http://192.168.1.10:8000",
+        "https://[2001:db8::1]",
+        # They lead to this machine, and are not the names it answers to without being told.
+        "http://127.0.0.2:8000",
+        "http://tfa.localhost",
+    ],
+)
+@pytest.mark.parametrize("mode", ["none", "NONE"])
+def test_without_a_login_the_dashboard_is_given_no_name_beyond_this_machine(
+    mode: str, written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", mode)
+    monkeypatch.setenv("TFA_BASE_URL", written)
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == EXPOSED
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://[::1]:8000",
+        "https://localhost:8443",
+    ],
+)
+def test_without_a_login_the_base_url_may_be_a_name_of_this_machine(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+    monkeypatch.setenv("TFA_BASE_URL", written)
+
+    assert load_settings().base_url == read(written)
+
+
+def test_with_the_login_the_base_url_may_be_any_name(
+    made: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_BASE_URL", "https://tfa.example.net")
+
+    # Without a password too: the dashboard is locked then, and shows nothing.
+    assert load_settings().base_url == read("https://tfa.example.net")
+
+    monkeypatch.setenv("TFA_PASSWORD_HASH", made)
+
+    assert load_settings().base_url == read("https://tfa.example.net")
+
+
+def test_a_base_url_that_cannot_be_read_is_said_before_what_it_would_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "none")
+    monkeypatch.setenv("TFA_BASE_URL", "tfa.example.net")
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == (
+        "TFA_BASE_URL: an address of the dashboard starts with http:// or https://"
+    )
+
+
 # The files that the quick start copies and runs
 
 ROOT = Path(__file__).parent.parent
@@ -435,7 +609,7 @@ def test_every_setting_of_the_example_file_is_one_that_a_role_reads() -> None:
     fields = {f"TFA_{name.upper()}" for name in Settings.model_fields}
 
     assert documented() <= fields
-    assert {"TFA_AUTH_MODE", "TFA_PASSWORD_HASH", "TFA_NVD_API_KEY"} <= documented()
+    assert {"TFA_AUTH_MODE", "TFA_BASE_URL", "TFA_PASSWORD_HASH", "TFA_NVD_API_KEY"} <= documented()
 
 
 def test_every_setting_of_the_example_file_reaches_a_role() -> None:
@@ -447,7 +621,8 @@ def test_every_setting_of_the_example_file_reaches_a_role() -> None:
 
 def test_a_secret_goes_to_the_one_role_that_needs_it() -> None:
     key = {"TFA_NVD_API_KEY", "TFA_NVD_API_KEY_FILE"}
-    login = {"TFA_AUTH_MODE", "TFA_PASSWORD_HASH", "TFA_PASSWORD_HASH_FILE"}
+    # With the hash, what says how the dashboard is reached: no other role has a use for it.
+    login = {"TFA_AUTH_MODE", "TFA_BASE_URL", "TFA_PASSWORD_HASH", "TFA_PASSWORD_HASH_FILE"}
 
     assert key <= passed_to("worker")
     assert login <= passed_to("web")
@@ -477,6 +652,23 @@ def test_the_quick_start_is_a_dashboard_without_a_login() -> None:
     # for a password: the example file is where the login is switched off.
     assert "\nTFA_AUTH_MODE=none\n" in (ROOT / ".env.example").read_text()
     assert Settings.model_fields["auth_mode"].default == "password"
+
+
+def test_the_quick_start_names_no_base_url() -> None:
+    # It has no login, so another name would stop the dashboard at its start.
+    example = (ROOT / ".env.example").read_text()
+
+    assert re.search(r"^# TFA_BASE_URL=", example, re.M)
+    assert not re.search(r"^TFA_BASE_URL=", example, re.M)
+
+
+def test_the_dashboard_is_published_on_this_machine_alone() -> None:
+    # A base URL changes which names are answered, and not who can reach the port.
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+
+    assert services["web"]["ports"] == ["127.0.0.1:8000:8000"]
+    for name in ("migrate", "worker"):
+        assert "ports" not in services[name], name
 
 
 def test_the_configuration_is_mounted_into_the_worker_alone() -> None:

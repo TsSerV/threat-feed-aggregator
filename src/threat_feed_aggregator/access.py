@@ -26,6 +26,10 @@ from threat_feed_aggregator.passwords import Hash, matches
 
 # The cookie that holds the id of a session.
 COOKIE = "tfa_session"
+# Its name where a browser reaches the dashboard with https. A browser takes a cookie whose
+# name starts like this only from the host itself, over TLS, for every path and for no
+# domain, so a site next to the dashboard can neither set one nor put one in front of it.
+SECURE_COOKIE = "__Host-" + COOKIE
 LOGIN = "/login"
 LOGOUT = "/logout"
 # What needs no session. The health check of the container asks without one, and the page
@@ -46,11 +50,11 @@ class Refusal(Enum):
     SIGNED_OUT = "signed out"
 
 
-def session_id_in(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
-    """The id in the session cookie of a request, or None where it has no such cookie, or
-    more than one.
+def session_id_in(headers: Iterable[tuple[bytes, bytes]], cookie: str) -> str | None:
+    """The id in the session cookie of a request, or None where it has no cookie of that
+    name, or more than one.
 
-    A site next to the dashboard can put a cookie of the same name in front of the real
+    A site next to the dashboard can put a cookie of the plain name in front of the real
     one. Which of two is the dashboard's cannot be told, so two are none.
     """
     values = [
@@ -59,7 +63,7 @@ def session_id_in(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
         if name == b"cookie"
         for pair in line.decode("latin-1").split(";")
         for key, _, value in [pair.strip().partition("=")]
-        if key == COOKIE
+        if key == cookie
     ]
     if len(values) != 1 or not sessions.is_id(values[0]):
         return None
@@ -95,6 +99,7 @@ class Door:
         known: Hash | None,
         clock: Callable[[], datetime],
         attempts: Attempts,
+        cookie: str,
     ) -> None:
         self._engine = engine
         # For the one write that can be left out: it does not wait for a lock.
@@ -103,6 +108,9 @@ class Door:
         self._mark = sessions.mark_of(known) if known is not None else ""
         self._clock = clock
         self._attempts = attempts
+        # The name of the cookie that holds the id of a session: the one that is set, and
+        # the only one that is read.
+        self.cookie = cookie
 
     def refusal(self, path: str, headers: Iterable[tuple[bytes, bytes]]) -> Refusal | None:
         """Why a request for that path is not let in, or None if it is."""
@@ -116,7 +124,7 @@ class Door:
 
     def signed_in(self, headers: Iterable[tuple[bytes, bytes]]) -> bool:
         """Whether a request carries a session that is alive."""
-        session_id = session_id_in(headers)
+        session_id = session_id_in(headers, self.cookie)
         if session_id is None or self._known is None:
             return False
         now = self._clock()
@@ -143,7 +151,7 @@ class Door:
 
     def sign_out(self, headers: Iterable[tuple[bytes, bytes]]) -> None:
         """End the session that a request carries."""
-        session_id = session_id_in(headers)
+        session_id = session_id_in(headers, self.cookie)
         if session_id is not None:
             with self._engine.begin() as connection:
                 sessions.end(connection, session_id)

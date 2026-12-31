@@ -12,7 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
@@ -94,9 +94,12 @@ class Browser:
         *,
         show_errors_as_pages: bool = False,
         address: str | None = "127.0.0.1",
+        host: str | None = None,
     ) -> None:
         self.app = app
         self.show_errors_as_pages = show_errors_as_pages
+        # The name it asks the dashboard by, where that is not the address of this machine.
+        self.host = host
         # Where its requests come from, or None for a server that cannot tell.
         self.address = address
         # The cookies that the dashboard set, kept and sent back as a browser does.
@@ -122,8 +125,9 @@ class Browser:
         if says is None:
             says = {} if method in ("GET", "HEAD") else {"sec-fetch-site": "same-origin"}
         headers = {**says, **(sends or {})}
-        if host is not None:
-            headers["host"] = host
+        asked_by = host if host is not None else self.host
+        if asked_by is not None:
+            headers["host"] = asked_by
         if self.cookies and "cookie" not in headers:
             headers["cookie"] = "; ".join(f"{name}={value}" for name, value in self.cookies.items())
         if form is not None:
@@ -3193,7 +3197,42 @@ def test_the_server_says_at_its_start_how_it_is_guarded(
 
     first = logs[0]
     assert (first["event"], first["log_level"], first.get("login")) == said
+    assert "base_url" not in first
     assert "argon2" not in repr(logs)
+
+
+@pytest.mark.parametrize(
+    ("written", "understood"),
+    [
+        ("https://tfa.example.net", "https://tfa.example.net"),
+        ("HTTPS://TFA.Example.NET:443/", "https://tfa.example.net"),
+        ("http://nas:8000", "http://nas:8000"),
+    ],
+)
+def test_the_server_says_at_its_start_which_address_it_takes_for_its_own(
+    written: str, understood: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", hash_password("correct horse battery staple").text)
+    monkeypatch.setenv("TFA_BASE_URL", written)
+    settings = load_settings()
+    migrate(settings)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_options: web.close(app))
+    handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        with structlog.testing.capture_logs() as logs:
+            web.run(settings)
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+    # As it was understood, which is what a request is compared with.
+    assert logs[0] == {
+        "event": "web starts",
+        "log_level": "info",
+        "login": "password",
+        "base_url": understood,
+    }
 
 
 # The real process
@@ -5259,3 +5298,538 @@ def test_the_log_names_no_address_where_none_is_known(
         {"event": "sign-in failed", "log_level": "warning"},
         {"event": "signed in", "log_level": "info"},
     ]
+
+
+# The base URL
+
+BASE = "https://tfa.example.net"
+NAME = "tfa.example.net"
+SECURE_SESSION = "__Host-tfa_session"
+HSTS = "max-age=31536000"
+
+
+@pytest.fixture
+def served_at(
+    known: str, clock: Clock, timer: Timer, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[str], FastAPI]]:
+    """Makes the dashboard with its login on, a password set, and a base URL."""
+    made: list[FastAPI] = []
+
+    def make(base_url: str) -> FastAPI:
+        monkeypatch.setenv("TFA_AUTH_MODE", "password")
+        monkeypatch.setenv("TFA_PASSWORD_HASH", known)
+        monkeypatch.setenv("TFA_BASE_URL", base_url)
+        made.append(guarded_app(clock, timer))
+        return made[-1]
+
+    yield make
+    for app in made:
+        web.close(app)
+
+
+@pytest.fixture
+def named(served_at: Callable[[str], FastAPI]) -> FastAPI:
+    """The dashboard under a name of its own, behind a proxy that ends TLS."""
+    return served_at(BASE)
+
+
+def attributes_of(line: str) -> tuple[str, str, list[str]]:
+    """A line that sets a cookie: its name, its value, and what else it says, in order."""
+    name, _, rest = line.partition("=")
+    value, *attributes = rest.split("; ")
+    return name, value, sorted(attributes)
+
+
+# The names it answers to
+
+
+@pytest.mark.parametrize("host", [NAME, "TFA.Example.NET", NAME + ":443"])
+def test_a_request_for_the_name_of_the_base_url_is_answered(named: FastAPI, host: str) -> None:
+    browser = Browser(named)
+
+    assert browser.get("/login", host=host).status_code == 200
+    assert browser.get("/health", host=host).text == "ok\n"
+    assert browser.get("/static/app.css", host=host).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1:8000", "127.0.0.1", "localhost:8000", "LOCALHOST", "[::1]:8000"]
+)
+def test_with_a_base_url_a_request_for_this_machine_is_still_answered(
+    named: FastAPI, host: str
+) -> None:
+    # The health check of the container asks by such a name.
+    browser = Browser(named)
+
+    assert browser.get("/health", host=host).text == "ok\n"
+    assert browser.get("/login", host=host).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "attacker.example",
+        "tfa.example.net.attacker.example",
+        "xtfa.example.net",
+        "sub.tfa.example.net",
+        "example.net",
+        # A browser keeps the last dot, and that is another name.
+        "tfa.example.net.",
+        # Another port of the host is another program.
+        "tfa.example.net:8443",
+        "tfa.example.net:80",
+        "tfa.example.net:",
+        "tfa.example.net:443:443",
+        "tfa.example.net@attacker.example",
+        "attacker.example#tfa.example.net",
+        "tfa.example.net, attacker.example",
+        "https://tfa.example.net",
+        "192.168.1.10:8000",
+        "127.0.0.2:8000",
+        "",
+        " ",
+    ],
+)
+def test_with_a_base_url_a_request_for_any_other_name_is_refused(named: FastAPI, host: str) -> None:
+    for path in ("/", "/login", "/health", "/static/app.css"):
+        response = Browser(named).get(path, host=host)
+
+        assert response.status_code == 400
+        assert response.text == "This address is not served here.\n"
+
+
+@pytest.mark.parametrize(
+    ("base", "answered", "refused"),
+    [
+        (
+            "https://tfa.example.net:8443",
+            ["tfa.example.net:8443", "TFA.EXAMPLE.NET:8443"],
+            ["tfa.example.net", "tfa.example.net:443", "tfa.example.net:8444"],
+        ),
+        ("http://nas:8000", ["nas:8000"], ["nas", "nas:80", "nas:8001", "nas:443"]),
+        ("http://nas", ["nas", "nas:80"], ["nas:443", "nas:8000", "nas."]),
+        (
+            "http://192.168.1.10:8000",
+            ["192.168.1.10:8000"],
+            ["192.168.1.10", "192.168.1.11:8000", "192.168.1.100:8000"],
+        ),
+        (
+            "https://[2001:0DB8::1]",
+            ["[2001:db8::1]", "[2001:db8::1]:443", "[2001:DB8::1]"],
+            ["2001:db8::1", "[2001:db8::2]", "[2001:db8::1]:8443"],
+        ),
+    ],
+)
+def test_the_name_is_the_host_of_the_base_url_with_its_port(
+    served_at: Callable[[str], FastAPI], base: str, answered: list[str], refused: list[str]
+) -> None:
+    browser = Browser(served_at(base))
+
+    for host in answered:
+        assert browser.get("/health", host=host).status_code == 200, host
+    for host in refused:
+        assert browser.get("/health", host=host).status_code == 400, host
+
+
+def test_with_a_base_url_a_request_must_still_name_one_host(named: FastAPI) -> None:
+    name, this_machine = (b"host", b"tfa.example.net"), (b"host", b"127.0.0.1:8000")
+
+    # As far as the door, which leads a visitor to the login.
+    assert raw_status(named, [name]) == 303
+    assert raw_status(named, [this_machine]) == 303
+    assert raw_status(named, [name, this_machine]) == 400
+    assert raw_status(named, [this_machine, name]) == 400
+    assert raw_status(named, [name, name]) == 400
+
+
+def test_without_a_login_a_base_url_of_this_machine_adds_no_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A port of this machine that leads to the dashboard, for instance.
+    monkeypatch.setenv("TFA_BASE_URL", "http://localhost:9000")
+    settings = load_settings()
+    migrate(settings)
+    app = web.create_app(settings, clock=lambda: NOW)
+    try:
+        browser = Browser(app)
+
+        for host in ("localhost:9000", "127.0.0.1:8000", "[::1]:9000"):
+            assert browser.get("/", host=host).status_code == 200
+        for host in ("nas:9000", "tfa.example.net"):
+            assert browser.get("/", host=host).status_code == 400
+        assert "strict-transport-security" not in browser.get("/").headers
+    finally:
+        web.close(app)
+
+
+# Where a request that changes something comes from
+
+
+def believed(app: FastAPI, host: str, says: dict[str, str]) -> bool:
+    """Whether a request that changes something is taken to come from a page of the
+    dashboard: it then gets as far as the door, which finds nobody signed in.
+    """
+    status = Browser(app).request("POST", "/", host=host, says=says).status_code
+    assert status in (401, 403)
+    return status == 401
+
+
+def test_behind_a_proxy_that_ends_tls_the_origin_is_the_one_of_the_base_url(
+    named: FastAPI,
+) -> None:
+    # The browser says https, which is what it uses. The dashboard sees plain HTTP.
+    assert believed(named, NAME, {"origin": "https://tfa.example.net"})
+    assert believed(named, NAME, {"origin": "HTTPS://TFA.EXAMPLE.NET"})
+    assert believed(named, NAME + ":443", {"origin": "https://tfa.example.net"})
+    # A proxy that does not hand on the name by which it was asked.
+    assert believed(named, "127.0.0.1:8000", {"origin": "https://tfa.example.net"})
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # The name without TLS: a page that anyone on the way could have written.
+        "http://tfa.example.net",
+        "http://tfa.example.net:443",
+        # A browser leaves the usual port out.
+        "https://tfa.example.net:443",
+        "https://tfa.example.net:8443",
+        "https://tfa.example.net/",
+        "https://tfa.example.net.",
+        "https://sub.tfa.example.net",
+        "https://example.net",
+        "https://attacker.example",
+        "https://tfa.example.net.attacker.example",
+        "https://attacker.example/https://tfa.example.net",
+        "http://127.0.0.1:8000",
+        "tfa.example.net",
+        "null",
+        "",
+        "https://tfa.example.net, https://tfa.example.net",
+    ],
+)
+def test_under_the_name_of_the_base_url_no_other_origin_is_believed(
+    named: FastAPI, origin: str
+) -> None:
+    assert not believed(named, NAME, {"origin": origin})
+
+
+def test_with_a_base_url_a_browser_on_this_machine_is_believed_as_before(named: FastAPI) -> None:
+    for host in ("127.0.0.1:8000", "localhost:8000", "[::1]:8000"):
+        assert believed(named, host, {"origin": "http://" + host})
+    # Another name of this machine than the one the request is for, and TLS that is not there.
+    assert not believed(named, "127.0.0.1:8000", {"origin": "http://localhost:8000"})
+    assert not believed(named, "127.0.0.1:8000", {"origin": "https://127.0.0.1:8000"})
+    assert not believed(named, "127.0.0.1:8000", {"origin": "http://tfa.example.net"})
+
+
+def test_under_the_name_of_the_base_url_what_the_browser_says_of_the_site_decides(
+    named: FastAPI,
+) -> None:
+    ours = "https://tfa.example.net"
+
+    assert believed(named, NAME, {"sec-fetch-site": "same-origin"})
+    assert believed(named, NAME, {"sec-fetch-site": "same-origin", "origin": "null"})
+    for site in ("cross-site", "same-site", "none", ""):
+        assert not believed(named, NAME, {"sec-fetch-site": site, "origin": ours})
+    # A request that says neither is refused.
+    assert not believed(named, NAME, {})
+
+
+@pytest.mark.parametrize(
+    ("base", "host", "origin", "is_believed"),
+    [
+        # A browser sends no word of the site to a name without TLS: the origin decides.
+        ("http://nas:8000", "nas:8000", "http://nas:8000", True),
+        ("http://nas:8000", "nas:8000", "HTTP://NAS:8000", True),
+        ("http://nas:8000", "nas:8000", "https://nas:8000", False),
+        ("http://nas:8000", "nas:8000", "http://nas", False),
+        ("http://nas:8000", "nas:8000", "http://nas:8001", False),
+        ("http://nas", "nas", "http://nas", True),
+        ("http://nas", "nas:80", "http://nas", True),
+        ("http://nas", "nas", "http://nas:80", False),
+        ("http://nas", "nas", "https://nas", False),
+        (
+            "https://tfa.example.net:8443",
+            "tfa.example.net:8443",
+            "https://tfa.example.net:8443",
+            True,
+        ),
+        ("https://tfa.example.net:8443", "tfa.example.net:8443", "https://tfa.example.net", False),
+        (
+            "https://tfa.example.net:8443",
+            "tfa.example.net:8443",
+            "http://tfa.example.net:8443",
+            False,
+        ),
+        ("https://[2001:db8::1]", "[2001:db8::1]", "https://[2001:db8::1]", True),
+        ("https://[2001:db8::1]", "[2001:db8::1]", "https://[2001:db8::2]", False),
+        # TLS in front of the dashboard on this machine.
+        ("https://localhost:8443", "localhost:8443", "https://localhost:8443", True),
+        ("https://localhost:8443", "localhost:8443", "https://localhost", False),
+    ],
+)
+def test_the_origin_is_the_base_url_as_a_browser_writes_it(
+    served_at: Callable[[str], FastAPI], base: str, host: str, origin: str, is_believed: bool
+) -> None:
+    assert believed(served_at(base), host, {"origin": origin}) is is_believed
+
+
+def test_under_the_name_of_the_base_url_an_origin_given_twice_is_not_believed(
+    named: FastAPI,
+) -> None:
+    host = (b"host", b"tfa.example.net")
+    ours, theirs = (b"origin", b"https://tfa.example.net"), (b"origin", b"https://attacker.example")
+
+    assert raw_status(named, [host, ours], "POST") == 401
+    for headers in ([ours, ours], [ours, theirs], [theirs, ours]):
+        assert raw_status(named, [host, *headers], "POST") == 403
+
+
+def test_under_the_name_of_the_base_url_the_host_is_checked_first(named: FastAPI) -> None:
+    says = {"sec-fetch-site": "same-origin", "origin": "https://tfa.example.net"}
+
+    answer = Browser(named).request("POST", "/", host="attacker.example", says=says)
+
+    assert answer.status_code == 400
+
+
+# The login under the base URL
+
+
+def test_an_answer_leads_to_a_path_and_names_no_host(named: FastAPI) -> None:
+    # The dashboard does not know by which way a reader came: every way on is a path.
+    add_items(named, entry("a"))
+    item = item_id("https://news.example/a")
+    browser = Browser(named, host=NAME)
+
+    assert browser.get("/feed").headers["location"] == "/login"
+    assert sign_in(browser).headers["location"] == "/"
+    assert browser.post(f"/items/{item}/read").headers["location"] == f"/#item-{item}"
+    for path in ("/", "/feed", "/vulnerabilities"):
+        page = browser.get(path).text
+        assert NAME not in page
+        assert "127.0.0.1" not in page
+    assert browser.post("/logout").headers["location"] == "/login"
+
+
+def test_with_https_the_cookie_is_one_that_only_the_host_itself_sets_and_tls_carries(
+    named: FastAPI,
+) -> None:
+    visitor = Browser(named, host=NAME)
+
+    answer = sign_in(visitor)
+
+    assert answer.status_code == 303
+    name, value, attributes = attributes_of(answer.headers["set-cookie"])
+    assert name == "__Host-tfa_session"
+    assert re.fullmatch("[A-Za-z0-9_-]{43}", value)
+    # What a browser asks of a cookie with that name: marked secure, for every path, and
+    # for no domain, which makes it the cookie of this host alone.
+    assert attributes == ["HttpOnly", "Max-Age=2592000", "Path=/", "SameSite=strict", "Secure"]
+    assert visitor.get("/").status_code == 200
+    assert len(sessions_of(named)) == 1
+
+
+def test_with_https_a_cookie_of_the_plain_name_is_no_session(named: FastAPI) -> None:
+    reader = Browser(named, host=NAME)
+    sign_in(reader)
+    held = reader.cookies[SECURE_SESSION]
+
+    # A site next to the dashboard can set a cookie of the plain name for it.
+    other = Browser(named, host=NAME)
+    other.cookies[SESSION] = held
+    assert other.get("/").status_code == 303
+    other.cookies = {SECURE_SESSION: held}
+    assert other.get("/").status_code == 200
+    # And one that it puts next to the real cookie takes nothing from the reader.
+    reader.cookies[SESSION] = "A" * 43
+    assert reader.get("/").status_code == 200
+
+
+def test_without_https_a_cookie_of_the_other_name_is_no_session(
+    guarded: FastAPI, reader: Browser
+) -> None:
+    other = Browser(guarded)
+    other.cookies[SECURE_SESSION] = reader.cookies[SESSION]
+
+    assert other.get("/").status_code == 303
+
+
+def test_with_https_signing_out_clears_the_cookie_as_its_name_asks(named: FastAPI) -> None:
+    reader = Browser(named, host=NAME)
+    sign_in(reader)
+
+    answer = reader.post("/logout")
+
+    assert answer.status_code == 303
+    name, value, attributes = attributes_of(answer.headers["set-cookie"])
+    assert name == SECURE_SESSION
+    assert value in ("", '""')
+    # Without the mark a browser does not take a line for a cookie of that name, and the
+    # cookie would stay.
+    assert "Secure" in attributes
+    assert {"HttpOnly", "Max-Age=0", "Path=/", "SameSite=strict"} <= set(attributes)
+    assert not [said for said in attributes if said.lower().startswith("domain")]
+    assert reader.cookies == {}
+    assert sessions_of(named) == []
+    assert reader.get("/").status_code == 303
+
+
+@pytest.mark.parametrize(
+    ("base", "host"),
+    [
+        ("http://nas:8000", "nas:8000"),
+        ("http://tfa.example.net", "tfa.example.net"),
+        ("http://localhost:9000", "localhost:9000"),
+    ],
+)
+def test_without_https_the_cookie_is_the_plain_one(
+    served_at: Callable[[str], FastAPI], base: str, host: str
+) -> None:
+    # A browser would not send a cookie that is marked secure back over plain HTTP.
+    browser = Browser(served_at(base), host=host)
+
+    name, _value, attributes = attributes_of(sign_in(browser).headers["set-cookie"])
+
+    assert name == SESSION
+    assert attributes == ["HttpOnly", "Max-Age=2592000", "Path=/", "SameSite=strict"]
+    assert browser.get("/").status_code == 200
+    _name, _value, cleared = attributes_of(browser.post("/logout").headers["set-cookie"])
+    assert "Secure" not in cleared
+
+
+def test_with_https_on_this_machine_the_cookie_is_the_secure_one(
+    served_at: Callable[[str], FastAPI],
+) -> None:
+    browser = Browser(served_at("https://localhost:8443"), host="localhost:8443")
+
+    name, _value, attributes = attributes_of(sign_in(browser).headers["set-cookie"])
+
+    assert name == SECURE_SESSION
+    assert "Secure" in attributes
+
+
+# What https adds to every answer
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/feed",
+        "/vulnerabilities",
+        "/login",
+        "/health",
+        "/static/app.css",
+        "/static/no-such-file",
+        "/no-such-page",
+    ],
+)
+def test_with_https_every_answer_tells_the_browser_to_keep_to_tls(
+    named: FastAPI, path: str
+) -> None:
+    reader = Browser(named, host=NAME)
+    sign_in(reader)
+
+    answer = reader.get(path)
+
+    # For a year, for this host and not for the ones under it: those are not the dashboard's.
+    assert answer.headers["strict-transport-security"] == "max-age=31536000"
+    for name, value in SECURITY_HEADERS.items():
+        assert answer.headers[name] == value
+
+
+def test_with_https_an_answer_that_turns_a_request_away_says_so_too(named: FastAPI) -> None:
+    visitor = Browser(named, host=NAME)
+
+    answers = [
+        visitor.get("/"),
+        visitor.get("/", host="attacker.example"),
+        visitor.post("/", says={}),
+        visitor.post("/logout"),
+        sign_in(visitor, NOT_IT),
+        sign_in(visitor),
+        # By a name of this machine, as the health check asks: the dashboard cannot see
+        # whether TLS carried a request, and a browser takes the line only where it did.
+        visitor.get("/health", host="127.0.0.1:8000"),
+    ]
+
+    assert [answer.status_code for answer in answers] == [303, 400, 403, 401, 401, 303, 200]
+    for answer in answers:
+        assert answer.headers["strict-transport-security"] == HSTS
+
+
+def test_with_https_a_bug_is_an_error_page_that_says_so_too(named: FastAPI) -> None:
+    @named.get("/broken")
+    def broken() -> None:
+        raise RuntimeError("the secret reason")
+
+    reader = Browser(named, host=NAME, show_errors_as_pages=True)
+    sign_in(reader)
+
+    answer = reader.get("/broken")
+
+    assert answer.status_code == 500
+    assert answer.headers["strict-transport-security"] == HSTS
+    assert {name: answer.headers.get(name) for name in SECURITY_HEADERS} == SECURITY_HEADERS
+
+
+def test_with_https_and_no_password_the_locked_page_says_so_too(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_BASE_URL", BASE)
+    app = guarded_app(clock)
+    try:
+        answer = Browser(app, host=NAME).get("/")
+    finally:
+        web.close(app)
+
+    assert answer.status_code == 503
+    assert "<h1>The dashboard is locked</h1>" in answer.text
+    assert answer.headers["strict-transport-security"] == HSTS
+
+
+def test_without_a_base_url_no_answer_speaks_of_tls(guarded: FastAPI, reader: Browser) -> None:
+    answers = [
+        reader.get("/"),
+        reader.get("/health"),
+        reader.get("/static/app.css"),
+        reader.get("/", host="attacker.example"),
+        reader.post("/", says={}),
+        reader.post("/logout"),
+    ]
+
+    assert [answer.status_code for answer in answers] == [200, 200, 200, 400, 403, 303]
+    for answer in answers:
+        assert "strict-transport-security" not in answer.headers
+
+
+@pytest.mark.parametrize(
+    ("base", "host"),
+    [
+        ("http://nas:8000", "nas:8000"),
+        ("http://tfa.example.net", "tfa.example.net"),
+        # With TLS, and a name that every other program of this machine has too: a browser
+        # that was told to keep to TLS for it would ask them all with TLS, for a year.
+        ("https://localhost:8443", "localhost:8443"),
+        ("https://127.0.0.1:8443", "127.0.0.1:8443"),
+        ("https://[::1]:8443", "[::1]:8443"),
+    ],
+)
+def test_without_https_or_on_this_machine_no_answer_speaks_of_tls(
+    served_at: Callable[[str], FastAPI], base: str, host: str
+) -> None:
+    browser = Browser(served_at(base), host=host)
+
+    answers = [
+        browser.get("/"),
+        sign_in(browser),
+        browser.get("/"),
+        browser.get("/", host="attacker.example"),
+    ]
+
+    assert [answer.status_code for answer in answers] == [303, 303, 200, 400]
+    for answer in answers:
+        assert "strict-transport-security" not in answer.headers
