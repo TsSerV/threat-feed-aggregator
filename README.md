@@ -51,8 +51,9 @@ What works today:
 What does not yet:
 
 - One row for the same story where the articles name no CVE.
-- Reaching it from another machine. With or without the login, the dashboard answers
-  only to the machine it runs on.
+- A guide to reaching it from another machine. With the login on, the dashboard can be
+  told the address it has behind a proxy or a tunnel (`TFA_BASE_URL` in `.env`), but that
+  proxy or tunnel is yours to set up: Compose publishes the port on your machine only.
 
 The design is in [Architecture and decisions](docs/architecture.md).
 

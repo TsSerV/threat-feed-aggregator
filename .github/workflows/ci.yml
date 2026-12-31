@@ -195,6 +195,35 @@ jobs:
           done
           test "$seconds" -ge 4
           test "$(sign_in "$phrase")" = 429
+          # Under a name of its own, as behind a proxy that ends TLS. The dashboard is told
+          # its address, and the start anew forgets the wait from above. It answers to the
+          # host of that address, still to this machine, by which the health check asks,
+          # and to no other name.
+          echo 'TFA_BASE_URL=https://dashboard.example' >> .env
+          dashboard
+          named() {
+            answer "$1" --header 'Host: dashboard.example' "${@:2}"
+          }
+          test "$(named /dev/null --dump-header named.txt http://127.0.0.1:8000/login)" = 200
+          grep --ignore-case --quiet '^strict-transport-security: max-age=31536000' named.txt
+          test "$(answer /dev/null --header 'Host: other.example' http://127.0.0.1:8000/login)" = 400
+          # A form says where it comes from by its origin, which is https for the browser
+          # while the request arrives here over plain HTTP. The session then lives in a
+          # cookie that only TLS carries, under the name that goes with that.
+          test "$(named /dev/null --dump-header signed.txt \
+            --header 'Origin: https://dashboard.example' \
+            --data-urlencode "password=$phrase" http://127.0.0.1:8000/login)" = 303
+          grep --ignore-case --quiet '^set-cookie: __Host-tfa_session=.*; Secure' signed.txt
+          test "$(named /dev/null --header 'Origin: http://dashboard.example' \
+            --data-urlencode "password=$phrase" http://127.0.0.1:8000/login)" = 403
+          # Without a login the dashboard takes no name beyond this machine: it does not
+          # start, and says why.
+          started=0
+          docker compose run --rm --no-deps -T --env TFA_AUTH_MODE=none web \
+            timeout 20 tfa web 2> refused.txt || started=$?
+          cat refused.txt
+          test "$started" = 2
+          grep --quiet '^TFA_BASE_URL: without a login' refused.txt
           # The hash went to the dashboard and to no other role, and the key of NVD would go
           # to the worker alone.
           docker compose run --rm --no-deps -T web sh -c 'test -n "$TFA_PASSWORD_HASH"'

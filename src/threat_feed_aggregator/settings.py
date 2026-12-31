@@ -19,7 +19,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from threat_feed_aggregator import passwords
+from threat_feed_aggregator import base_url, passwords
 
 ENV_PREFIX = "TFA_"
 
@@ -64,6 +64,21 @@ def _checked_hash(value: object) -> object:
 PasswordHash = Annotated[passwords.Hash, BeforeValidator(_checked_hash)]
 
 
+def _read_base_url(value: object) -> object:
+    try:
+        # What is no text was written as JSON, which the environment is searched for before
+        # a value comes here: the parts of an address, perhaps, and no address.
+        return base_url.read(value if isinstance(value, str) else "")
+    except base_url.Rejected as refusal:
+        # The refusal says why and repeats nothing of the address.
+        raise PydanticCustomError("base_url", "{reason}", {"reason": str(refusal)}) from refusal
+
+
+# The address by which a browser reaches the dashboard, in the one form that a request is
+# compared with.
+BaseUrl = Annotated[base_url.BaseUrl, BeforeValidator(_read_base_url)]
+
+
 class SettingsError(Exception):
     """The environment holds a value that cannot be used. The message is safe to print."""
 
@@ -104,6 +119,10 @@ class Settings(BaseSettings):
     password_hash: Annotated[PasswordHash | None, Field(exclude=True, repr=False)] = None
     # The same hash in a file, read like the file of the NVD key.
     password_hash_file: Path | None = None
+    # Where a browser finds the dashboard when that is not this machine, such as
+    # https://tfa.example.net: behind a proxy or a tunnel the dashboard cannot tell. It then
+    # answers to that name as well. Without it, to the names of this machine alone.
+    base_url: BaseUrl | None = None
 
 
 def load_settings() -> Settings:
@@ -116,7 +135,7 @@ def load_settings() -> Settings:
         ]
         # from None: the original error holds the rejected values.
         raise SettingsError("\n".join(problems)) from None
-    return _with_hash_from_file(_with_key_from_file(settings))
+    return _private_or_guarded(_with_hash_from_file(_with_key_from_file(settings)))
 
 
 def _with_key_from_file(settings: Settings) -> Settings:
@@ -146,6 +165,19 @@ def _with_hash_from_file(settings: Settings) -> Settings:
     except passwords.Rejected as refusal:
         raise SettingsError(f"{name}: {refusal}") from None
     return settings.model_copy(update={"password_hash": known})
+
+
+def _private_or_guarded(settings: Settings) -> Settings:
+    """The settings, unless they give a dashboard without a login a name beyond this
+    machine: the name is what lets another machine ask, and nothing would stand in its way.
+    """
+    address = settings.base_url
+    if settings.auth_mode == "none" and address is not None and not address.local:
+        raise SettingsError(
+            f"{ENV_PREFIX}BASE_URL: without a login the dashboard answers to this machine "
+            f"alone. Set {ENV_PREFIX}AUTH_MODE=password, or leave {ENV_PREFIX}BASE_URL out"
+        )
+    return settings
 
 
 def _secret_in(path: Path, name: str, what: str) -> str:

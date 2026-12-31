@@ -1,7 +1,7 @@
 """The web role: the dashboard, and the only part that accepts requests.
 
-It is private. Until there is a login it is meant for the loopback interface only, and it
-answers only requests made for a loopback host name.
+It is private. It answers only requests made for a name of this machine or for the host of
+the base URL, and it is given a base URL beyond this machine only together with a login.
 
 Pages are rendered here from templates that escape everything. Nothing is inline and nothing
 is loaded from another site, so the content security policy can refuse all of that.
@@ -46,11 +46,13 @@ from threat_feed_aggregator.access import (
     LOGIN,
     LOGOUT,
     MAX_FORM_BYTES,
+    SECURE_COOKIE,
     Door,
     Refusal,
     password_in,
 )
 from threat_feed_aggregator.attempts import Attempts, TooSoon
+from threat_feed_aggregator.base_url import LOOPBACK_HOST, BaseUrl
 from threat_feed_aggregator.cve import is_id
 from threat_feed_aggregator.database import create_database_engine, is_busy
 from threat_feed_aggregator.filters import Filters, Refused, encode, is_tag
@@ -107,12 +109,13 @@ SECURITY_HEADERS = {
         "camera=(), geolocation=(), microphone=(), payment=(), usb=(), browsing-topics=()"
     ),
 }
+# What a browser is told where it reaches the dashboard with https: for a year, to ask this
+# host with TLS and in no other way. Not for the hosts under it, which are not the
+# dashboard's to speak for.
+KEEP_TO_TLS = "max-age=31536000"
 
 # The methods that only read. A request with any other is one that changes something.
 READS = frozenset({"GET", "HEAD"})
-
-# The names this machine has for itself, with an optional port.
-LOOPBACK_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?", re.IGNORECASE)
 
 # "Today" is the last 24 hours, not the calendar day: in the morning that is everything since
 # yesterday morning, wherever the reader is.
@@ -164,10 +167,11 @@ class Guard:
     """Wraps every request: refuses the ones for another host name and the ones that would
     change something for another site, and adds the headers.
 
-    The dashboard listens on the loopback interface, but a page on any site can make the
-    browser send a request there. It cannot read the answer, unless that site points its own
-    name at 127.0.0.1: then the browser takes the dashboard for a part of the site. Such a
-    request still carries the site's name in its Host header, so it is refused here.
+    A page on any site can make the browser send a request to the dashboard. It cannot read
+    the answer, unless that site points its own name at the address of the dashboard: then
+    the browser takes the dashboard for a part of the site. Such a request still carries
+    the site's name in its Host header, so it is refused here. The names that are answered
+    are those of this machine and, where there is a base URL, its host: `_is_served`.
 
     A request that is no plain read is answered only when the browser says that it comes
     from a page of the dashboard: `_from_own_page`.
@@ -181,10 +185,12 @@ class Guard:
         app: ASGIApp,
         door: Door | None = None,
         turn_away: Callable[[Request, Refusal], Response] | None = None,
+        base: BaseUrl | None = None,
     ) -> None:
         self.app = app
         self.door = door
         self.turn_away = turn_away
+        self.base = base
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -193,15 +199,19 @@ class Guard:
 
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
-                _add_headers(MutableHeaders(scope=message), scope["path"], message["status"])
+                _add_headers(
+                    MutableHeaders(scope=message), scope["path"], message["status"], self.base
+                )
             await send(message)
 
-        hosts = [value for name, value in scope["headers"] if name == b"host"]
-        if len(hosts) != 1 or not LOOPBACK_HOST.fullmatch(hosts[0].decode("latin-1")):
+        hosts = [value.decode("latin-1") for name, value in scope["headers"] if name == b"host"]
+        if len(hosts) != 1 or not _is_served(hosts[0], self.base):
             refusal = PlainTextResponse("This address is not served here.\n", status_code=400)
             await refusal(scope, receive, send_with_headers)
             return
-        if scope["method"] not in READS and not _from_own_page(scope["headers"], hosts[0]):
+        if scope["method"] not in READS and not _from_own_page(
+            scope["headers"], hosts[0], self.base
+        ):
             refusal = PlainTextResponse(
                 "This request did not come from a page of the dashboard.\n", status_code=403
             )
@@ -218,15 +228,27 @@ class Guard:
         await self.app(scope, receive, send_with_headers)
 
 
-def _from_own_page(headers: Iterable[tuple[bytes, bytes]], host: bytes) -> bool:
+def _is_served(host: str, base: BaseUrl | None) -> bool:
+    """Whether a request for that host name, as its Host header gives it, is one for the
+    dashboard: a name of this machine, by which the health check asks too, or the host of
+    the base URL.
+    """
+    if LOOPBACK_HOST.fullmatch(host):
+        return True
+    return base is not None and host.lower() in base.names
+
+
+def _from_own_page(headers: Iterable[tuple[bytes, bytes]], host: str, base: BaseUrl | None) -> bool:
     """Whether the browser says that a request comes from a page of this dashboard.
 
-    A page of another site can have the browser send a form here, and until there is a login
-    there is no session to tie a token to. But the browser says where a request comes from,
-    in headers that a page cannot write. `Sec-Fetch-Site` is sent by every browser of the
-    last years, and it decides where it is there. An older browser sends `Origin` with a
-    request that is no plain read, and that has to be the origin of the dashboard: plain
-    http, on the name that the request is for.
+    A page of another site can have the browser send a form here. But the browser says
+    where a request comes from, in headers that a page cannot write. `Sec-Fetch-Site` is
+    sent by every browser of the last years to an address with TLS or on its own machine,
+    and it decides where it is there. Otherwise a browser sends `Origin` with a request that
+    is no plain read, and that has to be the origin of the dashboard. Where there is a base
+    URL, that is its origin: behind a proxy that ends TLS a browser says https, and the
+    dashboard sees plain HTTP. For a request by a name of this machine it is also plain
+    http on that name.
 
     A request that says neither is refused as well. No program but a browser has a reason to
     change anything here.
@@ -234,13 +256,30 @@ def _from_own_page(headers: Iterable[tuple[bytes, bytes]], host: bytes) -> bool:
     site = [value for name, value in headers if name == b"sec-fetch-site"]
     if site:
         return site == [b"same-origin"]
-    origin = [value.lower() for name, value in headers if name == b"origin"]
-    return origin == [b"http://" + host.lower()]
+    origins = [value.decode("latin-1").lower() for name, value in headers if name == b"origin"]
+    if len(origins) != 1:
+        return False
+    if base is not None and origins[0] == base.origin:
+        return True
+    return bool(LOOPBACK_HOST.fullmatch(host)) and origins[0] == "http://" + host.lower()
 
 
-def _add_headers(headers: MutableHeaders, path: str, status: int) -> None:
+def _keeps_to_tls(base: BaseUrl | None) -> bool:
+    """Whether a browser is told to ask the host of the dashboard with TLS alone: where it
+    reaches the dashboard with https, and not by a name of this machine. A browser applies
+    that to every port of a host, and the names of this machine are those of every other
+    program on it.
+    """
+    return base is not None and base.secure and not base.local
+
+
+def _add_headers(headers: MutableHeaders, path: str, status: int, base: BaseUrl | None) -> None:
     for name, value in SECURITY_HEADERS.items():
         headers[name] = value
+    if _keeps_to_tls(base):
+        # On every answer: the dashboard cannot see whether TLS carried a request, and a
+        # browser takes this line only from an answer that TLS carried.
+        headers["Strict-Transport-Security"] = KEEP_TO_TLS
     if path.startswith("/static/") and status in (HTTPStatus.OK, HTTPStatus.NOT_MODIFIED):
         # Kept, but checked with the server on every use, so an upgrade shows at once.
         headers["Cache-Control"] = "no-cache"
@@ -703,12 +742,23 @@ def create_app(
     """
     # Without the write lock at the start of a transaction: a page never waits for the worker.
     engine = create_database_engine(settings, write_lock_at_begin=False)
+    base = settings.base_url
+    # Where a browser reaches the dashboard with https, the cookie of a session is one that
+    # only TLS carries, under the name that goes with that.
+    secure = base is not None and base.secure
     door: Door | None = None
     impatient: Engine | None = None
     if settings.auth_mode == "password":
         # A second engine, for the one write that is left out when the worker is busy.
         impatient = create_database_engine(settings, write_lock_at_begin=False, wait_for_lock=False)
-        door = Door(engine, impatient, settings.password_hash, clock, Attempts(timer))
+        door = Door(
+            engine,
+            impatient,
+            settings.password_hash,
+            clock,
+            Attempts(timer),
+            SECURE_COOKIE if secure else COOKIE,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -763,7 +813,7 @@ def create_app(
             request, "signed_out.html", {"view": None}, status_code=HTTPStatus.UNAUTHORIZED
         )
 
-    app.add_middleware(Guard, door=door, turn_away=turn_away)
+    app.add_middleware(Guard, door=door, turn_away=turn_away, base=base)
 
     @app.get("/")
     def today(request: Request) -> Response:
@@ -1028,11 +1078,14 @@ def create_app(
         log.info("signed in", **who)
         response = RedirectResponse("/", status_code=HTTPStatus.SEE_OTHER)
         response.set_cookie(
-            COOKIE,
+            door.cookie,
             session_id,
             # Kept for as long as a session can live, so closing the browser ends nothing.
             max_age=int(MAX_AGE.total_seconds()),
+            # For every path and for no domain: the cookie of this host alone.
             path="/",
+            # Sent with TLS only, where a browser reaches the dashboard with it.
+            secure=secure,
             # Out of reach of a script, and never sent with a request that another site
             # started.
             httponly=True,
@@ -1048,7 +1101,11 @@ def create_app(
             door.sign_out(request.scope["headers"])
         log.info("signed out")
         response = RedirectResponse(LOGIN, status_code=HTTPStatus.SEE_OTHER)
-        response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
+        # As it was set: a browser takes no line for a cookie of the secure name that is
+        # not marked secure, and the cookie would stay.
+        response.delete_cookie(
+            door.cookie, path="/", secure=secure, httponly=True, samesite="strict"
+        )
         return response
 
     @app.get("/health")
@@ -1079,7 +1136,7 @@ def create_app(
             request, 500, "Something went wrong", "The error has been logged. Try again later."
         )
         # This answer is sent from outside the Guard, so it gets its headers here.
-        _add_headers(response.headers, request.url.path, 500)
+        _add_headers(response.headers, request.url.path, 500, base)
         return response
 
     return app
@@ -1120,7 +1177,9 @@ def run(settings: Settings) -> None:
         # The pages say the same, to whoever opens one. This is for whoever reads the log.
         log.warning("no password is set: the dashboard is locked until one is")
     else:
-        log.info("web starts", login=settings.auth_mode)
+        # The base URL as it was understood, which is what a request is compared with.
+        where = {"base_url": settings.base_url.origin} if settings.base_url else {}
+        log.info("web starts", login=settings.auth_mode, **where)
     uvicorn.run(
         create_app(settings),
         host=settings.web_host,
