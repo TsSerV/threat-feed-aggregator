@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,10 +25,11 @@ import pytest
 import structlog
 import uvicorn
 from fastapi import FastAPI
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
+from starlette.types import Receive, Scope, Send
 
-from threat_feed_aggregator import database, epss, nvd, web
+from threat_feed_aggregator import access, database, epss, nvd, web
 from threat_feed_aggregator.database import create_database_engine, migrate
 from threat_feed_aggregator.kev import KnownExploited
 from threat_feed_aggregator.logs import configure_logging
@@ -85,9 +88,17 @@ class Browser:
     Straight into the application, without a server or a socket in between.
     """
 
-    def __init__(self, app: FastAPI, *, show_errors_as_pages: bool = False) -> None:
+    def __init__(
+        self,
+        app: FastAPI,
+        *,
+        show_errors_as_pages: bool = False,
+        address: str | None = "127.0.0.1",
+    ) -> None:
         self.app = app
         self.show_errors_as_pages = show_errors_as_pages
+        # Where its requests come from, or None for a server that cannot tell.
+        self.address = address
         # The cookies that the dashboard set, kept and sent back as a browser does.
         self.cookies: dict[str, str] = {}
 
@@ -120,9 +131,14 @@ class Browser:
         if kind is not None:
             headers["content-type"] = kind
 
+        async def nameless(scope: Scope, receive: Receive, send: Send) -> None:
+            await self.app({**scope, "client": None}, receive, send)
+
         async def send() -> httpx.Response:
             transport = httpx.ASGITransport(
-                app=self.app, raise_app_exceptions=not self.show_errors_as_pages
+                app=self.app if self.address is not None else nameless,
+                raise_app_exceptions=not self.show_errors_as_pages,
+                client=(self.address or "", 50000),
             )
             # The address a browser on this machine uses. Any other host name is refused.
             async with httpx.AsyncClient(
@@ -4279,18 +4295,35 @@ def clock() -> Clock:
     return Clock()
 
 
-def guarded_app(clock: Clock) -> FastAPI:
-    settings = load_settings()
-    migrate(settings)
-    return web.create_app(settings, clock=clock)
+class Timer:
+    """A timer that a test sets, in seconds: what the limits on attempts go by."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 @pytest.fixture
-def guarded(known: str, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
+def timer() -> Timer:
+    return Timer()
+
+
+def guarded_app(clock: Clock, timer: Timer | None = None) -> FastAPI:
+    settings = load_settings()
+    migrate(settings)
+    return web.create_app(settings, clock=clock, timer=timer or Timer())
+
+
+@pytest.fixture
+def guarded(
+    known: str, clock: Clock, timer: Timer, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[FastAPI]:
     """The dashboard with its login on and a password set."""
     monkeypatch.setenv("TFA_AUTH_MODE", "password")
     monkeypatch.setenv("TFA_PASSWORD_HASH", known)
-    app = guarded_app(clock)
+    app = guarded_app(clock, timer)
     yield app
     web.close(app)
 
@@ -4932,3 +4965,297 @@ def test_the_log_says_that_someone_signed_in_and_never_with_what(
     said = repr(logs) + caplog.text
     for secret in ("hunter2", PHRASE, held, "argon2"):
         assert secret not in said
+
+
+# How often a password may be tried
+
+NOT_IT = "not the phrase at all"
+AWAY = "203.0.113.5"
+
+
+def fail(browser: Browser, timer: Timer, times: int) -> None:
+    """Try wrong passwords, each as soon as it is taken."""
+    for _ in range(times):
+        while (answer := sign_in(browser, NOT_IT)).status_code == 429:
+            timer.now += int(answer.headers["retry-after"])
+        assert answer.status_code == 401
+
+
+def test_five_wrong_passwords_are_answered_and_the_next_attempt_is_told_to_wait(
+    visitor: Browser,
+) -> None:
+    for _ in range(5):
+        assert sign_in(visitor, NOT_IT).status_code == 401
+
+    answer = sign_in(visitor, NOT_IT)
+
+    assert answer.status_code == 429
+    assert answer.headers["retry-after"] == "1"
+    assert (
+        '<p class="notice" role="alert">Too many attempts to sign in. Try again in 1 second.</p>'
+    ) in answer.text
+    assert "That is not the password." not in answer.text
+    # The form again, for when the wait is over, without what was typed.
+    assert '<form class="login" method="post" action="/login">' in answer.text
+    assert 'value="' not in answer.text
+    assert "set-cookie" not in answer.headers
+    for name, value in SECURITY_HEADERS.items():
+        assert answer.headers[name] == value
+    assert answer.headers["cache-control"] == "no-store"
+
+
+def test_the_right_password_waits_as_well_and_is_taken_when_the_wait_is_over(
+    guarded: FastAPI, visitor: Browser, timer: Timer
+) -> None:
+    fail(visitor, timer, 5)
+
+    assert sign_in(visitor).status_code == 429
+    assert sessions_of(guarded) == []
+    assert visitor.cookies == {}
+
+    timer.now += 1
+    answer = sign_in(visitor)
+
+    assert answer.status_code == 303
+    assert "retry-after" not in answer.headers
+    assert visitor.get("/").status_code == 200
+
+
+def test_an_answer_that_is_no_refusal_names_no_wait(visitor: Browser) -> None:
+    assert "retry-after" not in visitor.get("/login").headers
+    assert "retry-after" not in sign_in(visitor, NOT_IT).headers
+
+
+@pytest.mark.parametrize(
+    ("failures", "passed", "seconds", "said"),
+    [
+        (5, 0, "1", "1 second"),
+        (7, 0, "4", "4 seconds"),
+        (10, 0, "32", "32 seconds"),
+        (11, 0, "64", "2 minutes"),
+        (11, 3.5, "61", "2 minutes"),
+        (11, 4, "60", "1 minute"),
+        (11, 5, "59", "59 seconds"),
+        (15, 0, "900", "15 minutes"),
+    ],
+)
+def test_the_wait_is_said_in_seconds_and_from_a_minute_on_in_minutes(
+    visitor: Browser, timer: Timer, failures: int, passed: float, seconds: str, said: str
+) -> None:
+    fail(visitor, timer, failures)
+    timer.now += passed
+
+    answer = sign_in(visitor, NOT_IT)
+
+    assert answer.status_code == 429
+    assert answer.headers["retry-after"] == seconds
+    assert f"Too many attempts to sign in. Try again in {said}.</p>" in answer.text
+
+
+def test_another_address_does_not_wait_with_the_one_that_failed(
+    guarded: FastAPI, visitor: Browser, timer: Timer
+) -> None:
+    fail(visitor, timer, 7)
+    elsewhere = Browser(guarded, address=AWAY)
+
+    assert sign_in(elsewhere, NOT_IT).status_code == 401
+    assert sign_in(elsewhere).status_code == 303
+    assert sign_in(visitor).status_code == 429
+
+
+def test_without_an_address_an_attempt_counts_for_everyone_alone(
+    guarded: FastAPI, timer: Timer
+) -> None:
+    nameless = Browser(guarded, address=None)
+
+    for _ in range(20):
+        assert sign_in(nameless, NOT_IT).status_code == 401
+
+    assert sign_in(nameless).status_code == 429
+    assert sign_in(Browser(guarded, address=AWAY)).status_code == 429
+    timer.now += 1
+    assert sign_in(nameless).status_code == 303
+
+
+def test_who_is_signed_in_stays_so_while_the_address_waits(
+    guarded: FastAPI, reader: Browser, timer: Timer
+) -> None:
+    add_items(guarded, entry("a"))
+    item = item_id("https://news.example/a")
+    visitor = Browser(guarded)
+    fail(visitor, timer, 9)
+
+    assert sign_in(visitor).status_code == 429
+    # A wait is for signing in, and for nothing else.
+    assert reader.get("/").status_code == 200
+    assert reader.post(f"/items/{item}/read").status_code == 303
+    assert visitor.get("/login").status_code == 200
+    assert visitor.get("/health").status_code == 200
+
+
+def test_a_restart_forgets_the_wrong_passwords(
+    guarded: FastAPI, visitor: Browser, clock: Clock, timer: Timer
+) -> None:
+    fail(visitor, timer, 9)
+    assert sign_in(visitor).status_code == 429
+
+    started_again = guarded_app(clock, timer)
+    try:
+        assert sign_in(Browser(started_again)).status_code == 303
+    finally:
+        web.close(started_again)
+
+
+def test_a_wrong_password_asks_the_database_nothing(
+    guarded: FastAPI, visitor: Browser, timer: Timer
+) -> None:
+    asked: list[str] = []
+
+    def note(_connection: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        asked.append(statement)
+
+    for engine in (guarded.state.engine, guarded.state.impatient):
+        event.listen(engine, "before_cursor_execute", note)
+
+    fail(visitor, timer, 5)
+    assert sign_in(visitor).status_code == 429
+
+    assert asked == []
+    assert sessions_of(guarded) == []
+    # The right password is the first to write.
+    asked.clear()
+    timer.now += 1
+    assert sign_in(visitor).status_code == 303
+    assert any(statement.startswith("INSERT INTO sessions") for statement in asked)
+
+
+def test_a_form_that_is_refused_is_no_attempt(visitor: Browser) -> None:
+    kind = "application/x-www-form-urlencoded"
+
+    for _ in range(6):
+        assert visitor.post("/login", body=b"passwd=wrong", kind=kind).status_code == 400
+        assert visitor.post("/login", body=b"password=wrong", kind="text/plain").status_code == 415
+        assert visitor.post("/login", body=b"a" * 20_000, kind=kind).status_code == 413
+
+    assert sign_in(visitor).status_code == 303
+
+
+def test_another_site_cannot_make_the_reader_wait(visitor: Browser) -> None:
+    # Its requests are refused before a password is looked at, so they count as nothing.
+    for _ in range(6):
+        answer = visitor.post(
+            "/login", says={"sec-fetch-site": "cross-site"}, form={"password": NOT_IT}
+        )
+        assert answer.status_code == 403
+
+    assert sign_in(visitor).status_code == 303
+
+
+def test_attempts_at_once_are_verified_one_after_another_and_a_sixth_is_refused(
+    guarded: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    go = threading.Event()
+    lock = threading.Lock()
+    seen = {"came": 0, "inside": 0, "most": 0}
+
+    def slow(_known: object, _password: str) -> bool:
+        with lock:
+            seen["inside"] += 1
+            seen["most"] = max(seen["most"], seen["inside"])
+        go.wait(5)
+        with lock:
+            seen["inside"] -= 1
+        return False
+
+    sign_in_for_real = access.Door.sign_in
+
+    def counted(door: access.Door, password: str, client: str | None) -> str | None:
+        with lock:
+            seen["came"] += 1
+        return sign_in_for_real(door, password, client)
+
+    monkeypatch.setattr(access, "matches", slow)
+    monkeypatch.setattr(access.Door, "sign_in", counted)
+
+    async def burst() -> tuple[httpx.Response, list[httpx.Response]]:
+        transport = httpx.ASGITransport(app=guarded)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8000"
+        ) as client:
+
+            async def attempt() -> httpx.Response:
+                return await client.post(
+                    "/login",
+                    headers={
+                        "sec-fetch-site": "same-origin",
+                        "content-type": "application/x-www-form-urlencoded",
+                    },
+                    content=b"password=not+the+phrase+at+all",
+                )
+
+            try:
+                line = [asyncio.create_task(attempt()) for _ in range(5)]
+                # Until one is being verified and the other four stand behind it.
+                async with asyncio.timeout(5):
+                    while seen["came"] < 5:
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                late = await asyncio.wait_for(attempt(), 2)
+            finally:
+                go.set()
+            return late, await asyncio.gather(*line)
+
+    late, line = asyncio.run(burst())
+
+    # Answered at once, while the others were still in the line.
+    assert late.status_code == 429
+    assert late.headers["retry-after"] == "1"
+    assert "Too many attempts to sign in. Try again in 1 second." in late.text
+    assert [answer.status_code for answer in line] == [401] * 5
+    assert seen["most"] == 1
+
+
+def test_the_limits_go_by_a_clock_that_no_one_can_set() -> None:
+    # The clock of the day can be set back, and a wait would then last as long as it was
+    # set back.
+    assert inspect.signature(web.create_app).parameters["timer"].default is time.monotonic
+
+
+def test_the_log_names_the_address_of_an_attempt_and_never_what_was_typed(
+    guarded: FastAPI, timer: Timer, caplog: pytest.LogCaptureFixture
+) -> None:
+    visitor = Browser(guarded, address=AWAY)
+
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(5):
+            sign_in(visitor, "hunter2-is-wrong")
+        refused = sign_in(visitor, "hunter2-was-refused")
+        timer.now += 1
+        sign_in(visitor)
+
+    assert refused.status_code == 429
+    # A line for every password that was verified, and none for an attempt that was not:
+    # whoever keeps asking does not fill the log.
+    assert logs == [
+        *[{"event": "sign-in failed", "log_level": "warning", "client": AWAY}] * 5,
+        {"event": "signed in", "log_level": "info", "client": AWAY},
+    ]
+    said = repr(logs) + caplog.text
+    for secret in ("hunter2", PHRASE, visitor.cookies[SESSION], "argon2"):
+        assert secret not in said
+
+
+@pytest.mark.parametrize("address", [None, ""])
+def test_the_log_names_no_address_where_none_is_known(
+    guarded: FastAPI, address: str | None
+) -> None:
+    nameless = Browser(guarded, address=address)
+
+    with structlog.testing.capture_logs() as logs:
+        sign_in(nameless, NOT_IT)
+        sign_in(nameless)
+
+    assert logs == [
+        {"event": "sign-in failed", "log_level": "warning"},
+        {"event": "signed in", "log_level": "info"},
+    ]
