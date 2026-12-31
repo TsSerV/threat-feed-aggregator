@@ -79,12 +79,15 @@ services:
       retries: 3
       start_period: 30s
       start_interval: 2s
-    # How the dashboard is guarded, the hash of its password, and the address by which a
-    # browser reaches it: for this role alone.
+    # How the dashboard is guarded, the hash of its password, the address by which a
+    # browser reaches it, and what is believed of a proxy in front: for this role alone.
     environment:
       <<: *settings
       TFA_AUTH_MODE: ${TFA_AUTH_MODE:-}
       TFA_BASE_URL: ${TFA_BASE_URL:-}
+      TFA_TRUSTED_PROXIES: ${TFA_TRUSTED_PROXIES:-}
+      TFA_PROXY_USER_HEADER: ${TFA_PROXY_USER_HEADER:-}
+      TFA_PROXY_USERS: ${TFA_PROXY_USERS:-}
       TFA_PASSWORD_HASH: ${TFA_PASSWORD_HASH:-}
       TFA_PASSWORD_HASH_FILE: ${TFA_PASSWORD_HASH_FILE:-}
     ports:

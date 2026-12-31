@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Not let in{% endblock %}
+{% block main %}
+<h1>You are not let in</h1>
+{% if why == "not the proxy" %}
+<p>The dashboard is reached through the proxy in front of it, and this request did not come from there.</p>
+<p>If it did, the address of the proxy is missing from <code>TFA_TRUSTED_PROXIES</code>. With <code>TFA_LOG_LEVEL=debug</code> the log of the dashboard names the address that a refused request came from.</p>
+{% elif name %}
+<p>The proxy in front of the dashboard names you as <code>{{ name }}</code>, and that is not a name the dashboard lets in.</p>
+<p>The names that are let in stand in <code>TFA_PROXY_USERS</code>, as the proxy writes them.</p>
+{% else %}
+<p>The proxy in front of the dashboard did not say who you are.</p>
+<p>It says so in the header that <code>TFA_PROXY_USER_HEADER</code> names, once and as one word.</p>
+{% endif %}
+{% endblock %}

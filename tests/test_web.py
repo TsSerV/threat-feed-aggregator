@@ -95,9 +95,12 @@ class Browser:
         show_errors_as_pages: bool = False,
         address: str | None = "127.0.0.1",
         host: str | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.app = app
         self.show_errors_as_pages = show_errors_as_pages
+        # What every request of it carries, as a proxy in front adds it.
+        self.headers = headers or {}
         # The name it asks the dashboard by, where that is not the address of this machine.
         self.host = host
         # Where its requests come from, or None for a server that cannot tell.
@@ -124,7 +127,7 @@ class Browser:
         """
         if says is None:
             says = {} if method in ("GET", "HEAD") else {"sec-fetch-site": "same-origin"}
-        headers = {**says, **(sends or {})}
+        headers = {**self.headers, **says, **(sends or {})}
         asked_by = host if host is not None else self.host
         if asked_by is not None:
             headers["host"] = asked_by
@@ -3235,6 +3238,40 @@ def test_the_server_says_at_its_start_which_address_it_takes_for_its_own(
     }
 
 
+@pytest.mark.parametrize(
+    ("mode", "said"),
+    [
+        # How many addresses and names, and not which: the names are those of people.
+        ("proxy", {"login": "proxy", "trusted_proxies": 2, "users": 3}),
+        ("password", {"login": "password", "trusted_proxies": 2}),
+        # Without a login nothing of a proxy is read.
+        ("none", {"login": "none"}),
+    ],
+)
+def test_the_server_says_at_its_start_how_much_it_was_told_of_a_proxy(
+    mode: str, said: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", mode)
+    monkeypatch.setenv("TFA_PASSWORD_HASH", hash_password("correct horse battery staple").text)
+    monkeypatch.setenv("TFA_TRUSTED_PROXIES", "172.18.0.5, 10.0.0.0/8")
+    monkeypatch.setenv("TFA_PROXY_USER_HEADER", "Remote-User")
+    monkeypatch.setenv("TFA_PROXY_USERS", "alice@example.com, bob@example.com, carol")
+    settings = load_settings()
+    migrate(settings)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_options: web.close(app))
+    handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        with structlog.testing.capture_logs() as logs:
+            web.run(settings)
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+    assert logs[0] == {"event": "web starts", "log_level": "info", **said}
+    for private in ("alice", "bob", "carol", "172.18.0.5", "remote-user"):
+        assert private not in repr(logs).lower()
+
+
 # The real process
 
 
@@ -5833,3 +5870,444 @@ def test_without_https_or_on_this_machine_no_answer_speaks_of_tls(
     assert [answer.status_code for answer in answers] == [303, 303, 200, 400]
     for answer in answers:
         assert "strict-transport-security" not in answer.headers
+
+
+# The proxy mode
+
+PROXY = "172.18.0.5"
+ALICE = "alice@example.com"
+STRANGER = "203.0.113.50"
+NOT_LET_IN = "<title>Not let in - Threat Feed Aggregator</title>"
+
+
+@pytest.fixture
+def behind(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
+    """The dashboard behind a proxy that has asked who the reader is: the proxy at one
+    address, one reader that is let in.
+    """
+    monkeypatch.setenv("TFA_AUTH_MODE", "proxy")
+    monkeypatch.setenv("TFA_TRUSTED_PROXIES", PROXY)
+    monkeypatch.setenv("TFA_PROXY_USER_HEADER", "Remote-User")
+    monkeypatch.setenv("TFA_PROXY_USERS", ALICE)
+    app = guarded_app(clock)
+    yield app
+    web.close(app)
+
+
+def through(app: FastAPI, name: str | None = ALICE, **options: Any) -> Browser:
+    """A browser whose requests come through the proxy, which names its reader."""
+    headers = {} if name is None else {"remote-user": name}
+    return Browser(app, address=PROXY, headers=headers, **options)
+
+
+BUTTONS = ("/items/{item}/read", "/items/{item}/bookmark", "/today/read?at=1&last=1")
+
+
+def assert_refused(answer: httpx.Response, *said: str) -> None:
+    assert answer.status_code == 403
+    assert NOT_LET_IN in answer.text
+    assert "<h1>You are not let in</h1>" in answer.text
+    for sentence in said:
+        assert sentence in answer.text
+    # No way further in, and nothing of what is stored.
+    assert 'aria-label="Views"' not in answer.text
+    assert "<form" not in answer.text
+    assert "A story that is stored" not in answer.text
+    for name, value in SECURITY_HEADERS.items():
+        assert answer.headers[name] == value
+    assert answer.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in answer.headers
+    assert "location" not in answer.headers
+
+
+@pytest.mark.parametrize("path", PAGES)
+def test_a_reader_that_the_proxy_names_reads_every_page(behind: FastAPI, path: str) -> None:
+    add_items(behind, entry("a", title="A story that is stored", cves=("CVE-2026-1000",)))
+
+    answer = through(behind).get(path)
+
+    assert answer.status_code == 200
+    assert 'aria-label="Views"' in answer.text
+    # Signing out is the proxy's: there is no session here to end.
+    assert "Sign out" not in answer.text
+    assert "set-cookie" not in answer.headers
+    assert sessions_of(behind) == []
+
+
+def test_a_reader_that_the_proxy_names_presses_every_button(behind: FastAPI) -> None:
+    add_items(behind, entry("a"))
+    item = item_id("https://news.example/a")
+    reader = through(behind)
+
+    assert reader.post(f"/items/{item}/read").status_code == 303
+    assert reader.post(f"/items/{item}/bookmark").status_code == 303
+
+    with behind.state.engine.connect() as connection:
+        state = load_states(connection, [item])[item]
+    assert (state.read, state.bookmarked) == (True, True)
+
+
+@pytest.mark.parametrize("path", [*PAGES, *ELSEWHERE, "/login"])
+@pytest.mark.parametrize("address", ["127.0.0.1", STRANGER, "172.18.0.6", None])
+def test_a_request_that_does_not_come_from_the_proxy_is_refused_whatever_it_says(
+    behind: FastAPI, path: str, address: str | None
+) -> None:
+    add_items(behind, entry("a", title="A story that is stored", cves=("CVE-2026-1000",)))
+    # The name of the reader that is let in, as anyone who reaches the port can write it,
+    # and the address of the proxy where a proxy would write that of a client.
+    forged = {"remote-user": ALICE, "x-forwarded-for": PROXY}
+
+    answer = Browser(behind, address=address, headers=forged).get(path)
+
+    assert_refused(
+        answer,
+        "<p>The dashboard is reached through the proxy in front of it, and this request "
+        "did not come from there.</p>",
+        "<code>TFA_TRUSTED_PROXIES</code>",
+    )
+    # Nothing is said of the name that was sent.
+    assert ALICE not in answer.text
+
+
+def test_a_button_does_nothing_for_a_request_that_does_not_come_from_the_proxy(
+    behind: FastAPI,
+) -> None:
+    add_items(behind, entry("a"))
+    item = item_id("https://news.example/a")
+    stranger = Browser(behind, address=STRANGER, headers={"remote-user": ALICE})
+
+    for button in (*BUTTONS, "/logout", "/login", "/no-such-page"):
+        # A page and no redirect: the script takes a redirect as the sign of a change.
+        assert_refused(stranger.post(button.format(item=item)))
+
+    with behind.state.engine.connect() as connection:
+        assert load_states(connection, [item]) == {}
+
+
+@pytest.mark.parametrize(
+    "sends",
+    [
+        {},
+        {"remote-user": ""},
+        {"remote-user": "alice@example.com, mallory"},
+        {"remote-user": "alice@example.com mallory"},
+        # Another header that names a reader says nothing.
+        {"x-forwarded-user": ALICE},
+        {"x-remote-user": ALICE},
+    ],
+)
+def test_a_request_of_the_proxy_that_names_no_reader_is_refused(
+    behind: FastAPI, sends: dict[str, str]
+) -> None:
+    add_items(behind, entry("a", title="A story that is stored"))
+    browser = Browser(behind, address=PROXY, headers=sends)
+
+    for answer in (browser.get("/"), browser.get("/feed"), browser.post("/today/read?at=1&last=1")):
+        assert_refused(
+            answer,
+            "<p>The proxy in front of the dashboard did not say who you are.</p>",
+            "<code>TFA_PROXY_USER_HEADER</code>",
+        )
+
+
+def test_a_name_that_comes_twice_is_no_name(behind: FastAPI) -> None:
+    # The line of the proxy and one that came with the request: which is whose cannot be
+    # told.
+    twice = [
+        (b"host", b"127.0.0.1:8000"),
+        (b"remote-user", ALICE.encode()),
+        (b"remote-user", ALICE.encode()),
+    ]
+    once = twice[:2]
+
+    def status(headers: list[tuple[bytes, bytes]]) -> object:
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "headers": headers,
+            "client": (PROXY, 50000),
+            "server": ("127.0.0.1", 8000),
+        }
+        asyncio.run(behind(scope, receive, send))  # type: ignore[arg-type]
+        return sent[0]["status"]
+
+    assert status(once) == 200
+    assert status(twice) == 403
+
+
+@pytest.mark.parametrize("name", ["mallory", "bob@example.com", "ALICE@EXAMPLE.COM", "alice"])
+def test_a_reader_that_is_not_on_the_list_is_told_the_name_the_proxy_gave(
+    behind: FastAPI, name: str
+) -> None:
+    add_items(behind, entry("a", title="A story that is stored"))
+    browser = through(behind, name)
+
+    for answer in (browser.get("/"), browser.post("/today/read?at=1&last=1")):
+        assert_refused(
+            answer,
+            f"<p>The proxy in front of the dashboard names you as <code>{name}</code>, and "
+            "that is not a name the dashboard lets in.</p>",
+            "<code>TFA_PROXY_USERS</code>",
+        )
+
+
+def test_the_name_that_the_proxy_gave_is_shown_as_text(behind: FastAPI) -> None:
+    answer = through(behind, '<script>alert(1)</script>&"x').get("/")
+
+    assert_refused(answer)
+    assert "<code>&lt;script&gt;alert(1)&lt;/script&gt;&amp;&#34;x</code>" in answer.text
+    assert "<script>alert" not in answer.text
+
+
+@pytest.mark.parametrize("path", ["/health", "/static/app.css", "/static/app.js"])
+@pytest.mark.parametrize("address", ["127.0.0.1", STRANGER, PROXY])
+def test_in_the_proxy_mode_what_is_no_secret_is_open(
+    behind: FastAPI, path: str, address: str
+) -> None:
+    # The health check of the container asks from inside it, without a proxy.
+    assert Browser(behind, address=address).get(path).status_code == 200
+
+
+def test_in_the_proxy_mode_there_is_no_page_to_sign_in_on_and_no_session(behind: FastAPI) -> None:
+    reader = through(behind)
+
+    assert reader.get("/login").status_code == 404
+    assert reader.post("/login", form={"password": PHRASE}).status_code == 404
+    assert reader.post("/logout").status_code == 404
+    assert reader.cookies == {}
+    assert sessions_of(behind) == []
+
+
+def test_a_session_cookie_opens_nothing_in_the_proxy_mode(
+    behind: FastAPI, known: str, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session from when the dashboard had its own login, on the same database.
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", known)
+    before = guarded_app(clock)
+    try:
+        signed_in = Browser(before)
+        assert sign_in(signed_in).status_code == 303
+        held = signed_in.cookies[SESSION]
+    finally:
+        web.close(before)
+
+    stranger = Browser(behind, address=STRANGER)
+    stranger.cookies[SESSION] = held
+
+    assert_refused(stranger.get("/"))
+
+
+def test_in_the_proxy_mode_a_change_still_has_to_come_from_a_page_of_the_dashboard(
+    behind: FastAPI,
+) -> None:
+    add_items(behind, entry("a"))
+    item = item_id("https://news.example/a")
+    reader = through(behind)
+
+    for says in ({"sec-fetch-site": "cross-site"}, {"sec-fetch-site": "same-site"}, {}):
+        answer = reader.post(f"/items/{item}/read", says=says)
+
+        assert answer.status_code == 403
+        assert answer.text == "This request did not come from a page of the dashboard.\n"
+    with behind.state.engine.connect() as connection:
+        assert load_states(connection, [item]) == {}
+
+
+def test_in_the_proxy_mode_the_host_is_still_checked_first(behind: FastAPI) -> None:
+    answer = through(behind).get("/", host="attacker.example")
+
+    assert answer.status_code == 400
+    assert answer.text == "This address is not served here.\n"
+
+
+def test_a_refusal_is_in_the_log_only_for_who_asks_for_every_line(behind: FastAPI) -> None:
+    with structlog.testing.capture_logs() as logs:
+        Browser(behind, address=STRANGER, headers={"remote-user": ALICE}).get("/feed?q=hunter2")
+        through(behind, None).get("/")
+        through(behind, "mallory").get("/")
+        through(behind).get("/")
+        Browser(behind, address=STRANGER).get("/health")
+
+    # At the level that is off unless the operator asks: whoever keeps asking does not
+    # fill the log. The address is the one to add to the list, where it is the proxy's.
+    assert logs == [
+        {
+            "event": "request refused",
+            "log_level": "debug",
+            "reason": "not the proxy",
+            "peer": STRANGER,
+        },
+        {"event": "request refused", "log_level": "debug", "reason": "unnamed", "peer": PROXY},
+        {"event": "request refused", "log_level": "debug", "reason": "not let in", "peer": PROXY},
+    ]
+    # Neither what was asked for nor the name that was given.
+    for private in ("hunter2", "mallory", "alice", "/feed"):
+        assert private not in repr(logs)
+
+
+def test_a_refusal_without_a_peer_names_none_in_the_log(behind: FastAPI) -> None:
+    with structlog.testing.capture_logs() as logs:
+        Browser(behind, address=None).get("/")
+
+    assert logs == [{"event": "request refused", "log_level": "debug", "reason": "not the proxy"}]
+
+
+@pytest.mark.parametrize("mode", ["password", "none"])
+def test_in_the_other_modes_the_header_of_the_proxy_is_not_read(
+    mode: str, known: str, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", mode)
+    monkeypatch.setenv("TFA_PASSWORD_HASH", known)
+    monkeypatch.setenv("TFA_TRUSTED_PROXIES", PROXY)
+    monkeypatch.setenv("TFA_PROXY_USER_HEADER", "Remote-User")
+    monkeypatch.setenv("TFA_PROXY_USERS", ALICE)
+    app = guarded_app(clock)
+    try:
+        named = through(app)
+        nameless = through(app, None)
+
+        # The same answer with the name and without it: the login, or the open dashboard.
+        expected = 303 if mode == "password" else 200
+        assert named.get("/").status_code == expected
+        assert nameless.get("/").status_code == expected
+        assert "Not let in" not in nameless.get("/").text
+    finally:
+        web.close(app)
+
+
+# The address of an attempt to sign in behind a proxy
+
+
+@pytest.fixture
+def fronted(
+    known: str, clock: Clock, timer: Timer, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[FastAPI]:
+    """The dashboard with its own login behind a reverse proxy at one address."""
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", known)
+    monkeypatch.setenv("TFA_TRUSTED_PROXIES", PROXY)
+    app = guarded_app(clock, timer)
+    yield app
+    web.close(app)
+
+
+def client_at(app: FastAPI, forwarded_for: str | None) -> Browser:
+    """A browser behind the proxy, which says where its requests come from."""
+    headers = {} if forwarded_for is None else {"x-forwarded-for": forwarded_for}
+    return Browser(app, address=PROXY, headers=headers)
+
+
+def test_behind_a_proxy_the_wrong_passwords_of_each_client_are_counted_apart(
+    fronted: FastAPI,
+) -> None:
+    one, other = client_at(fronted, "203.0.113.7"), client_at(fronted, "198.51.100.9")
+
+    for _ in range(5):
+        assert sign_in(one, NOT_IT).status_code == 401
+    assert sign_in(one, NOT_IT).status_code == 429
+
+    # The other client comes from the same proxy, and does not wait with the first.
+    assert sign_in(other, NOT_IT).status_code == 401
+    assert sign_in(other).status_code == 303
+
+
+def test_what_a_client_wrote_before_the_address_of_the_proxy_counts_for_nothing(
+    fronted: FastAPI,
+) -> None:
+    # A new address in front with every attempt: the proxy adds the real one behind it.
+    for attempt in range(5):
+        client = client_at(fronted, f"198.51.100.{attempt}, 203.0.113.7")
+        assert sign_in(client, NOT_IT).status_code == 401
+
+    assert sign_in(client_at(fronted, "198.51.100.99, 203.0.113.7"), NOT_IT).status_code == 429
+
+
+@pytest.mark.parametrize("trusted", [PROXY, None])
+def test_a_peer_that_is_no_proxy_cannot_say_where_it_comes_from(
+    trusted: str | None,
+    known: str,
+    clock: Clock,
+    timer: Timer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With a proxy named and with none: the header of anyone else is not read, or a new
+    # address with every attempt would get around the wait.
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    monkeypatch.setenv("TFA_PASSWORD_HASH", known)
+    if trusted is not None:
+        monkeypatch.setenv("TFA_TRUSTED_PROXIES", trusted)
+    app = guarded_app(clock, timer)
+    try:
+        for attempt in range(5):
+            forged = {"x-forwarded-for": f"198.51.100.{attempt}"}
+            stranger = Browser(app, address=STRANGER, headers=forged)
+            assert sign_in(stranger, NOT_IT).status_code == 401
+
+        forged = {"x-forwarded-for": "198.51.100.99"}
+        assert sign_in(Browser(app, address=STRANGER, headers=forged), NOT_IT).status_code == 429
+    finally:
+        web.close(app)
+
+
+def test_behind_a_proxy_the_log_names_the_address_of_the_client(fronted: FastAPI) -> None:
+    client = client_at(fronted, "198.51.100.1, 2001:DB8::7")
+
+    with structlog.testing.capture_logs() as logs:
+        sign_in(client, NOT_IT)
+        sign_in(client)
+
+    # The address as the proxy gave it, read as an address and written in one form.
+    assert logs == [
+        {"event": "sign-in failed", "log_level": "warning", "client": "2001:db8::7"},
+        {"event": "signed in", "log_level": "info", "client": "2001:db8::7"},
+    ]
+
+
+@pytest.mark.parametrize("forwarded_for", ["unknown", "203.0.113.7:50000", "<script>", ""])
+def test_where_the_proxy_names_no_address_the_log_names_none(
+    fronted: FastAPI, forwarded_for: str
+) -> None:
+    client = client_at(fronted, forwarded_for)
+
+    with structlog.testing.capture_logs() as logs:
+        sign_in(client, NOT_IT)
+
+    # Nothing of what the header held, which is no address.
+    assert logs == [{"event": "sign-in failed", "log_level": "warning"}]
+
+
+def test_a_proxy_that_says_nothing_is_itself_where_an_attempt_comes_from(
+    fronted: FastAPI,
+) -> None:
+    silent = client_at(fronted, None)
+
+    with structlog.testing.capture_logs() as logs:
+        sign_in(silent, NOT_IT)
+
+    assert logs == [{"event": "sign-in failed", "log_level": "warning", "client": PROXY}]
+
+
+def test_clients_whose_address_is_not_known_wait_with_everyone_alone(
+    fronted: FastAPI, timer: Timer
+) -> None:
+    unknown = client_at(fronted, "unknown")
+
+    # More than one address may send without a wait, and fewer than all of them together.
+    for _ in range(20):
+        assert sign_in(unknown, NOT_IT).status_code == 401
+    assert sign_in(unknown, NOT_IT).status_code == 429

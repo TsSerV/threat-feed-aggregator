@@ -7,6 +7,7 @@ import yaml
 
 from threat_feed_aggregator.base_url import BaseUrl, read
 from threat_feed_aggregator.passwords import Hash, hash_password, matches
+from threat_feed_aggregator.proxies import TrustedProxies, read_proxies
 from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
 
 
@@ -256,7 +257,7 @@ def test_the_login_can_be_switched_off(written: str, monkeypatch: pytest.MonkeyP
     assert load_settings().auth_mode == "none"
 
 
-@pytest.mark.parametrize("written", ["proxy", "oidc", "off", "false", "0"])
+@pytest.mark.parametrize("written", ["oidc", "off", "false", "0", "proxy mode"])
 def test_a_mode_that_this_release_does_not_have_is_rejected(
     written: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -265,7 +266,7 @@ def test_a_mode_that_this_release_does_not_have_is_rejected(
     with pytest.raises(SettingsError) as error:
         load_settings()
 
-    assert str(error.value) == "TFA_AUTH_MODE: Input should be 'password' or 'none'"
+    assert str(error.value) == "TFA_AUTH_MODE: Input should be 'password', 'proxy' or 'none'"
 
 
 def test_there_is_no_hash_unless_one_is_given() -> None:
@@ -589,6 +590,195 @@ def test_a_base_url_that_cannot_be_read_is_said_before_what_it_would_open(
     )
 
 
+# The proxy mode
+
+PROXY_MODE = {
+    "TFA_AUTH_MODE": "proxy",
+    "TFA_TRUSTED_PROXIES": "172.18.0.5",
+    "TFA_PROXY_USER_HEADER": "Remote-User",
+    "TFA_PROXY_USERS": "alice",
+}
+NEEDS = {
+    "TFA_TRUSTED_PROXIES": (
+        "TFA_TRUSTED_PROXIES: TFA_AUTH_MODE=proxy needs the addresses of the proxy: what it "
+        "says of the reader is taken from them alone"
+    ),
+    "TFA_PROXY_USER_HEADER": (
+        "TFA_PROXY_USER_HEADER: TFA_AUTH_MODE=proxy needs the name of the header in which "
+        "the proxy names the reader"
+    ),
+    "TFA_PROXY_USERS": (
+        "TFA_PROXY_USERS: TFA_AUTH_MODE=proxy needs the names of the readers that are let "
+        "in, as the proxy writes them"
+    ),
+}
+
+
+def set_all(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> None:
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("written", ["proxy", "PROXY", "Proxy"])
+def test_a_proxy_in_front_can_say_who_the_reader_is(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_all(monkeypatch, PROXY_MODE | {"TFA_AUTH_MODE": written})
+
+    settings = load_settings()
+
+    assert settings.auth_mode == "proxy"
+    assert settings.trusted_proxies == read_proxies("172.18.0.5")
+    # In small letters, as a server names the headers of a request.
+    assert settings.proxy_user_header == "remote-user"
+    assert settings.proxy_users == frozenset({"alice"})
+
+
+def test_nothing_is_said_of_a_proxy_unless_it_is_set() -> None:
+    settings = load_settings()
+
+    # No address is trusted, no header is read and nobody is named.
+    assert settings.trusted_proxies == TrustedProxies()
+    assert settings.proxy_user_header is None
+    assert settings.proxy_users == frozenset()
+
+
+def test_the_addresses_and_the_names_are_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TFA_TRUSTED_PROXIES", " 172.18.0.5, 10.0.0.0/8 fd00:1::/64 ")
+    monkeypatch.setenv("TFA_PROXY_USERS", "alice, bob@example.com carol")
+
+    settings = load_settings()
+
+    assert settings.trusted_proxies == read_proxies("172.18.0.5, 10.0.0.0/8, fd00:1::/64")
+    assert settings.proxy_users == frozenset({"alice", "bob@example.com", "carol"})
+
+
+@pytest.mark.parametrize("missing", sorted(NEEDS))
+def test_the_proxy_mode_is_whole_or_it_does_not_start(
+    missing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_all(monkeypatch, PROXY_MODE)
+    monkeypatch.delenv(missing)
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == NEEDS[missing]
+
+
+def test_everything_that_the_proxy_mode_lacks_is_said_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "proxy")
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == "\n".join(
+        NEEDS[name] for name in ("TFA_TRUSTED_PROXIES", "TFA_PROXY_USER_HEADER", "TFA_PROXY_USERS")
+    )
+
+
+@pytest.mark.parametrize("empty", sorted(NEEDS))
+def test_an_empty_variable_of_the_proxy_mode_is_one_that_is_not_set(
+    empty: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_all(monkeypatch, PROXY_MODE | {empty: ""})
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == NEEDS[empty]
+
+
+@pytest.mark.parametrize(
+    ("name", "written", "reason"),
+    [
+        (
+            "TFA_TRUSTED_PROXIES",
+            "172.18.0.5, hunter2.internal",
+            "an entry is neither an address nor a network, such as 172.18.0.5 or 172.18.0.0/16",
+        ),
+        (
+            "TFA_TRUSTED_PROXIES",
+            "0.0.0.0/0",
+            "a network of every address trusts whoever reaches the port: name the addresses "
+            "of the proxy",
+        ),
+        # Values that are JSON, which the reader of the environment would take apart.
+        (
+            "TFA_TRUSTED_PROXIES",
+            '["172.18.0.5"]',
+            "an entry is neither an address nor a network, such as 172.18.0.5 or 172.18.0.0/16",
+        ),
+        (
+            "TFA_TRUSTED_PROXIES",
+            '{"networks": ["0.0.0.0/0"]}',
+            "an entry is neither an address nor a network, such as 172.18.0.5 or 172.18.0.0/16",
+        ),
+        (
+            "TFA_PROXY_USER_HEADER",
+            "Remote-User: hunter2",
+            "the name of a header is letters, digits and hyphens, such as Remote-User",
+        ),
+        (
+            "TFA_PROXY_USERS",
+            "alice, hunter2\u00e9",
+            "a name is one word of plain letters, digits and signs, of 254 characters at most",
+        ),
+    ],
+)
+@pytest.mark.parametrize("mode", ["proxy", "password", "none"])
+def test_a_value_of_the_proxy_mode_that_cannot_be_used_is_rejected_and_not_repeated(
+    mode: str, name: str, written: str, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # In every mode: a value that is wrong is said, whether or not it is used.
+    set_all(monkeypatch, PROXY_MODE | {"TFA_AUTH_MODE": mode, name: written})
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    message = str(error.value)
+    assert message == f"{name}: {reason}"
+    assert "hunter2" not in message
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None or error.value.__suppress_context__
+
+
+@pytest.mark.parametrize("mode", ["password", "none"])
+def test_what_is_said_of_a_proxy_stops_no_other_mode(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the login, the addresses of the proxy say where an attempt to sign in comes
+    # from. The header and the names are read in the proxy mode alone.
+    set_all(monkeypatch, PROXY_MODE | {"TFA_AUTH_MODE": mode})
+
+    settings = load_settings()
+
+    assert settings.auth_mode == mode
+    assert settings.trusted_proxies == read_proxies("172.18.0.5")
+
+
+def test_the_proxy_mode_is_a_login_for_a_name_beyond_this_machine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_all(monkeypatch, PROXY_MODE | {"TFA_BASE_URL": "https://tfa.example.net"})
+
+    assert load_settings().base_url == read("https://tfa.example.net")
+
+
+def test_a_proxy_mode_that_is_not_whole_is_said_before_the_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_all(monkeypatch, PROXY_MODE | {"TFA_BASE_URL": "https://tfa.example.net"})
+    monkeypatch.delenv("TFA_PROXY_USERS")
+
+    with pytest.raises(SettingsError) as error:
+        load_settings()
+
+    assert str(error.value) == NEEDS["TFA_PROXY_USERS"]
+
+
 # The files that the quick start copies and runs
 
 ROOT = Path(__file__).parent.parent
@@ -609,7 +799,15 @@ def test_every_setting_of_the_example_file_is_one_that_a_role_reads() -> None:
     fields = {f"TFA_{name.upper()}" for name in Settings.model_fields}
 
     assert documented() <= fields
-    assert {"TFA_AUTH_MODE", "TFA_BASE_URL", "TFA_PASSWORD_HASH", "TFA_NVD_API_KEY"} <= documented()
+    assert {
+        "TFA_AUTH_MODE",
+        "TFA_BASE_URL",
+        "TFA_PASSWORD_HASH",
+        "TFA_NVD_API_KEY",
+        "TFA_TRUSTED_PROXIES",
+        "TFA_PROXY_USER_HEADER",
+        "TFA_PROXY_USERS",
+    } <= documented()
 
 
 def test_every_setting_of_the_example_file_reaches_a_role() -> None:
@@ -622,7 +820,15 @@ def test_every_setting_of_the_example_file_reaches_a_role() -> None:
 def test_a_secret_goes_to_the_one_role_that_needs_it() -> None:
     key = {"TFA_NVD_API_KEY", "TFA_NVD_API_KEY_FILE"}
     # With the hash, what says how the dashboard is reached: no other role has a use for it.
-    login = {"TFA_AUTH_MODE", "TFA_BASE_URL", "TFA_PASSWORD_HASH", "TFA_PASSWORD_HASH_FILE"}
+    login = {
+        "TFA_AUTH_MODE",
+        "TFA_BASE_URL",
+        "TFA_PASSWORD_HASH",
+        "TFA_PASSWORD_HASH_FILE",
+        "TFA_TRUSTED_PROXIES",
+        "TFA_PROXY_USER_HEADER",
+        "TFA_PROXY_USERS",
+    }
 
     assert key <= passed_to("worker")
     assert login <= passed_to("web")
@@ -660,6 +866,14 @@ def test_the_quick_start_names_no_base_url() -> None:
 
     assert re.search(r"^# TFA_BASE_URL=", example, re.M)
     assert not re.search(r"^TFA_BASE_URL=", example, re.M)
+
+
+def test_the_quick_start_trusts_no_proxy() -> None:
+    example = (ROOT / ".env.example").read_text()
+
+    for name in ("TFA_TRUSTED_PROXIES", "TFA_PROXY_USER_HEADER", "TFA_PROXY_USERS"):
+        assert re.search(rf"^# {name}=", example, re.M), name
+        assert not re.search(rf"^{name}=", example, re.M), name
 
 
 def test_the_dashboard_is_published_on_this_machine_alone() -> None:

@@ -186,6 +186,22 @@ def test_a_dashboard_without_a_login_is_not_started_under_another_name(
     assert "tfa.example.net" not in err
 
 
+def test_a_proxy_mode_that_is_not_whole_is_not_started(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TFA_AUTH_MODE", "proxy")
+    monkeypatch.setenv("TFA_TRUSTED_PROXIES", "172.18.0.5")
+    monkeypatch.setenv("TFA_PROXY_USER_HEADER", "Remote-User")
+    monkeypatch.setattr(web, "run", lambda _settings: pytest.fail("the dashboard was started"))
+
+    assert main(["web"]) == 2
+    assert capsys.readouterr().err == (
+        "tfa: invalid settings\n"
+        "TFA_PROXY_USERS: TFA_AUTH_MODE=proxy needs the names of the readers that are let "
+        "in, as the proxy writes them\n"
+    )
+
+
 def test_version_works_with_wrong_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TFA_LOG_LEVEL", "loud")
 

@@ -4,6 +4,9 @@ Everything is behind the door unless it is named here as open, so a page that is
 is guarded without anyone remembering to guard it. A browser that signed in carries the id
 of its session in a cookie, and nothing else says who it is.
 
+Where a proxy in front has already asked who the reader is, the door is another one: it
+believes what the proxy says, and only the proxy.
+
 The form of the login is the one request of the dashboard that carries a body: a password
 cannot stand in an address, which the history of the browser keeps. This module reads it.
 
@@ -23,6 +26,7 @@ from threat_feed_aggregator import sessions
 from threat_feed_aggregator.attempts import Attempts
 from threat_feed_aggregator.database import is_busy
 from threat_feed_aggregator.passwords import Hash, matches
+from threat_feed_aggregator.proxies import TrustedProxies, name_in
 
 # The cookie that holds the id of a session.
 COOKIE = "tfa_session"
@@ -48,6 +52,12 @@ class Refusal(Enum):
     LOCKED = "locked"
     # The request carries no session that is alive.
     SIGNED_OUT = "signed out"
+    # In the proxy mode: the request does not come from an address of the proxy.
+    NOT_THE_PROXY = "not the proxy"
+    # It comes from the proxy, which names no one reader.
+    UNNAMED = "unnamed"
+    # The proxy names a reader that is not among those the dashboard lets in.
+    NOT_LET_IN = "not let in"
 
 
 def session_id_in(headers: Iterable[tuple[bytes, bytes]], cookie: str) -> str | None:
@@ -112,8 +122,12 @@ class Door:
         # the only one that is read.
         self.cookie = cookie
 
-    def refusal(self, path: str, headers: Iterable[tuple[bytes, bytes]]) -> Refusal | None:
-        """Why a request for that path is not let in, or None if it is."""
+    def refusal(
+        self, path: str, headers: Iterable[tuple[bytes, bytes]], peer: str | None
+    ) -> Refusal | None:
+        """Why a request for that path is not let in, or None if it is. Where its
+        connection comes from, `peer`, opens nothing here: a session does.
+        """
         if path == HEALTH or path.startswith(STATIC):
             return None
         if self._known is None:
@@ -166,3 +180,39 @@ class Door:
         except OperationalError as error:
             if not is_busy(error):
                 raise
+
+
+class ProxyDoor:
+    """The door where a proxy in front of the dashboard has asked who the reader is.
+
+    A request is let in when its connection comes from an address of the proxy and the
+    header that the operator named gives a reader who is on the operator's list. From any
+    other address a request is refused whatever its headers say: whoever reaches the port
+    can write them. There is no session, no cookie and no page to sign in on.
+    """
+
+    def __init__(self, proxies: TrustedProxies, header: str | None, users: frozenset[str]) -> None:
+        self._proxies = proxies
+        self._header = header
+        self._users = users
+
+    def refusal(
+        self, path: str, headers: Iterable[tuple[bytes, bytes]], peer: str | None
+    ) -> Refusal | None:
+        """Why a request for that path is not let in, or None if it is. `peer` is the
+        address its connection comes from.
+        """
+        if path == HEALTH or path.startswith(STATIC):
+            return None
+        if not self._proxies.trusts(peer):
+            return Refusal.NOT_THE_PROXY
+        name = self.named(headers)
+        if name is None:
+            return Refusal.UNNAMED
+        return None if name in self._users else Refusal.NOT_LET_IN
+
+    def named(self, headers: Iterable[tuple[bytes, bytes]]) -> str | None:
+        """The name that a request gives its reader, or None where it gives no one name.
+        It is the word of a proxy only where the request came from one.
+        """
+        return name_in(headers, self._header)
