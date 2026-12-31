@@ -27,6 +27,16 @@ from check_private_files import find_private, is_private, main
         "infra/terraform.tfstate.backup",
         "CLAUDE.local.md",
         "docs/CLAUDE.local.md",
+        # What an operator adds to reach the dashboard from elsewhere: names, addresses,
+        # and the files of a proxy with its secrets.
+        "compose.override.yaml",
+        "compose.override.yml",
+        "Compose.Override.yaml",
+        "deploy/compose.override.yaml",
+        "proxy/Caddyfile",
+        "proxy/authelia/configuration.yml",
+        "proxy/authelia/secrets/session",
+        "Proxy/Caddyfile",
     ],
 )
 def test_private_paths_are_caught(path: str) -> None:
@@ -47,6 +57,11 @@ def test_private_paths_are_caught(path: str) -> None:
         "uv.lock",
         "compose.yaml",
         ".github/workflows/ci.yml",
+        "docs/deployment.md",
+        "docs/compose.override.md",
+        "src/threat_feed_aggregator/proxies.py",
+        "tests/test_proxies.py",
+        "docs/proxy/notes.md",
     ],
 )
 def test_public_paths_pass(path: str) -> None:

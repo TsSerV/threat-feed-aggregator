@@ -15,8 +15,9 @@ from pathlib import Path, PurePosixPath
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Top-level folders that hold local data. Their committed counterparts, such as
-# config.example/, have other names and are allowed.
-PRIVATE_FOLDERS = frozenset({"config", "data", "notes", "scratch"})
+# config.example/, have other names and are allowed. proxy/ is where an operator keeps the
+# files of a proxy in front of the dashboard, its secrets among them (docs/deployment.md).
+PRIVATE_FOLDERS = frozenset({"config", "data", "notes", "proxy", "scratch"})
 
 # Names that are private in any folder, as a file or as a folder. Compared in lower case,
 # so a change of case does not slip past on a case-insensitive file system.
@@ -30,6 +31,9 @@ PRIVATE_NAMES = (
     "*.tfstate",
     "*.tfstate.*",
     "claude.local.md",
+    # What an operator adds to compose.yaml: host names and addresses of their own.
+    "compose.override.yaml",
+    "compose.override.yml",
 )
 
 # Committed on purpose: placeholders only, no values.

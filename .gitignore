@@ -19,6 +19,10 @@ htmlcov/
 .env.*
 !.env.example
 /config/
+# What an operator adds to reach the dashboard from elsewhere (docs/deployment.md).
+compose.override.yaml
+compose.override.yml
+/proxy/
 
 # Local data
 /data/
