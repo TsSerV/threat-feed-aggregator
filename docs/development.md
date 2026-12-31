@@ -78,7 +78,7 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
-tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get
+tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row
 scripts/                      repository tooling, such as the private-files check
 docs/                         design and guides
 ```
