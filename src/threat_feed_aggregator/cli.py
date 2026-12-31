@@ -1,17 +1,22 @@
-"""The `tfa` command. One image runs as three roles, each started by its own subcommand."""
+"""The `tfa` command. One image runs as three roles, each started by its own subcommand.
+
+Two more subcommands start no role: `health`, which a container asks about one, and
+`hash-password`, which makes the hash of a password for the operator to put into `.env`.
+"""
 
 import argparse
+import getpass
 import sys
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import structlog
 
-from threat_feed_aggregator import __version__, web, worker
+from threat_feed_aggregator import __version__, passwords, web, worker
 from threat_feed_aggregator.database import migrate
 from threat_feed_aggregator.logs import configure_logging
 from threat_feed_aggregator.profile import ProfileError
-from threat_feed_aggregator.settings import Settings, SettingsError, load_settings
+from threat_feed_aggregator.settings import ENV_PREFIX, Settings, SettingsError, load_settings
 from threat_feed_aggregator.sources import SourcesError
 
 log = structlog.stdlib.get_logger()
@@ -43,6 +48,64 @@ ROLES: dict[str, Role] = {
 # What `tfa health` can ask about: a role that keeps running, and how to tell it is alive.
 HEALTH: dict[str, Callable[[Settings], bool]] = {"worker": worker.is_alive}
 
+# The variable in which the operator gives the hash of the password. `tfa hash-password`
+# prints the line that sets it.
+PASSWORD_HASH = f"{ENV_PREFIX}PASSWORD_HASH"
+# How much of standard input is read for a password: far more than the longest one.
+MAX_PIPED = 64 * 1024
+
+
+class NoPassword(Exception):
+    """There is no password to hash. The message says why, and nothing of what was typed."""
+
+
+def hash_password(*, from_stdin: bool, bare: bool) -> int:
+    """Print the hash of a password that is typed or piped in, and return the exit code.
+
+    The hash is all that goes to standard output, so it can be led into a file. The
+    password goes nowhere: it is no argument of the command, which would put it into the
+    history of the shell and the list of processes, and no message repeats it.
+    """
+    try:
+        password = _piped_password() if from_stdin else _typed_password()
+        made = passwords.hash_password(password)
+    except (NoPassword, passwords.Unusable) as problem:
+        print(f"tfa: {problem}", file=sys.stderr)
+        return 2
+    except (EOFError, KeyboardInterrupt) as stopped:
+        # The line break ends the line of the question, which was left without an answer.
+        print("\ntfa: no password was entered", file=sys.stderr)
+        # 130 is what a shell reports for a command that Ctrl+C ended.
+        return 130 if isinstance(stopped, KeyboardInterrupt) else 2
+    # In single quotes: outside them Compose reads a $ in .env as the start of a variable,
+    # and what is left of the hash is no hash.
+    print(made.text if bare else f"{PASSWORD_HASH}='{made.text}'")
+    return 0
+
+
+def _typed_password() -> str:
+    """Ask for the password twice, without showing it."""
+    if not sys.stdin.isatty():
+        # getpass would read a pipe as well, and show what it reads.
+        raise NoPassword(
+            "there is no terminal to ask for the password on. "
+            "To read it from standard input, add --stdin"
+        )
+    first = getpass.getpass("Password: ")
+    # Said now, and not after it was typed a second time.
+    passwords.check_password(first)
+    if getpass.getpass("Again: ") != first:
+        raise NoPassword("the two entries differ")
+    return first
+
+
+def _piped_password() -> str:
+    """The one line that standard input holds, without the line break that ends it."""
+    line = sys.stdin.read(MAX_PIPED).removesuffix("\n").removesuffix("\r")
+    if "\n" in line:
+        raise NoPassword("standard input holds more than one line, and a password is one line")
+    return line
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -63,11 +126,30 @@ def build_parser() -> argparse.ArgumentParser:
     health_help = "Exit with 0 if a running role is healthy. For a container health check."
     health = commands.add_parser("health", help=health_help, description=health_help)
     health.add_argument("role", choices=sorted(HEALTH))
+    hash_help = f"Make the hash of a password, for {PASSWORD_HASH} in .env."
+    hashing = commands.add_parser(
+        "hash-password",
+        help=hash_help,
+        description=f"{hash_help} The password is asked for twice and is not shown.",
+    )
+    hashing.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read the password from standard input, as one line, and ask nothing.",
+    )
+    hashing.add_argument(
+        "--bare",
+        action="store_true",
+        help="Print the hash alone, without the name of the variable: what a file holds.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "hash-password":
+        # Before the settings are read: a hash can be made anywhere, whatever is set.
+        return hash_password(from_stdin=args.stdin, bare=args.bare)
     try:
         settings = load_settings()
     except SettingsError as error:

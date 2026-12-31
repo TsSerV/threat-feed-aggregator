@@ -1,4 +1,7 @@
+import getpass
+import io
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +9,7 @@ import pytest
 
 from threat_feed_aggregator import __version__, web, worker
 from threat_feed_aggregator.cli import ROLES, main
+from threat_feed_aggregator.passwords import matches, read_hash
 from threat_feed_aggregator.settings import load_settings
 
 
@@ -15,7 +19,7 @@ def test_help_lists_every_role(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert exit_info.value.code == 0
     out = capsys.readouterr().out
-    for command in [*ROLES, "health"]:
+    for command in [*ROLES, "health", "hash-password"]:
         assert command in out
 
 
@@ -195,3 +199,268 @@ def test_version_is_reported(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert exit_info.value.code == 0
     assert __version__ in capsys.readouterr().out
+
+
+# tfa hash-password
+
+PHRASE = "correct horse battery staple"
+
+
+class Terminal:
+    """Stands in for the terminal: answers each question in turn, and keeps what was asked."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *answers: str | BaseException) -> None:
+        self.asked: list[str] = []
+        self._answers = list(answers)
+        monkeypatch.setattr(getpass, "getpass", self)
+        # Nothing is piped in: the command is run by someone at a keyboard.
+        keyboard = io.StringIO()
+        monkeypatch.setattr(keyboard, "isatty", lambda: True)
+        monkeypatch.setattr(sys, "stdin", keyboard)
+
+    def __call__(self, prompt: str) -> str:
+        self.asked.append(prompt)
+        answer = self._answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def piped(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    """Put a text on standard input, as a pipe or a file does."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+
+    def no_question(_prompt: str) -> str:
+        raise AssertionError("nothing is asked when the password is piped in")
+
+    monkeypatch.setattr(getpass, "getpass", no_question)
+
+
+def test_a_password_typed_twice_gives_the_line_for_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    terminal = Terminal(monkeypatch, PHRASE, PHRASE)
+
+    assert main(["hash-password"]) == 0
+
+    out, err = capsys.readouterr()
+    # One line, in single quotes: outside them Compose reads a $ as the start of a variable.
+    assert out.startswith("TFA_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$")
+    assert out.endswith("'\n")
+    assert out.count("\n") == 1
+    assert matches(read_hash(out.removeprefix("TFA_PASSWORD_HASH='").removesuffix("'\n")), PHRASE)
+    # Asked without an echo, which is what getpass does, and nothing else is said.
+    assert terminal.asked == ["Password: ", "Again: "]
+    assert err == ""
+    assert PHRASE not in out
+
+
+def test_two_entries_that_differ_give_no_hash(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Terminal(monkeypatch, PHRASE, PHRASE + "!")
+
+    assert main(["hash-password"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "tfa: the two entries differ\n"
+
+
+def test_a_password_that_cannot_be_used_is_refused_before_it_is_typed_again(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    terminal = Terminal(monkeypatch, "hunter2")
+
+    assert main(["hash-password"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "tfa: a password has at least 12 characters\n"
+    assert terminal.asked == ["Password: "]
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", ""])
+def test_the_password_is_read_from_standard_input_when_told_to(
+    ending: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    piped(monkeypatch, PHRASE + ending)
+
+    assert main(["hash-password", "--stdin"]) == 0
+
+    out, err = capsys.readouterr()
+    assert matches(read_hash(out.removeprefix("TFA_PASSWORD_HASH='").removesuffix("'\n")), PHRASE)
+    assert err == ""
+
+
+def test_a_space_at_either_end_of_a_piped_password_is_part_of_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    piped(monkeypatch, f" {PHRASE} \n")
+
+    assert main(["hash-password", "--stdin", "--bare"]) == 0
+
+    made = read_hash(capsys.readouterr().out)
+    assert matches(made, f" {PHRASE} ")
+    assert not matches(made, PHRASE)
+
+
+@pytest.mark.parametrize("text", [f"{PHRASE}\n{PHRASE}\n", f"{PHRASE}\n\n", f"\n{PHRASE}\n"])
+def test_more_than_one_line_on_standard_input_is_refused(
+    text: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    piped(monkeypatch, text)
+
+    assert main(["hash-password", "--stdin"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "tfa: standard input holds more than one line, and a password is one line\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        ("", "a password has at least 12 characters"),
+        ("hunter2\n", "a password has at least 12 characters"),
+        ("a" * 1025, "a password has at most 1,024 characters"),
+        # Far more than a password, and not read to its end.
+        ("a" * 5_000_000, "a password has at most 1,024 characters"),
+        (
+            "correct horse\tbattery staple",
+            "a password holds no control character, such as a line break or a tab",
+        ),
+    ],
+)
+def test_a_piped_password_that_cannot_be_used_is_refused(
+    text: str, problem: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    piped(monkeypatch, text)
+
+    assert main(["hash-password", "--stdin"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == f"tfa: {problem}\n"
+
+
+def test_standard_input_is_read_up_to_a_limit_however_much_it_holds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Endless(io.StringIO):
+        """A pipe that never ends, such as `yes`."""
+
+        def read(self, size: int | None = -1) -> str:
+            if size is None or size < 0:
+                raise AssertionError("standard input was read without a limit")
+            return "a" * size
+
+    monkeypatch.setattr(sys, "stdin", Endless())
+
+    assert main(["hash-password", "--stdin"]) == 2
+
+    assert capsys.readouterr().err == "tfa: a password has at most 1,024 characters\n"
+
+
+def test_without_a_terminal_the_password_is_not_asked_for(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Piped in, and the command was not told so. Asking would read it with an echo.
+    piped(monkeypatch, PHRASE + "\n")
+
+    assert main(["hash-password"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == (
+        "tfa: there is no terminal to ask for the password on. "
+        "To read it from standard input, add --stdin\n"
+    )
+
+
+def test_the_hash_alone_is_printed_for_a_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Terminal(monkeypatch, PHRASE, PHRASE)
+
+    assert main(["hash-password", "--bare"]) == 0
+
+    out = capsys.readouterr().out
+    assert out.startswith("$argon2id$v=19$")
+    assert out.endswith("\n")
+    assert "'" not in out
+    assert matches(read_hash(out), PHRASE)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        ("hunter2",),
+        ("hunter2 and more", "hunter2 and less"),
+        ("hunter2 and a\ttab",),
+    ],
+)
+def test_a_password_is_in_nothing_that_the_command_says(
+    answers: tuple[str, ...], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Terminal(monkeypatch, *answers)
+
+    assert main(["hash-password"]) == 2
+
+    out, err = capsys.readouterr()
+    assert "hunter2" not in out + err
+
+
+def test_the_command_needs_no_settings_and_writes_no_log(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A hash can be made anywhere: without a data folder, and whatever else is set wrongly.
+    monkeypatch.setenv("TFA_DATA_DIR", "/no/such/folder")
+    monkeypatch.setenv("TFA_LOG_LEVEL", "loud")
+    Terminal(monkeypatch, PHRASE, PHRASE)
+
+    assert main(["hash-password"]) == 0
+
+    out, err = capsys.readouterr()
+    assert out.startswith("TFA_PASSWORD_HASH='")
+    assert err == ""
+
+
+def test_a_question_that_is_left_without_an_answer_gives_no_hash(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The terminal was closed, or Ctrl+D was pressed.
+    Terminal(monkeypatch, EOFError())
+
+    assert main(["hash-password"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "\ntfa: no password was entered\n"
+
+
+def test_ctrl_c_at_the_question_ends_the_command_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Terminal(monkeypatch, PHRASE, KeyboardInterrupt())
+
+    # 130 is what a shell reports for a command that Ctrl+C ended.
+    assert main(["hash-password"]) == 130
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "\ntfa: no password was entered\n"
+    assert PHRASE not in err
+
+
+def test_the_password_is_never_an_argument_of_the_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # It would stand in the history of the shell and in the list of processes.
+    Terminal(monkeypatch, PHRASE, PHRASE)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["hash-password", PHRASE])
+
+    assert exit_info.value.code == 2
+    assert capsys.readouterr().out == ""
