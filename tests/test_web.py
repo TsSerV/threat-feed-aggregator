@@ -3102,6 +3102,59 @@ def test_the_style_sheet_loads_nothing_from_elsewhere(client: Browser) -> None:
     assert "http" not in css
 
 
+def luminance(colour: str) -> float:
+    """How light a colour written as #rrggbb is, as WCAG defines it."""
+
+    def linear(part: int) -> float:
+        share = part / 255
+        return share / 12.92 if share <= 0.04045 else ((share + 0.055) / 1.055) ** 2.4
+
+    red, green, blue = (int(colour[at : at + 2], 16) for at in (1, 3, 5))
+    return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+
+
+def contrast(one: str, other: str) -> float:
+    lighter, darker = sorted((luminance(one), luminance(other)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def test_the_measure_of_contrast_is_the_one_of_wcag() -> None:
+    assert contrast("#000000", "#ffffff") == pytest.approx(21)
+    assert contrast("#ffffff", "#ffffff") == pytest.approx(1)
+    # The grey that is known for meeting 4.5 to 1 on white, and the one next to it that fails.
+    assert contrast("#767676", "#ffffff") >= 4.5 > contrast("#777777", "#ffffff")
+
+
+def test_every_colour_of_text_stands_out_from_what_is_behind_it_in_both_themes(
+    client: Browser,
+) -> None:
+    css = client.get("/static/app.css").text
+    themes = re.findall(r":root \{(.*?)\}", css, flags=re.DOTALL)
+
+    assert len(themes) == 2
+    for theme in themes:
+        colours = dict(re.findall(r"--([a-z]+): (#[0-9a-f]{6});", theme))
+        assert set(colours) == {
+            "text",
+            "muted",
+            "background",
+            "line",
+            "link",
+            "visited",
+            "warning",
+            "mark",
+        }
+        # Every colour that text has, on the page: 4.5 to 1, which WCAG asks of text at
+        # level AA. The check in a browser measures the same on the pages as they are drawn,
+        # but a browser tells no script the colour of a link that was visited. The colour of
+        # a link is also that of the outline of what is in focus, of the button that sends
+        # the filters, behind its text, and the muted one that of the border of a field.
+        for name in ("text", "muted", "link", "visited", "warning"):
+            assert contrast(colours[name], colours["background"]) >= 4.5, name
+        # The text of a reason stands on a mark.
+        assert contrast(colours["text"], colours["mark"]) >= 4.5
+
+
 # Templates
 
 

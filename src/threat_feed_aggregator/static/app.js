@@ -37,11 +37,13 @@
   };
 
   const send = async (form) => {
-    const button = form.querySelector("button");
-    if (button.disabled) {
+    // A change that is on its way is not sent twice. The button is not disabled meanwhile:
+    // a browser takes the focus from a disabled button and does not give it back, and the
+    // reader who pressed it with the keyboard would be at the top of the page.
+    if (form.classList.contains("sending")) {
       return;
     }
-    button.disabled = true;
+    form.classList.add("sending");
     try {
       // The server answers a change with the way back to the page. It is not followed: that
       // it came says that the change is made.
@@ -54,7 +56,7 @@
       form.submit();
       return;
     }
-    button.disabled = false;
+    form.classList.remove("sending");
     swap(form);
   };
 

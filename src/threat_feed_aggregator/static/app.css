@@ -37,10 +37,13 @@ html {
   text-size-adjust: 100%;
 }
 
+/* A title comes from a feed, and any text may hold a word that is longer than its line. Such
+   a word breaks where it has to, so that no page scrolls sideways. */
 body {
   margin: 0;
   color: var(--text);
   background: var(--background);
+  overflow-wrap: break-word;
 }
 
 /* One column of a readable width, down to a 360 px screen. */
@@ -158,12 +161,10 @@ a {
   font-size: 0.875rem;
 }
 
-/* A command or a setting to copy. It breaks where it has to, so a narrow screen has no
-   sideways scroll. */
+/* A command or a setting to copy. */
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.875em;
-  overflow-wrap: anywhere;
 }
 
 kbd {
@@ -255,7 +256,6 @@ kbd {
   margin: 0.25rem 0 0;
   color: var(--muted);
   font-size: 0.875rem;
-  overflow-wrap: anywhere;
 }
 
 .item-host {
@@ -270,7 +270,6 @@ kbd {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   line-clamp: 3;
-  overflow-wrap: anywhere;
 }
 
 /* The CVEs an item names */
@@ -291,7 +290,8 @@ kbd {
   font-variant-numeric: tabular-nums;
 }
 
-/* A reason can be as long as the name of a product, so it may break on a narrow screen. */
+/* A reason can be as long as the name of a product. It stands in a row of marks, where a
+   word breaks only if it may break anywhere. */
 .reason {
   padding: 0 0.5rem;
   border-radius: 0.25rem;
@@ -302,12 +302,14 @@ kbd {
 /* What an article is and the weaknesses it names. Each leads to the Feed view of the items
    that have it. Quieter than the chips, and spaced like them: both are links. */
 
+/* As much room under a line as the area that takes a tap reaches below a link of it, so
+   that it does not run into what stands under the line. */
 .tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 1.25rem 0.5rem;
-  margin: 0.75rem 0 0.25rem;
+  margin: 0.75rem 0 0.6rem;
   color: var(--muted);
   font-size: 0.8125rem;
 }
@@ -344,7 +346,7 @@ a.tag:hover {
   flex-wrap: wrap;
   align-items: center;
   gap: 1.25rem 0.5rem;
-  margin: 0.75rem 0 0.25rem;
+  margin: 0.75rem 0 0.6rem;
   font-size: 0.8125rem;
 }
 
@@ -377,16 +379,18 @@ a.tag:hover {
    as tall as a finger needs, and the paragraph takes its height from them. */
 
 .also {
-  margin: 0 0 -0.5rem;
+  margin: 0;
   color: var(--muted);
   font-size: 0.8125rem;
-  overflow-wrap: anywhere;
 }
 
+/* A name is a box of its own, where a word breaks only if it may break anywhere: the name
+   of a site can be longer than a narrow screen. */
 .also a,
 .also .unlinked {
   display: inline-block;
   padding: 0.8rem 0;
+  overflow-wrap: anywhere;
 }
 
 .also a:visited {
@@ -418,7 +422,8 @@ a.tag:hover {
   cursor: pointer;
 }
 
-.state button:disabled {
+/* While the script sends the change. */
+.state .sending button {
   color: var(--muted);
   cursor: default;
 }
@@ -494,7 +499,6 @@ a.tag:hover {
 
 .cve-name {
   margin: 0;
-  overflow-wrap: anywhere;
 }
 
 /* One line for each source, close under the id and under each other. */
@@ -523,7 +527,6 @@ h1 ~ .notice {
 
 .cve-description {
   margin: 0.75rem 0 0;
-  overflow-wrap: anywhere;
 }
 
 .cve-facts {
@@ -535,7 +538,6 @@ h1 ~ .notice {
 .cve-vector {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.8125rem;
-  overflow-wrap: anywhere;
 }
 
 /* Said in words, and set apart by weight as well as by colour. */
@@ -703,6 +705,12 @@ h1 ~ .notice {
 .sign-out button {
   color: var(--muted);
   font-size: 0.875rem;
+}
+
+/* The one way on from a page that has nothing else to press: as tall as a finger needs. */
+.way-on a {
+  display: inline-block;
+  padding: 0.7rem 0;
 }
 
 /* The ways on from a locked dashboard. */

@@ -1,4 +1,4 @@
-.PHONY: check private-files lint types test format audit \
+.PHONY: check private-files lint types test browser format audit \
 	scan actionlint zizmor hadolint trivy-config gitleaks
 
 # Everything the CI check job runs. Passes before every pull request.
@@ -17,6 +17,11 @@ types:
 
 test:
 	uv run pytest
+
+# The dashboard in a real browser: what its script does, and an accessibility check. Needs
+# the browser of Playwright, once: uv run playwright install --only-shell chromium
+browser:
+	uv run pytest -m browser
 
 # Rewrites files: formats the code and applies safe lint fixes.
 format:

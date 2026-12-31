@@ -34,7 +34,9 @@ audit = [
     "pip-audit>=2.10.1",
 ]
 dev = [
+    "axe-playwright-python>=0.1.10",
     "mypy>=2.4.1",
+    "playwright>=1.66.1",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261206",
@@ -79,7 +81,11 @@ mypy_path = ["scripts"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["scripts"]
-addopts = ["-ra", "--strict-markers", "--strict-config"]
+# The tests that drive a browser are left out: they need the browser of Playwright, and CI
+# runs them in a job of its own. `make browser` runs them, with `-m browser`, which takes the
+# place of the one here.
+addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not browser"]
+markers = ["browser: drives the dashboard in a real browser (make browser)"]
 xfail_strict = true
 # A warning is a failure, so deprecations surface before they break.
 filterwarnings = ["error"]
