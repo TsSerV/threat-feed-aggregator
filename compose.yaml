@@ -16,8 +16,9 @@ x-app: &app
   mem_limit: 512m
   pids_limit: 256
   # Settings every role reads, from .env or the shell. Empty means the default. Secrets do not
-  # belong here: they go only to the role that needs them.
-  environment:
+  # belong here: each goes to the one role that needs it, by name. No role is given .env
+  # whole.
+  environment: &settings
     TFA_LOG_LEVEL: ${TFA_LOG_LEVEL:-}
     TFA_LOG_FORMAT: ${TFA_LOG_FORMAT:-}
   volumes:
@@ -42,10 +43,12 @@ services:
       retries: 3
       start_period: 30s
       start_interval: 2s
-    # The only role that reads the sources and the profile, and the only one given secrets.
-    env_file:
-      - path: .env
-        required: false
+    # The only role that reads the sources and the profile, and the only one that is given
+    # the key of NVD.
+    environment:
+      <<: *settings
+      TFA_NVD_API_KEY: ${TFA_NVD_API_KEY:-}
+      TFA_NVD_API_KEY_FILE: ${TFA_NVD_API_KEY_FILE:-}
     volumes:
       - data:/data
       - type: bind
@@ -76,8 +79,15 @@ services:
       retries: 3
       start_period: 30s
       start_interval: 2s
+    # How the dashboard is guarded, and the hash of its password: for this role alone.
+    environment:
+      <<: *settings
+      TFA_AUTH_MODE: ${TFA_AUTH_MODE:-}
+      TFA_PASSWORD_HASH: ${TFA_PASSWORD_HASH:-}
+      TFA_PASSWORD_HASH_FILE: ${TFA_PASSWORD_HASH_FILE:-}
     ports:
-      # This machine only. Read docs/architecture.md, section 7, before changing it.
+      # This machine only. Read docs/architecture.md, section 7, before changing it: without
+      # a login, this line is all that keeps the dashboard private.
       - "127.0.0.1:8000:8000"
     depends_on:
       migrate:

@@ -36,6 +36,7 @@ What works today:
 - You mark an item as read or bookmark it, and mark a whole day as read with one button.
 - It keeps an article for 180 days, and one that you bookmarked for as long as it is
   bookmarked.
+- It can ask for a password before it shows anything. The quick start leaves that off.
 - The Feed view lists everything that is stored, newest first. You search titles and
   excerpts, and filter by category, source, tag, day, what matches your stack, unread
   and bookmarked.
@@ -50,7 +51,8 @@ What works today:
 What does not yet:
 
 - One row for the same story where the articles name no CVE.
-- A login. Until there is one, the dashboard is for your own machine only.
+- Reaching it from another machine. With or without the login, the dashboard answers
+  only to the machine it runs on.
 
 The design is in [Architecture and decisions](docs/architecture.md).
 
@@ -86,7 +88,12 @@ over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-
 - `docker compose logs worker` shows what was read, and why a feed failed if one did.
 - `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the
   data.
-- To update: `git pull`, then `docker compose up -d --build`.
+- To update: `git pull`, then `docker compose up -d --build`. If the dashboard then says
+  that it is locked, your `.env` is from before the login: the page names the line to add.
+- The dashboard asks for no password, because `.env` says `TFA_AUTH_MODE=none`. That suits
+  a dashboard that only your machine can reach. To have a login all the same, run
+  `docker compose run --rm web tfa hash-password`, put the line that it prints into
+  `.env`, set `TFA_AUTH_MODE=password` there, and run `docker compose up -d` again.
 
 ## Your stack
 

@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block main %}
+<h1>Sign in</h1>
+{% if failed %}
+<p class="notice" role="alert">That is not the password.</p>
+{% endif %}
+<form class="login" method="post" action="/login">
+<p class="field"><label for="password">Password</label> <input type="password" id="password" name="password" autocomplete="current-password" required autofocus></p>
+<p class="actions"><button type="submit">Sign in</button></p>
+</form>
+{% endblock %}

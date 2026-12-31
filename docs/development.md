@@ -19,7 +19,7 @@ Run the command from the checkout:
 
 ```sh
 mkdir -p data
-export TFA_DATA_DIR=data TFA_CONFIG_DIR=config.example TFA_LOG_FORMAT=console
+export TFA_DATA_DIR=data TFA_CONFIG_DIR=config.example TFA_LOG_FORMAT=console TFA_AUTH_MODE=none
 uv run tfa --help
 uv run tfa migrate
 uv run tfa worker --once
@@ -27,7 +27,7 @@ uv run tfa worker --once
 
 `tfa worker` keeps running and polls each source when it is due; `--once` does one round and exits. Stop a running worker with Ctrl+C.
 
-`uv run tfa web` serves the dashboard at <http://127.0.0.1:8000>. It answers only when it is asked by that address or as `localhost`.
+`uv run tfa web` serves the dashboard at <http://127.0.0.1:8000>. It answers only when it is asked by that address or as `localhost`. `TFA_AUTH_MODE=none` above switches the login off, as the quick start does; without it the dashboard asks for a password and is locked until one is set. For the login, `uv run tfa hash-password` makes a hash: set it as `TFA_PASSWORD_HASH`, in single quotes, with `TFA_AUTH_MODE=password`.
 
 Settings are `TFA_` environment variables; `.env.example` lists the ones an operator sets. `TFA_DATA_DIR` is the folder of the database. It defaults to `/data`, the volume in the container, so a run from the checkout needs its own; `data/` is git-ignored. `TFA_CONFIG_DIR` is the folder with `sources.yaml` and `profile.yaml`, `/config` by default; point it at `config.example`, or at your own `config/`. Logs are JSON, one object per line on stderr. `TFA_LOG_FORMAT=console` makes them easier to read, and `TFA_LOG_LEVEL=debug` shows more.
 

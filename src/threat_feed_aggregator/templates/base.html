@@ -13,6 +13,8 @@
 <a class="skip" href="#main">Skip to content</a>
 <header>
 <p class="brand"><a href="/">Threat Feed Aggregator</a></p>
+{# Not on a page that turns a visitor away: there is no way further in from there. #}
+{% if nav %}
 <nav aria-label="Views">
 <ul class="views">
 <li><a href="/"{% if view == "today" %} aria-current="page"{% endif %}>Today</a></li>
@@ -20,6 +22,10 @@
 <li><a href="/vulnerabilities"{% if view == "vulnerabilities" %} aria-current="page"{% endif %}>Vulnerabilities</a></li>
 </ul>
 </nav>
+{% endif %}
+{% if sign_out %}
+<form class="sign-out" method="post" action="/logout"><button type="submit">Sign out</button></form>
+{% endif %}
 </header>
 <main id="main">
 {% block main %}{% endblock %}

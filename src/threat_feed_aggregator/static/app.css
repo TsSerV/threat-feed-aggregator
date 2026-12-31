@@ -158,6 +158,14 @@ a {
   font-size: 0.875rem;
 }
 
+/* A command or a setting to copy. It breaks where it has to, so a narrow screen has no
+   sideways scroll. */
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.875em;
+  overflow-wrap: anywhere;
+}
+
 kbd {
   padding: 0 0.3em;
   border: 1px solid var(--line);
@@ -396,7 +404,8 @@ a.tag:hover {
 }
 
 .state button,
-.day button {
+.day button,
+.sign-out button {
   min-height: 2.75rem;
   padding: 0;
   border: 0;
@@ -679,4 +688,28 @@ h1 ~ .notice {
 .pages [rel="next"] {
   grid-column: 3;
   justify-self: end;
+}
+
+/* The login. A field as wide as a password is long, not as wide as the page. */
+.login {
+  max-width: 22rem;
+}
+
+/* Signing out, at the end of the header: a quiet button, as tall as the links beside it. */
+.sign-out {
+  margin: 0;
+}
+
+.sign-out button {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* The ways on from a locked dashboard. */
+.ways {
+  padding-left: 1.25rem;
+}
+
+.ways li {
+  margin: 0.5rem 0;
 }

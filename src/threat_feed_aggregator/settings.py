@@ -19,17 +19,21 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from threat_feed_aggregator import passwords
+
 ENV_PREFIX = "TFA_"
 
 type LogLevel = Literal["debug", "info", "warning", "error"]
 type LogFormat = Literal["json", "console"]
+# How the dashboard is guarded: by a login with a password, or not at all.
+type AuthMode = Literal["password", "none"]
 
 AnyCase = BeforeValidator(lambda value: value.lower() if isinstance(value, str) else value)
 
 # A key travels in a request header: one word of visible ASCII, and not an endless one.
 _KEY = re.compile(r"[!-~]{1,200}")
-# A file that holds a key holds little else. More than this is some other file.
-MAX_KEY_FILE_BYTES = 4096
+# A file that holds a key or a hash holds little else. More than this is some other file.
+MAX_SECRET_FILE_BYTES = 4096
 
 
 def _usable_key(key: SecretStr) -> SecretStr:
@@ -44,6 +48,20 @@ Key = Annotated[
     BeforeValidator(lambda value: value.strip() if isinstance(value, str) else value),
     AfterValidator(_usable_key),
 ]
+
+
+def _checked_hash(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    try:
+        return passwords.read_hash(value)
+    except passwords.Rejected as refusal:
+        # The refusal says why and repeats nothing of the hash.
+        raise PydanticCustomError("hash", "{reason}", {"reason": str(refusal)}) from refusal
+
+
+# The hash of the password of the login, checked: nothing is verified against another kind.
+PasswordHash = Annotated[passwords.Hash, BeforeValidator(_checked_hash)]
 
 
 class SettingsError(Exception):
@@ -77,6 +95,15 @@ class Settings(BaseSettings):
     # The same key in a file, which is how Docker and Kubernetes hand over a secret. Read once,
     # by load_settings, which then puts the key into nvd_api_key.
     nvd_api_key_file: Path | None = None
+    # A login unless the operator says otherwise: an image that is run with nothing set is
+    # locked, not open. `none` is for a dashboard that only its own machine can reach.
+    auth_mode: Annotated[AuthMode, AnyCase] = "password"
+    # What `tfa hash-password` prints. Without it the login has nothing to check a password
+    # against, and the dashboard says so on every page. Left out of what the settings show
+    # of themselves: whoever holds the hash can guess at the password.
+    password_hash: Annotated[PasswordHash | None, Field(exclude=True, repr=False)] = None
+    # The same hash in a file, read like the file of the NVD key.
+    password_hash_file: Path | None = None
 
 
 def load_settings() -> Settings:
@@ -89,7 +116,7 @@ def load_settings() -> Settings:
         ]
         # from None: the original error holds the rejected values.
         raise SettingsError("\n".join(problems)) from None
-    return _with_key_from_file(settings)
+    return _with_hash_from_file(_with_key_from_file(settings))
 
 
 def _with_key_from_file(settings: Settings) -> Settings:
@@ -100,20 +127,43 @@ def _with_key_from_file(settings: Settings) -> Settings:
     name = f"{ENV_PREFIX}NVD_API_KEY_FILE"
     if settings.nvd_api_key is not None:
         raise SettingsError(f"{name}: set this or {ENV_PREFIX}NVD_API_KEY, not both")
-    # No message repeats the path or what the file holds.
-    try:
-        with path.open("rb") as file:
-            content = file.read(MAX_KEY_FILE_BYTES + 1)
-    except OSError as error:
-        raise SettingsError(f"{name}: cannot read the file: {error.strerror}") from None
-    if len(content) > MAX_KEY_FILE_BYTES:
-        raise SettingsError(f"{name}: the file is too large to be a key")
-    try:
-        key = content.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        raise SettingsError(f"{name}: the file is not text") from None
-    if not key:
-        raise SettingsError(f"{name}: the file is empty")
+    key = _secret_in(path, name, "a key")
     if not _KEY.fullmatch(key):
         raise SettingsError(f"{name}: a key is one word of plain letters, digits and signs")
     return settings.model_copy(update={"nvd_api_key": SecretStr(key)})
+
+
+def _with_hash_from_file(settings: Settings) -> Settings:
+    """The settings with the hash of the password read from its file, when a file is named."""
+    path = settings.password_hash_file
+    if path is None:
+        return settings
+    name = f"{ENV_PREFIX}PASSWORD_HASH_FILE"
+    if settings.password_hash is not None:
+        raise SettingsError(f"{name}: set this or {ENV_PREFIX}PASSWORD_HASH, not both")
+    try:
+        known = passwords.read_hash(_secret_in(path, name, "a hash"))
+    except passwords.Rejected as refusal:
+        raise SettingsError(f"{name}: {refusal}") from None
+    return settings.model_copy(update={"password_hash": known})
+
+
+def _secret_in(path: Path, name: str, what: str) -> str:
+    """What a file of the operator holds, without the space around it. `name` is the variable
+    that names the file and `what` the kind of secret, both for a message.
+    """
+    # No message repeats the path or what the file holds.
+    try:
+        with path.open("rb") as file:
+            content = file.read(MAX_SECRET_FILE_BYTES + 1)
+    except OSError as error:
+        raise SettingsError(f"{name}: cannot read the file: {error.strerror}") from None
+    if len(content) > MAX_SECRET_FILE_BYTES:
+        raise SettingsError(f"{name}: the file is too large to be {what}")
+    try:
+        secret = content.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise SettingsError(f"{name}: the file is not text") from None
+    if not secret:
+        raise SettingsError(f"{name}: the file is empty")
+    return secret
