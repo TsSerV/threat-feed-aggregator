@@ -71,6 +71,16 @@ def configure_logging(settings: Settings, role: str) -> None:
     # debug. The address of a feed can carry a token, so only its warnings get through.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # Alembic says which migration it runs, and that is worth a line. Before that it says,
+    # at the same level and at every start, which database it is built for.
+    logging.getLogger("alembic.runtime.migration").addFilter(_runs_a_migration)
+
+
+def _runs_a_migration(record: logging.LogRecord) -> bool:
+    """Whether a record of Alembic says more than what Alembic is: anything that is not at
+    level info, and at that level the line that names a migration.
+    """
+    return record.levelno != logging.INFO or record.getMessage().startswith("Running ")
 
 
 def escape_control_characters(_logger: WrappedLogger, _method: str, event: EventDict) -> EventDict:

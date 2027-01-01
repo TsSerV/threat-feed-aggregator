@@ -166,7 +166,10 @@ def ask(
     )
     status = start["status"]
     assert isinstance(status, int)
-    return Answer(status, lines, raw.decode())
+    # A picture is no text. What a test looks for in an answer is plain letters, and
+    # read one byte to a letter they stand in a picture as they would be written.
+    picture = dict(lines).get("content-type") == "image/png"
+    return Answer(status, lines, raw.decode("latin-1" if picture else "utf-8"))
 
 
 # The dashboard in each of its modes
@@ -359,7 +362,7 @@ def addresses(dashboard: Dashboard) -> list[tuple[str, str, frozenset[str]]]:
         "item_id": [dashboard.item],
         "change": sorted(web.CHANGES),
         "cve_id": [CVE],
-        "file": ["app.css", "app.js"],
+        "file": ["app.css", "app.js", "favicon.png", "favicon.svg"],
     }
     found = []
     for path, methods in routes(dashboard.app):
@@ -609,6 +612,10 @@ def test_under_a_base_url_a_change_is_taken_from_its_origin_alone_on_every_route
 # The headers of every answer
 
 
+# The icon, as a drawing and as a picture for a browser that takes no drawing.
+ICONS = {"/static/favicon.svg": "image/svg+xml", "/static/favicon.png": "image/png"}
+
+
 def assert_headers(answer: Answer, method: str, address: str, *, tls: bool = False) -> None:
     """What every answer carries, whatever it answers."""
     where = (method, address, answer.status)
@@ -620,7 +627,11 @@ def assert_headers(answer: Answer, method: str, address: str, *, tls: bool = Fal
     assert answer.all("cache-control") == ["no-cache" if static else "no-store"], where
     assert answer.all("strict-transport-security") == (["max-age=31536000"] if tls else []), where
     kind = answer.get("content-type")
-    assert kind is None or kind.startswith("text/"), (*where, kind)
+    # Text, and for the icon its two files, each as what it is. Nothing else is sent.
+    if static and address in ICONS:
+        assert kind == ICONS[address], (*where, kind)
+    else:
+        assert kind is None or kind.startswith("text/"), (*where, kind)
     assert "json" not in (kind or ""), where
     # Nothing that says what the server is made of, and no leave for another origin.
     for name, _value in answer.headers:
@@ -1196,6 +1207,14 @@ OWN_PATH = re.compile(r"/(?!/)[^\\]*")
 ELSEWHERE_ALLOWED = ("https://www.first.org/epss/", "https://www.cve.org/CVERecord?id=")
 
 
+# What a page loads beside the script: by these words and no others.
+LINKED = [
+    {"rel": "stylesheet", "href": "/static/app.css"},
+    {"rel": "icon", "href": "/static/favicon.png", "sizes": "32x32", "type": "image/png"},
+    {"rel": "icon", "href": "/static/favicon.svg", "type": "image/svg+xml"},
+]
+
+
 def assert_nothing_foreign(source: str, where: object, links: frozenset[str] = frozenset()) -> Page:
     """A page loads nothing but the dashboard's own files, runs nothing of its own, and
     leads nowhere but to the dashboard, to the stored links, and to two sites it names.
@@ -1209,7 +1228,7 @@ def assert_nothing_foreign(source: str, where: object, links: frozenset[str] = f
                 assert value is not None, (where, tag, name)
                 assert OWN_PATH.fullmatch(value), (where, tag, name, value)
             if name == "href" and tag != "a":
-                assert value == "/static/app.css", (where, tag, value)
+                assert tag == "link", (where, tag, value)
             if name == "href" and tag == "a":
                 assert value is not None, (where, tag)
                 own = OWN_PATH.fullmatch(value) or value.startswith("#")
@@ -1223,6 +1242,9 @@ def assert_nothing_foreign(source: str, where: object, links: frozenset[str] = f
             assert attributes == {"src": "/static/app.js", "defer": None}, (where, attributes)
         if tag == "meta":
             assert "http-equiv" not in attributes, (where, attributes)
+    # The style and the icon, each a file of the dashboard. A page without the icon
+    # would send the browser to ask for one at the root, whoever the visitor is.
+    assert [attributes for tag, attributes in page.elements if tag == "link"] == LINKED, where
     return page
 
 

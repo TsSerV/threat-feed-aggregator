@@ -766,13 +766,19 @@ def test_a_name_lookup_that_hangs_is_cut_off() -> None:
 
 def test_redirects_share_one_time_limit() -> None:
     async def slow_redirect(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(0.03)
+        # More than half of the time that a fetch has, so that two answers use it up.
+        await asyncio.sleep(0.6 * FAST.total_seconds)
         return redirect(f"/{len(request.url.path)}{request.url.path}")
 
     network = Network(slow_redirect)
 
+    # No answer took the time of a fetch by itself. A limit for each answer would let
+    # them all pass, and the fetch would end with one redirect too many.
     assert refused_quickly(network) == "timed out"
-    assert len(network.requests) == 2
+    # A third request would start after the time is up. How many were sent before that
+    # is not said to be two: on a busy machine a wait is longer, never shorter, and the
+    # first answer may take all the time there is.
+    assert 1 <= len(network.requests) <= 2
 
 
 def test_a_read_that_times_out_is_reported_the_same_way() -> None:

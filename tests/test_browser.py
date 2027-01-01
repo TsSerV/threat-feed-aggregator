@@ -8,6 +8,7 @@ They are left out of `make check` and run by `make browser`, which CI does in a 
 own. They need the browser of Playwright: `uv run playwright install --only-shell chromium`.
 """
 
+import base64
 import re
 import socket
 import threading
@@ -15,6 +16,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from textwrap import indent
 from typing import Literal
 
@@ -1640,3 +1642,48 @@ def test_a_screen_reader_gets_the_login_as_one_named_field_and_one_button(
     # What went wrong is said at once, without the reader looking for it.
     expect(page.get_by_role("alert")).to_have_text("That is not the password.")
     assert "- alert: That is not the password." in page.locator("main").aria_snapshot()
+
+
+# The icon
+
+# How far the two are apart at the point where they differ most, on a scale of 255. Each
+# is drawn at the size of the picture, and a colour counts for as much as shows of it.
+FURTHEST_APART = """async (addresses) => {
+  const drawn = async (address) => {
+    const image = new Image();
+    image.src = address;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 32;
+    const context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0, 32, 32);
+    return context.getImageData(0, 0, 32, 32).data;
+  };
+  const [one, other] = [await drawn(addresses[0]), await drawn(addresses[1])];
+  let furthest = 0;
+  for (let point = 0; point < one.length; point += 4) {
+    const [shows, showsToo] = [one[point + 3], other[point + 3]];
+    furthest = Math.max(furthest, Math.abs(shows - showsToo));
+    for (const colour of [0, 1, 2]) {
+      const apart = (one[point + colour] * shows - other[point + colour] * showsToo) / 255;
+      furthest = Math.max(furthest, Math.abs(apart));
+    }
+  }
+  return furthest;
+}"""
+
+
+def test_the_picture_of_the_icon_shows_what_the_drawing_shows(chromium: Browser) -> None:
+    static = Path(web.__file__).parent / "static"
+    addresses = [
+        f"data:{kind};base64,{base64.b64encode((static / name).read_bytes()).decode()}"
+        for name, kind in (("favicon.svg", "image/svg+xml"), ("favicon.png", "image/png"))
+    ]
+    page = chromium.new_page()
+
+    furthest = page.evaluate(FURTHEST_APART, addresses)
+
+    page.close()
+    # scripts/draw_favicon.py makes the picture from the drawing. At the edge of a round
+    # corner two browsers may round a point differently, and that is all that differs.
+    assert furthest <= 4

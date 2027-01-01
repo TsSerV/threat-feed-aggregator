@@ -283,7 +283,8 @@ A row ends with two buttons: mark the item as read or as unread, and bookmark it
 ### UI/UX rules
 
 - Content-first single column, generous line height, readable measure; no sidebar chrome, no cards-in-cards.
-- System font stack; light and dark themes from `prefers-color-scheme`; no web fonts, icons inline.
+- System font stack; light and dark themes from `prefers-color-scheme`; no web fonts, and no picture in a page.
+- The icon of the tab is a drawing of the dashboard's own, `/static/favicon.svg`, and a PNG of it for a browser that takes no drawing as an icon. Every page names both, so a browser does not ask for `/favicon.ico`, which the dashboard does not have.
 - Responsive from 360 px, and no sideways scroll down to 320 px; touch targets ≥ 44 px tall, a link inside a sentence excepted.
 - WCAG 2.2 AA: contrast, visible focus, semantic landmarks, full keyboard operation (`j`/`k` move, `o` open, `m` read or unread, `b` bookmark, `/` search), `prefers-reduced-motion` respected.
 - Works without JavaScript; scripts only enhance.

@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -36,6 +37,7 @@ from threat_feed_aggregator.logs import configure_logging
 from threat_feed_aggregator.models import Item, LoginSession, SourceState
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.passwords import hash_password
+from threat_feed_aggregator.safe_xml import parse as parse_xml
 from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
 from threat_feed_aggregator.sources import Source
@@ -429,7 +431,11 @@ def test_pages_have_nothing_inline_and_nothing_from_elsewhere(
         assert [script["src"] for script in markup.all("script")] == (
             ["/static/app.js"] if has_script else []
         )
-        assert [link["href"] for link in markup.all("link")] == ["/static/app.css"]
+        assert [link["href"] for link in markup.all("link")] == [
+            "/static/app.css",
+            "/static/favicon.png",
+            "/static/favicon.svg",
+        ]
         assert markup.all("img") == []
         assert markup.all("iframe") == []
         for _tag, attributes in markup.tags:
@@ -2168,8 +2174,75 @@ def test_the_script_is_small_and_talks_to_the_dashboard_alone(client: Browser) -
 def test_styles_and_scripts_stay_within_the_budget() -> None:
     static = Path(web.__file__).parent / "static"
 
-    assert sorted(path.name for path in static.iterdir()) == ["app.css", "app.js"]
+    assert sorted(path.name for path in static.iterdir()) == [
+        "app.css",
+        "app.js",
+        "favicon.png",
+        "favicon.svg",
+    ]
     assert sum(path.stat().st_size for path in static.iterdir()) < 50_000
+
+
+# The icon
+
+STATIC = Path(web.__file__).parent / "static"
+SVG = "{http://www.w3.org/2000/svg}"
+
+
+def test_every_page_names_its_icon_so_that_a_browser_asks_for_none_at_the_root(
+    client: Browser,
+) -> None:
+    # A browser that finds no icon in a page asks for /favicon.ico, which is no file of
+    # the dashboard: a 404, or with the login a way to the page that signs in.
+    for path in ("/", "/feed", "/sources", "/vulnerabilities", "/no-such-page"):
+        links = Markup(client.get(path).text).all("link")
+
+        assert [link for link in links if link["rel"] == "icon"] == [
+            # For a browser that takes no drawing as an icon. The size keeps the others
+            # from taking this one for the better of the two.
+            {"rel": "icon", "href": "/static/favicon.png", "sizes": "32x32", "type": "image/png"},
+            {"rel": "icon", "href": "/static/favicon.svg", "type": "image/svg+xml"},
+        ], path
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"), [("favicon.svg", "image/svg+xml"), ("favicon.png", "image/png")]
+)
+def test_an_icon_is_served_as_what_it_is(client: Browser, name: str, kind: str) -> None:
+    response = client.get("/static/" + name)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == kind
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.content == (STATIC / name).read_bytes()
+
+
+def test_the_drawn_icon_is_plain_shapes_with_nothing_to_run_and_nothing_to_fetch() -> None:
+    drawing = parse_xml((STATIC / "favicon.svg").read_bytes())
+
+    # The policy that goes with every answer holds for the icon too: a style in it would
+    # be refused, and so would anything from another site.
+    assert drawing.name == SVG + "svg"
+    assert set(drawing.attributes) == {"viewBox"}
+    assert drawing.children
+    for shape in drawing.children:
+        assert shape.name == SVG + "rect"
+        assert set(shape.attributes) <= {"x", "y", "width", "height", "rx", "fill"}
+        assert re.fullmatch(r"#[0-9a-f]{6}", shape.attributes["fill"])
+        assert not shape.content
+
+
+def test_the_icon_for_a_browser_that_takes_no_drawing_is_a_small_picture() -> None:
+    picture = (STATIC / "favicon.png").read_bytes()
+
+    assert picture.startswith(b"\x89PNG\r\n\x1a\n")
+    length, kind, width, height, depth, colours = struct.unpack(">I4sIIBB", picture[8:26])
+    assert (length, kind) == (13, b"IHDR")
+    assert (width, height) == (32, 32)
+    # Eight bits for each of red, green, blue and how much shows through: the corners
+    # of the icon are round, and what is behind them is the browser's.
+    assert (depth, colours) == (8, 6)
+    assert len(picture) < 2_000
 
 
 # Security headers
@@ -4616,7 +4689,10 @@ def test_a_button_does_nothing_while_nobody_is_signed_in(
         assert load_states(connection, [item]) == {}
 
 
-@pytest.mark.parametrize("path", ["/health", "/static/app.css", "/static/app.js"])
+@pytest.mark.parametrize(
+    "path",
+    ["/health", "/static/app.css", "/static/app.js", "/static/favicon.svg", "/static/favicon.png"],
+)
 def test_what_is_no_secret_needs_no_session(visitor: Browser, path: str) -> None:
     assert visitor.get(path).status_code == 200
 
@@ -6144,7 +6220,10 @@ def test_the_name_that_the_proxy_gave_is_shown_as_text(behind: FastAPI) -> None:
     assert "<script>alert" not in answer.text
 
 
-@pytest.mark.parametrize("path", ["/health", "/static/app.css", "/static/app.js"])
+@pytest.mark.parametrize(
+    "path",
+    ["/health", "/static/app.css", "/static/app.js", "/static/favicon.svg", "/static/favicon.png"],
+)
 @pytest.mark.parametrize("address", ["127.0.0.1", STRANGER, PROXY])
 def test_in_the_proxy_mode_what_is_no_secret_is_open(
     behind: FastAPI, path: str, address: str
