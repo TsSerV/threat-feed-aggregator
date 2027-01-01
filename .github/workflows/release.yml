@@ -211,10 +211,14 @@ jobs:
       # knows of the image, for the record of the release, which fails on nothing. Then the
       # part that stops a release: a vulnerability of high or critical severity that has a
       # fix, or a base system past its end of life. .trivyignore lists what is accepted.
+      # Docker writes a file that its owner alone may read. The scanner is another user in
+      # its container and has no capability to read it all the same, so the file is opened
+      # to reading: it holds the image that is about to be published.
       - name: Scan
         run: |
           set -eu
           docker save threat-feed-aggregator:release --output image.tar
+          chmod a+r image.tar
           make trivy-image-report IMAGE=image.tar
           make trivy-image IMAGE=image.tar
 

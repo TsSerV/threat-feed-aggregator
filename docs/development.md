@@ -92,6 +92,7 @@ What stops it, and where to look:
 ```sh
 docker build --tag threat-feed-aggregator:dev .
 docker save threat-feed-aggregator:dev --output image.tar
+chmod a+r image.tar                        # on Linux the file is written for its owner alone, and the scanner is another user
 make trivy-image IMAGE=image.tar           # what stops a release
 make trivy-image-report IMAGE=image.tar    # everything the scanner knows of the image
 make trivy-sbom IMAGE=image.tar            # what the image holds, as sbom.spdx.json

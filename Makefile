@@ -86,7 +86,10 @@ trivy-config:
 # is listed by `make trivy-image-report` and stops nothing: nothing here can remove it.
 # .trivyignore lists what is accepted. The database of vulnerabilities is fetched, and
 # kept in a volume of Docker between runs.
-#   docker save threat-feed-aggregator:dev --output image.tar && make trivy-image IMAGE=image.tar
+# The scanner has to be able to read the file, and on Linux `docker save` writes one that
+# its owner alone may read: hence the chmod.
+#   docker save threat-feed-aggregator:dev --output image.tar && chmod a+r image.tar
+#   make trivy-image IMAGE=image.tar
 IMAGE ?= image.tar
 scan_image = docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
 	--security-opt no-new-privileges --volume "$(abspath $(IMAGE)):/image.tar:ro" \

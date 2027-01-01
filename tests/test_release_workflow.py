@@ -252,6 +252,9 @@ def test_the_image_is_scanned_before_it_is_handed_on_and_the_scan_can_stop_a_rel
     assert named(jobs["build"], "Scan")["run"].splitlines() == [
         "set -eu",
         "docker save threat-feed-aggregator:release --output image.tar",
+        # Docker writes a file that its owner alone may read, and the scanner is another
+        # user in its container, with no capability that would let it read all the same.
+        "chmod a+r image.tar",
         "make trivy-image-report IMAGE=image.tar",
         "make trivy-image IMAGE=image.tar",
     ]
