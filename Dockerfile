@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
 # Run stage: plain slim Python, no uv, no build tools.
-FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+FROM python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 # /data is the only writable path. A new named volume copies its owner from the image,
 # so the unprivileged user can write the database there.
@@ -23,6 +23,12 @@ RUN groupadd --system --gid 999 app \
     && useradd --system --uid 999 --gid 999 --no-create-home --shell /usr/sbin/nologin app \
     && mkdir /data \
     && chown 999:999 /data
+
+# Nothing is installed into the image once it is built: the packages come from the build
+# stage, whole. So the installer goes, and with it the old parts it carries inside, which
+# a scan of the image would report at every release.
+# -B: the run would otherwise leave compiled files of the standard library behind.
+RUN python -B -m pip uninstall --yes --root-user-action ignore pip
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
