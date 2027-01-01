@@ -22,7 +22,8 @@ run. Commercial tools filter it for teams, at team prices. This is the personal 
 
 ## Status
 
-Early, and already usable.
+Early, and already usable. A release is an image on `ghcr.io` for `linux/amd64` and
+`linux/arm64`, and [Releases](CHANGELOG.md) says what each one holds.
 
 What works today:
 
@@ -55,6 +56,7 @@ What works today:
 What does not yet:
 
 - One row for the same story where the articles name no CVE.
+- A notification. What is urgent is seen when the dashboard is opened.
 - A ready way to reach it from another machine. Compose publishes the port on your
   machine only, and what leads to it from elsewhere is yours to set up: the
   [deployment guide](docs/deployment.md) describes two ways that were followed, each with
@@ -74,8 +76,8 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The first start pulls the image of the last release from `ghcr.io`, about 63 MB, and
-builds nothing. Then open <http://127.0.0.1:8000>: the first articles are there within
+The first start pulls the image that `compose.yaml` names from `ghcr.io`, about 63 MB,
+and builds nothing. Then open <http://127.0.0.1:8000>: the first articles are there within
 seconds. **Vulnerabilities**, at the top of the page, lists the CVEs that the articles of
 the last week name, and says of each whether it is known to be exploited (CISA KEV), how
 likely it is to be (EPSS), and how severe it is (CVSS). **Feed** lists everything that is
@@ -111,6 +113,25 @@ over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-
   a dashboard that only your machine can reach. To have a login all the same, run
   `docker compose run --rm web tfa hash-password`, put the line that it prints into
   `.env`, set `TFA_AUTH_MODE=password` there, and run `docker compose up -d` again.
+
+## Verifying the image
+
+The image is signed by the workflow that built it, and
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) checks the
+signature without an account anywhere. In your copy of the repository, before the first
+start or after it:
+
+```sh
+image=$(docker compose config --images | sort -u)
+cosign verify "$image" \
+  --certificate-identity-regexp '^https://github\.com/TsSerV/threat-feed-aggregator/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+It passes only for an image that the release workflow of this repository signed while it
+ran for a version tag. `compose.yaml` names the image by its digest, so what you verify
+is what Compose pulls. [Deployment](docs/deployment.md#verifying-the-image) has two more
+checks: how the image was built, and what it holds.
 
 ## Your stack
 
@@ -158,7 +179,9 @@ stored article again.
 - [Deployment](docs/deployment.md): reaching the dashboard from other devices, backup and
   restore, upgrading, and a lost password.
 - [Development](docs/development.md): setting up, running the checks, and how changes are made.
-- [Security policy](SECURITY.md): how to report a vulnerability.
+- [Releases](CHANGELOG.md): what each release holds.
+- [Security policy](SECURITY.md): how to report a vulnerability, and which release gets
+  fixes.
 
 ## License
 
