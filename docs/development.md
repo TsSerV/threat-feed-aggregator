@@ -64,24 +64,27 @@ docker build --tag threat-feed-aggregator:dev .
 docker run --rm --read-only --cap-drop ALL threat-feed-aggregator:dev tfa --version
 ```
 
-Run the three roles the way the quick start does:
+Run the three roles the way the quick start does, with the image that is built from your copy:
 
 ```sh
 cp -r config.example config
 cp .env.example .env
-docker compose up --build
+docker compose -f compose.yaml -f compose.build.yaml up --build
 ```
 
-The image runs as an unprivileged user on a read-only root filesystem. CI builds it and starts every role the same way on each pull request.
+`compose.yaml` alone is what an operator runs: it names the image of the last release, which Compose pulls, and it builds nothing. `compose.build.yaml` puts the image that is built from the checkout in its place, `threat-feed-aggregator:dev`, and changes nothing else of a role. Compose reads a `compose.override.yaml` of your own only where no file is named, so name it as a third file if you have one.
+
+The image runs as an unprivileged user on a read-only root filesystem. On each pull request the job `image` of CI builds it and starts every role with both files, and the job `quick-start` follows the quick start of the README with `compose.yaml` alone, so that the files of a commit are shown to run the release that they name.
 
 ## Making a release
 
-A release is an image on `ghcr.io` for `linux/amd64` and `linux/arm64`, made by `.github/workflows/release.yml` from a tag. Why it is built this way is in [Architecture and decisions](architecture.md), ADR-011. No release has been made yet, so these steps were not followed: the pull request that added the workflow ran every job but the one that publishes.
+A release is an image on `ghcr.io` for `linux/amd64` and `linux/arm64`, made by `.github/workflows/release.yml` from a tag. Why it is built this way is in [Architecture and decisions](architecture.md), ADR-011. These steps were followed once so far, for the candidate `v0.1.0-rc.1`.
 
 1. `main` holds what is to be released, and `version` in `pyproject.toml` is its version.
 2. An administrator of the repository creates a signed tag on a commit of `main` and pushes it: `v0.1.0`, or `v0.1.0-rc.1` for a candidate of that version. No other role can create a tag `v*`, and nobody can move or delete one.
 3. The workflow checks the tag (`scripts/release_version.py`), runs the checks again, and builds, starts and scans the image on each platform. Then the last job waits in the environment `release` for its reviewer.
 4. Once it is let through, it pushes the image, signs it and attests it. The summary of the run names the image, its digests and the workflow that signed it.
+5. A pull request then names the new image in `compose.yaml`: its version, and next to it the digest of the index, from the summary of the run. Until it is merged, the quick start runs the release before. Dependabot reads `compose.yaml` for this. It has opened no such pull request yet, and the one for the first image was made by hand.
 
 What stops it, and where to look:
 
@@ -120,7 +123,7 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
-tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row. test_browser.py drives the dashboard in a real browser, and `make browser` runs it. test_configuration.py reads docs/configuration.md: a setting, a key of a configuration file or a limit that changes fails it until the page says the same
+tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row. test_browser.py drives the dashboard in a real browser, and `make browser` runs it. test_configuration.py reads docs/configuration.md: a setting, a key of a configuration file or a limit that changes fails it until the page says the same. test_compose.py reads the two Compose files and who follows them: the jobs of CI, the guides and Dependabot
 scripts/                      repository tooling: the private-files check, release_version.py, which says which version a tag releases, and draw_favicon.py, which makes static/favicon.png from static/favicon.svg. Run it after a change to the drawing; `make browser` checks that the two show the same
 docs/                         the design, the reference of the configuration, and guides
 ```

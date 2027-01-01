@@ -108,7 +108,11 @@ jobs:
 
       # The wiring a user gets from the quick start: migrate first, then worker and web,
       # with the data volume writable by the unprivileged user and nothing else writable.
+      # compose.yaml names a released image. The second file puts the image of this commit
+      # in its place, built here, and every command of the step reads both.
       - name: Compose
+        env:
+          COMPOSE_FILE: compose.yaml:compose.build.yaml
         run: |
           set -eu
           cp -R config.example config
@@ -323,4 +327,60 @@ jobs:
           # The worker stops when asked, without waiting to be killed.
           docker compose stop --timeout 10 worker
           test "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" = 0
+          docker compose down --volumes
+
+  quick-start:
+    # What a stranger gets: the commands of the README's quick start, with the image that
+    # compose.yaml names, pulled. The job `image` tries what this commit builds. This one
+    # shows that the files of this commit still run the release that they name.
+    name: quick-start
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Quick start
+        run: |
+          set -eu
+          cp -r config.example config
+          cp .env.example .env
+          docker compose up -d
+          # One image for the three roles, named by a digest. The digest is the index over
+          # both platforms: the digest of one platform would run here and not on the other.
+          named=$(docker compose config --images | sort -u)
+          echo "$named"
+          test "$(echo "$named" | wc -l)" -eq 1
+          docker buildx imagetools inspect "$named" --format '{{json .Manifest}}' > index.json
+          jq --exit-status '[.manifests[].platform | .os + "/" + .architecture] | sort
+            == ["linux/amd64", "linux/arm64"]' index.json
+          worker=$(docker compose ps --quiet worker)
+          web=$(docker compose ps --quiet web)
+          # Healthy means that migrate has finished, the worker's loop is turning and the
+          # dashboard answers.
+          for _attempt in $(seq 1 30); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' "$worker" "$web" | sort -u)
+            [ "$health" = healthy ] && break
+            sleep 2
+          done
+          docker compose logs
+          test "$health" = healthy
+          # The image that runs says which release it is and what it was built from: the
+          # version that the file names next to the digest, and the repository whose name
+          # the image has.
+          version=${named#*:}
+          version=${version%@*}
+          repository=${named%%:*}
+          repository=${repository#ghcr.io/}
+          label() {
+            docker inspect --format "{{index .Config.Labels \"org.opencontainers.image.$1\"}}" "$web"
+          }
+          test "$(label version)" = "$version"
+          test "$(label source | tr '[:upper:]' '[:lower:]')" = "https://github.com/$repository"
+          # The pages that the README leads to, asked from the host.
+          for page in / /vulnerabilities /feed /sources; do
+            curl --fail --silent --show-error "http://127.0.0.1:8000$page" > page.html
+            grep --quiet --extended-regexp 'class="(items|empty)"' page.html
+          done
           docker compose down --volumes
