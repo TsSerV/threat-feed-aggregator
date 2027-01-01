@@ -26,6 +26,49 @@ Without a login the dashboard answers whoever reaches its port and asks for it b
 
 So the `127.0.0.1:` in the `ports` line of `compose.yaml` is all that keeps such a dashboard private. Published on every address, or behind a Service in Kubernetes, the same dashboard is open to everyone who reaches the machine. Leave that line as it is. To read the dashboard from another device, switch a login on and take one of the ways below. The dashboard holds you to part of this itself: with `TFA_AUTH_MODE=none` it does not start under a name that is not of its own machine.
 
+## Verifying the image
+
+`compose.yaml` names the image by the digest of its index, so what you verify is what Compose pulls. There are three things to check, and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) does each of them without an account anywhere. The last two need `jq` to show what was verified. All of it was followed with the candidate `0.1.0-rc.1` on `linux/arm64`, with cosign 3.1.7 run from its own image and not installed.
+
+In your copy of the repository:
+
+```sh
+image=$(docker compose config --images | sort -u)
+signer='^https://github\.com/TsSerV/threat-feed-aggregator/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+issuer=https://token.actions.githubusercontent.com
+```
+
+**Who signed it.** The release workflow of this repository, while it ran for a version tag, and nobody else:
+
+```sh
+cosign verify "$image" --certificate-identity-regexp "$signer" --certificate-oidc-issuer "$issuer"
+```
+
+The signer is a pattern, so that the same line holds for every release. Asked for another signer, the same image is refused. That was tried with another repository, with another workflow of this one, and with the release workflow run for a branch. The signature is on the index, which is what `compose.yaml` names. The image of one platform has no signature of its own.
+
+**How it was built.** The same signer states which tag and which commit the image was built from:
+
+```sh
+cosign verify-attestation "$image" --type slsaprovenance1 \
+  --certificate-identity-regexp "$signer" --certificate-oidc-issuer "$issuer" |
+  jq -r '.payload' | base64 --decode | jq '.predicate.buildDefinition'
+```
+
+**What it holds.** The list of packages is stated for the image of each platform and not for the index, so the digest of your platform comes first:
+
+```sh
+platform=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' |
+  jq -r --arg arch "$(docker version --format '{{.Server.Arch}}')" \
+    '.manifests[] | select(.platform.architecture == $arch) | .digest')
+cosign verify-attestation "${image%%:*}@$platform" --type https://spdx.dev/Document/v2.3 \
+  --certificate-identity-regexp "$signer" --certificate-oidc-issuer "$issuer" |
+  jq -r '.payload' | base64 --decode | jq -r '.predicate.packages[] | .name + " " + .versionInfo'
+```
+
+For the candidate that is 120 lines: the image, its base system, and 118 packages of Debian and of Python. The type is written in full: the short name `spdxjson` finds nothing.
+
+The GitHub CLI reads the same two statements, for whoever is signed in to it: `gh attestation verify "oci://$image" -R TsSerV/threat-feed-aggregator` ends without an error when how the image was built is verified.
+
 ## Reaching it from other devices
 
 Two ways were followed for this guide, and both put a proxy in front of the dashboard. A private network that only your devices are in, such as Tailscale or WireGuard, is the safer choice where you have one. It is not described here, and neither are Tailscale Serve, oauth2-proxy or a tunnel, because they were not followed. The dashboard needs the same from each of them: its address, in `TFA_BASE_URL`, and a login.
