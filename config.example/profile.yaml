@@ -3,7 +3,8 @@
 # repeating what the file says, so nothing of your stack reaches a log. While it runs it
 # reads the file again every minute or so, and after a change it ranks every stored
 # article anew: no restart is needed. Without the file the dashboard is a plain reader.
-# docs/architecture.md, section 5, describes the scoring.
+# docs/configuration.md describes every key and its limits, and docs/architecture.md,
+# section 5, the scoring.
 #
 # products        what you run. An article that names one, or a CVE that affects one, rises.
 #   name          what the dashboard calls the product. It is matched too, as a whole word,

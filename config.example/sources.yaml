@@ -1,6 +1,7 @@
 # Sources the worker polls. Copy this folder to config/ (git-ignored) and edit the copy.
 # The worker checks the file when it starts, and stops with a message if an entry is wrong.
 # While it runs it reads the file again every minute or so, and a change needs no restart.
+# docs/configuration.md describes every key in full.
 #
 #   id            your name for the source: lower-case letters, digits and hyphens. Unique.
 #   adapter       how the source is read. This release has rss, for RSS and Atom feeds,

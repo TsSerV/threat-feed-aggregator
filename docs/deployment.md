@@ -2,7 +2,7 @@
 
 For an operator who wants more than the quick start of the [README](../README.md): how to reach the dashboard from other devices, and how to keep an install running.
 
-Every step here was followed as it is written, on Docker Desktop for Mac (Docker 29, Compose 5) with Caddy 2.11 and Authelia 4.39. Where something was not followed, the text says so. Two things differ from what you will do: the proxy was published on `127.0.0.1` and not on every address, and the checks that are meant for another device were made on the same machine, by its address in the network and by the names of the examples. What each setting does, and why, is in [Architecture and decisions](architecture.md), sections 6, 7 and 9.
+Every step here was followed as it is written, on Docker Desktop for Mac (Docker 29, Compose 5) with Caddy 2.11 and Authelia 4.39. Where something was not followed, the text says so. Two things differ from what you will do: the proxy was published on `127.0.0.1` and not on every address, and the checks that are meant for another device were made on the same machine, by its address in the network and by the names of the examples. What each setting takes is in [Configuration](configuration.md), and why it is what it is in [Architecture and decisions](architecture.md), sections 6, 7 and 9.
 
 ## What the quick start gives
 
