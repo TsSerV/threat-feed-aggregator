@@ -1,7 +1,9 @@
 version: 2
 
 # Every update waits seven days after its release before Dependabot proposes it, so a broken or
-# compromised release has time to be caught upstream. Security updates do not wait.
+# compromised release has time to be caught upstream. Security updates do not wait. Neither
+# does an image on ghcr.io: Dependabot finds no date of release there, and the log of its run
+# says that it skips the wait.
 updates:
   - package-ecosystem: "uv"
     directory: "/"
@@ -44,6 +46,20 @@ updates:
       prefix: "ci"
     groups:
       scanners:
+        patterns: ["*"]
+
+  # The released image that compose.yaml names. compose.build.yaml is read as well and holds
+  # nothing to update: its image is built from the checkout.
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore"
+    groups:
+      compose:
         patterns: ["*"]
 
   - package-ecosystem: "github-actions"

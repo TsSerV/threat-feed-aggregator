@@ -1,0 +1,16 @@
+# For development and CI: the image is built from this copy of the repository and not
+# pulled. It changes which image a role runs and nothing else, so what compose.yaml says of
+# a role holds for the build too.
+#
+#   docker compose -f compose.yaml -f compose.build.yaml up --build
+#
+# Compose reads compose.override.yaml by itself only where no file is named, so a command
+# with these two leaves an override of your own out: name it as a third file to have it.
+x-built: &built
+  build: .
+  image: threat-feed-aggregator:dev
+
+services:
+  migrate: *built
+  worker: *built
+  web: *built

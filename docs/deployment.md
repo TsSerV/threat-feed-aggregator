@@ -2,11 +2,11 @@
 
 For an operator who wants more than the quick start of the [README](../README.md): how to reach the dashboard from other devices, and how to keep an install running.
 
-Every step here was followed as it is written, on Docker Desktop for Mac (Docker 29, Compose 5) with Caddy 2.11 and Authelia 4.39. Where something was not followed, the text says so. Two things differ from what you will do: the proxy was published on `127.0.0.1` and not on every address, and the checks that are meant for another device were made on the same machine, by its address in the network and by the names of the examples. What each setting takes is in [Configuration](configuration.md), and why it is what it is in [Architecture and decisions](architecture.md), sections 6, 7 and 9.
+Every step here was followed as it is written, on Docker Desktop for Mac (Docker 29, Compose 5) with Caddy 2.11 and Authelia 4.39. Where something was not followed, the text says so. Three things differ from what you will do: the proxy was published on `127.0.0.1` and not on every address, the checks that are meant for another device were made on the same machine, by its address in the network and by the names of the examples, and the two ways with a proxy were followed with an image that was built from the repository, before there was a released one. The quick start, the backup, the restore and the upgrade were followed again with the released image, on `linux/arm64`. What each setting takes is in [Configuration](configuration.md), and why it is what it is in [Architecture and decisions](architecture.md), sections 6, 7 and 9.
 
 ## What the quick start gives
 
-`docker compose up -d` starts three containers from one image. Only `web`, the dashboard, publishes a port, and it publishes it on this machine alone: `127.0.0.1:8000`. The copy of `.env.example` that the quick start makes switches the login off:
+`docker compose up -d` starts three containers from one image, which it pulls from `ghcr.io`: `compose.yaml` names a release by its version and by the digest of the image, and builds nothing. Only `web`, the dashboard, publishes a port, and it publishes it on this machine alone: `127.0.0.1:8000`. The copy of `.env.example` that the quick start makes switches the login off:
 
 ```dotenv
 TFA_AUTH_MODE=none
@@ -301,10 +301,14 @@ Back up first, then:
 
 ```sh
 git pull
-docker compose up -d --build
+docker compose up -d
 ```
 
-The new version brings the database up to date before anything else starts. There is no way back from that except the backup: an older version does not start on a database that a newer one has changed. To go back, take the older code, restore the backup as above, and start.
+`git pull` brings the `compose.yaml` that names the image of the newer release. Compose pulls that image and starts the roles anew with it, and nothing is built. Your `.env`, `config/` and `compose.override.yaml` stay as they are.
+
+The new version brings the database up to date before anything else starts. There is no way back from that except the backup: an older version does not start on a database that a newer one has changed. To go back, take the older files, restore the backup as above, and start.
+
+Followed from a copy of the repository of an earlier day, which still built its image, to the release candidate `0.1.0-rc.1`, which is pulled: the database was brought up to date, and the articles and a bookmark were there afterwards. The way back was followed as well: on the database of the newer version the older one stopped at its start, and it ran again once the backup was restored. An upgrade from one released image to the next was not followed: there is one release so far.
 
 If the dashboard says that it is locked after an upgrade, your `.env` is from before the login. The page names the line to add.
 

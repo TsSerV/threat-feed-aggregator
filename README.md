@@ -74,13 +74,14 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The first start builds the image, which takes about a minute. Then open
-<http://127.0.0.1:8000>: the first articles are there within seconds. **Vulnerabilities**, at
-the top of the page, lists the CVEs that the articles of the last week name, and says of
-each whether it is known to be exploited (CISA KEV), how likely it is to be (EPSS), and how
-severe it is (CVSS). **Feed** lists everything that is stored, with a search and filters.
-The dashboard listens on your own machine only, which is why it asks for no password. The
-last point of the list below says how to have a login all the same.
+The first start pulls the image of the last release from `ghcr.io`, about 63 MB, and
+builds nothing. Then open <http://127.0.0.1:8000>: the first articles are there within
+seconds. **Vulnerabilities**, at the top of the page, lists the CVEs that the articles of
+the last week name, and says of each whether it is known to be exploited (CISA KEV), how
+likely it is to be (EPSS), and how severe it is (CVSS). **Feed** lists everything that is
+stored, with a search and filters. The dashboard listens on your own machine only, which is
+why it asks for no password. The last point of the list below says how to have a login all
+the same.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
 `https` address can be added. Your copy holds twenty-two feeds. Nine are switched on: four
@@ -102,9 +103,10 @@ over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-
   it did. `docker compose logs worker` shows every poll.
 - `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the
   data.
-- To update: `git pull`, then `docker compose up -d --build`. If the dashboard then says
-  that it is locked, your `.env` is from before the login: the page names the line to add.
-  Back up first: [Deployment](docs/deployment.md#backup-and-restore) says how.
+- To update: `git pull`, then `docker compose up -d`. `compose.yaml` then names a newer
+  image, and Compose pulls it. If the dashboard then says that it is locked, your `.env`
+  is from before the login: the page names the line to add. Back up first:
+  [Deployment](docs/deployment.md#backup-and-restore) says how.
 - The dashboard asks for no password, because `.env` says `TFA_AUTH_MODE=none`. That suits
   a dashboard that only your machine can reach. To have a login all the same, run
   `docker compose run --rm web tfa hash-password`, put the line that it prints into
