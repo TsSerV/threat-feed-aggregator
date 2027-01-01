@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_items.html" import item, keys %}
+{% from "_items.html" import item, keys, stale %}
 {% block title %}Feed{% endblock %}
 {% block scripts %}
 <script src="/static/app.js" defer></script>
@@ -7,7 +7,7 @@
 {% block main %}
 <h1>Feed</h1>
 {% if notice %}
-<p class="notice" role="status">{{ notice }}</p>
+{{ stale(notice) -}}
 {% endif %}
 {# Sent by reading an address: what is asked for can be linked, and the back button works.
    A field shows what the address asked for. #}

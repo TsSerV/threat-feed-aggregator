@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     TypeDecorator,
     false,
+    true,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -258,3 +259,10 @@ class SourceState(Base):
     # What the source gives, "items" or "signals". The sources file is the worker's alone, so
     # this is how the dashboard tells a feed that was read from a catalog that was read.
     kind: Mapped[str] = mapped_column(default="items")
+    # What else the file says of the source that a page may say: its category, and whether
+    # it is switched on. The worker writes both when it reads the file. The address is not
+    # kept here: it can carry a token, and the dashboard has no use for it.
+    category: Mapped[str] = mapped_column(server_default="")
+    enabled: Mapped[bool] = mapped_column(server_default=true())
+    # Why the last poll failed, in the words of the log. Missing after a poll that worked.
+    last_failure: Mapped[str | None]

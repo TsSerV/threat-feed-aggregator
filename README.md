@@ -34,6 +34,8 @@ What works today:
 - It finds the CVEs that articles name, and shows which articles name each.
 - Articles about the same CVE are one row, with the other sites listed under it.
 - You mark an item as read or bookmark it, and mark a whole day as read with one button.
+- The Sources view says how each feed is doing: when it was last read, how many articles
+  it gave in a week, and why it failed if it did.
 - It keeps an article for 180 days, and one that you bookmarked for as long as it is
   bookmarked.
 - It can ask for a password before it shows anything. The quick start leaves that off.
@@ -90,7 +92,8 @@ named last are asked about first and have their score within seconds; the older 
 over a few minutes. A free [API key](https://nvd.nist.gov/developers/request-an-api-key) in
 `.env` makes that ten times faster.
 
-- `docker compose logs worker` shows what was read, and why a feed failed if one did.
+- **Sources**, at the top of the page, says how each feed is doing, and why one failed if
+  it did. `docker compose logs worker` shows every poll.
 - `docker compose down` stops it and keeps the data. `docker compose down -v` deletes the
   data.
 - To update: `git pull`, then `docker compose up -d --build`. If the dashboard then says

@@ -92,9 +92,11 @@ a {
   text-decoration: none;
 }
 
+/* Four views do not fit side by side on the narrowest screen: the last goes below. */
 .views {
   display: flex;
-  gap: 1.25rem;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -209,7 +211,8 @@ kbd {
 }
 
 .item,
-.cve {
+.cve,
+.source {
   padding: 0.25rem 0 1rem;
   border-top: 1px solid var(--line);
 }
@@ -542,7 +545,8 @@ h1 ~ .notice {
 
 /* Said in words, and set apart by weight as well as by colour. */
 .kev,
-.chip-mark {
+.chip-mark,
+.failing strong {
   color: var(--warning);
   font-weight: 600;
 }
@@ -705,6 +709,27 @@ h1 ~ .notice {
 .sign-out button {
   color: var(--muted);
   font-size: 0.875rem;
+}
+
+/* The list of sources: each with its name, what it is, and how it is doing. */
+
+.source-id {
+  margin: 0;
+  padding-top: 0.65rem;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.source-state {
+  margin: 0.25rem 0 0;
+  font-size: 0.875rem;
+}
+
+/* A source that is switched off steps back. */
+.off .source-id,
+.off .source-state {
+  color: var(--muted);
 }
 
 /* The one way on from a page that has nothing else to press: as tall as a finger needs. */

@@ -345,6 +345,33 @@ def test_sources_polled_before_there_were_kinds_are_feeds(
     )
 
 
+def test_sources_polled_before_there_was_a_view_of_them_are_switched_on(
+    settings: Settings, engine: Engine
+) -> None:
+    migrate_to(engine, "0013")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO source_state (source_id, etag, consecutive_failures, kind)"
+                " VALUES ('cert-ua', '\"abc\"', 2, 'items')"
+            )
+        )
+
+    migrate(settings)
+
+    with engine.connect() as connection:
+        row = connection.execute(text("SELECT * FROM source_state")).one()
+    # What was remembered is kept. The category is the worker's to say when it starts,
+    # and no reason was ever written down for a failure of that time.
+    assert (row.source_id, row.etag, row.consecutive_failures, row.kind) == (
+        "cert-ua",
+        '"abc"',
+        2,
+        "items",
+    )
+    assert (row.category, row.enabled, row.last_failure) == ("", 1, None)
+
+
 def test_a_source_state_has_to_say_its_kind(settings: Settings, engine: Engine) -> None:
     # The filled-in value was for the rows that were there. A new row gets none by itself.
     migrate(settings)

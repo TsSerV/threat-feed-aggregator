@@ -1115,6 +1115,7 @@ def test_a_lookup_that_failed_pauses_the_lookups(
     assert records(engine) == {}
     state = states(engine)["nvd"]
     assert (state.consecutive_failures, state.kind) == (1, "signals")
+    assert state.last_failure == str(failure)
     # Five minutes, and not the six hours of the source.
     assert state.next_poll_at == NOW + timedelta(minutes=5)
     assert events(logs, "source failed") == [
@@ -1494,6 +1495,56 @@ def test_a_poll_that_failed_is_remembered(
     assert links(engine) == []
     # An expected kind of failure: one line with the reason, and no traceback.
     assert [event["reason"] for event in logs] == [reason]
+    # The same words are kept for the dashboard, which has no log to read.
+    assert state.last_failure == reason
+
+
+def test_a_poll_that_works_again_forgets_why_the_last_one_failed(
+    engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["alpha"] = FetchError("HTTP 503")
+    cycle(engine, source())
+    assert states(engine)["alpha"].last_failure == "HTTP 503"
+    del feeds.answers["alpha"]
+
+    cycle(engine, source(), now=NOW + timedelta(hours=2))
+
+    state = states(engine)["alpha"]
+    assert (state.consecutive_failures, state.last_failure) == (0, None)
+
+
+def test_an_unchanged_feed_forgets_why_the_last_poll_failed_as_well(
+    engine: Engine, feeds: Feeds
+) -> None:
+    remember(engine, etag='"v1"', consecutive_failures=2, last_failure="timed out")
+    feeds.answers["alpha"] = NotModified()
+
+    cycle(engine, source())
+
+    assert states(engine)["alpha"].last_failure is None
+
+
+def test_the_reason_that_is_kept_has_a_length(engine: Engine, feeds: Feeds, logs: Logs) -> None:
+    # The name of a site that a feed redirects to is part of a reason, and as long as the
+    # site likes.
+    feeds.answers["alpha"] = FetchError("redirect to another site: " + "a" * 250 + ".example")
+
+    cycle(engine, source())
+
+    kept = states(engine)["alpha"].last_failure
+    assert kept is not None
+    assert len(kept) == worker.REASON_LENGTH == 200
+    assert kept.startswith("redirect to another site: aaaa")
+    # The log has it whole.
+    assert len(events(logs, "source failed")[0]["reason"]) > 200
+
+
+def test_an_error_nobody_expected_is_kept_without_its_words(engine: Engine, feeds: Feeds) -> None:
+    feeds.answers["alpha"] = RuntimeError(f"something with {PRIVATE_VALUE} in it")
+
+    cycle(engine, source())
+
+    assert states(engine)["alpha"].last_failure == "unexpected error"
 
 
 def test_a_failure_is_logged_with_its_reason(engine: Engine, feeds: Feeds, logs: Logs) -> None:
@@ -1710,6 +1761,35 @@ def test_it_reports_the_sources_it_starts_with(
     assert logs[0] == {"event": "sources loaded", "log_level": "info", "total": 3, "enabled": 2}
 
 
+def test_it_keeps_what_a_page_may_say_of_every_source_of_the_file(
+    settings: Settings, engine: Engine, feeds: Feeds
+) -> None:
+    write_sources(
+        settings,
+        text=(
+            "- {id: a, adapter: rss, url: 'https://a.example/', category: news}\n"
+            "- {id: b, adapter: rss, url: 'https://b.example/', category: gov, enabled: false}\n"
+            "- {id: kev, adapter: kev_json, url: 'https://kev.example/', category: vuln-data}\n"
+        ),
+    )
+    feeds.answers["kev"] = catalog(1)
+    # Remembered from a time when the file listed it.
+    remember(engine, "gone", last_success_at=NOW)
+
+    worker.run(settings, once=True)
+
+    kept = states(engine)
+    assert {name: (one.kind, one.category, one.enabled) for name, one in kept.items()} == {
+        "a": ("items", "news", True),
+        # Switched off: never polled, and there all the same, as what it is.
+        "b": ("items", "gov", False),
+        "kev": ("signals", "vuln-data", True),
+    }
+    assert kept["b"].last_success_at is None
+    assert kept["a"].last_success_at is not None
+    assert "b" not in feeds.polled
+
+
 def test_it_does_not_start_with_a_rejected_sources_file(settings: Settings, feeds: Feeds) -> None:
     with pytest.raises(SourcesError):
         worker.run(settings, once=True)
@@ -1736,6 +1816,28 @@ def test_the_loop_keeps_going_and_picks_up_a_changed_sources_file(
     assert events(logs, "sources reloaded") == [
         {"event": "sources reloaded", "log_level": "info", "total": 2, "enabled": 2}
     ]
+
+
+@pytest.mark.usefixtures("quick")
+def test_a_source_that_leaves_the_file_leaves_what_a_page_can_say(
+    settings: Settings, engine: Engine, feeds: Feeds
+) -> None:
+    write_sources(settings, "alpha", "beta")
+
+    async def scenario(_stop: asyncio.Event) -> None:
+        await until(lambda: states(engine).keys() == {"alpha", "beta"})
+        await until(lambda: sorted(feeds.polled) == ["alpha", "beta"])
+        address = "https://beta.example/feed"
+        off = f"- {{id: beta, adapter: rss, url: '{address}', category: gov, enabled: false}}\n"
+        write_sources(settings, text=off)
+        await until(lambda: states(engine).keys() == {"beta"})
+
+    serving(settings, scenario)
+
+    beta = states(engine)["beta"]
+    # What the file says of it now, and what was remembered of its one poll.
+    assert (beta.category, beta.enabled) == ("gov", False)
+    assert beta.last_success_at is not None
 
 
 @pytest.mark.usefixtures("quick")
@@ -1789,8 +1891,14 @@ def test_it_stops_at_once_even_in_the_middle_of_a_fetch(
     serving(settings, scenario)
 
     assert time.monotonic() - started < 2
-    # Being interrupted is not a failure of the source.
-    assert states(engine) == {}
+    # Being interrupted is not a failure of the source: its row is the one it had before
+    # the fetch, of a source that was never polled.
+    [alpha] = states(engine).values()
+    assert (alpha.last_success_at, alpha.consecutive_failures, alpha.last_failure) == (
+        None,
+        0,
+        None,
+    )
     assert logs[-1] == {"event": "worker stopped", "log_level": "info"}
 
 

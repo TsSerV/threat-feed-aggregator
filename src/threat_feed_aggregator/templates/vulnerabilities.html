@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_items.html" import credit, keys, known %}
+{% from "_items.html" import credit, keys, known, out_of_date, stale %}
 {% block title %}Vulnerabilities{% endblock %}
 {% block scripts %}
 <script src="/static/app.js" defer></script>
@@ -7,7 +7,10 @@
 {% block main %}
 <h1>Vulnerabilities</h1>
 {% if notice %}
-<p class="notice" role="status">{{ notice }}</p>
+{{ stale(notice) -}}
+{% endif %}
+{% if not_read %}
+{{ out_of_date(not_read) -}}
 {% endif %}
 {% if cards %}
 <p class="summary">{{ summary }}</p>

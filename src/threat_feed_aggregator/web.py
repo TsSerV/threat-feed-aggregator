@@ -76,6 +76,7 @@ from threat_feed_aggregator.state import (
 from threat_feed_aggregator.store import (
     NamedCves,
     Others,
+    SourceHealth,
     latest_success,
     load_cves_named_since,
     load_cves_of,
@@ -83,6 +84,8 @@ from threat_feed_aggregator.store import (
     load_feed,
     load_items_naming,
     load_kinds,
+    load_source_health,
+    load_stale_signals,
 )
 
 log = structlog.stdlib.get_logger()
@@ -138,6 +141,8 @@ MAX_TAGS = 5
 MAX_OTHERS = 5
 # Every source is tried at least once a day, so a day without one success is an outage.
 STALE_AFTER = timedelta(hours=24)
+# The Sources view counts the items that a feed gave in this time.
+GIVEN_LATELY = timedelta(days=7)
 # The Feed view shows this many items on a page.
 PAGE_SIZE = 50
 
@@ -723,6 +728,108 @@ def _wait(seconds: int) -> str:
     return _count(-(-seconds // 60), "minute")
 
 
+@dataclass(frozen=True)
+class Moment:
+    """A moment as a page writes it: for a program, in full for whoever points at it, and
+    as how long ago it was.
+    """
+
+    iso: str
+    title: str
+    age: str
+
+
+@dataclass(frozen=True)
+class SourceRow:
+    """A source as the Sources view shows it."""
+
+    id: str
+    # Its category and, for a feed, how many items it gave lately.
+    meta: str
+    # That its last polls failed, in words: empty for a source that does not fail, and for
+    # one that is switched off, whose failures are the operator's to know.
+    failed: str
+    # Why the last poll failed, in the words of the worker. Empty where no reason was kept.
+    reason: str
+    # The sources file has it switched off.
+    off: bool
+    # When it was last read without an error.
+    read: Moment | None
+    # How far away its next poll is. Empty where it is due, or was when it was switched off.
+    next: str
+
+
+def _until(wait: timedelta) -> str:
+    """How far away a moment is, in the units of `_age`. Empty for less than a minute."""
+    minutes = int(wait.total_seconds() // 60)
+    if minutes < 1:
+        return ""
+    if minutes < 60:
+        return f"in {minutes} min"
+    hours = minutes // 60
+    return f"in {hours} h" if hours < 24 else f"in {hours // 24} d"
+
+
+def _needs_a_look(source: SourceHealth) -> tuple[int, int, str]:
+    """Where a source stands in the Sources view: what fails first, the more failures the
+    higher, then what was never read, then what is read, and last what is switched off.
+    Within each, by id.
+    """
+    if not source.enabled:
+        return (3, 0, source.source_id)
+    if source.consecutive_failures:
+        return (0, -source.consecutive_failures, source.source_id)
+    return (1 if source.last_success_at is None else 2, 0, source.source_id)
+
+
+def _source_row(source: SourceHealth, now: datetime) -> SourceRow:
+    said = [source.category] if source.category else []
+    if source.kind == "items":
+        # A catalog of vulnerability data gives no items to count.
+        given = _count(source.items, "item") if source.items else "no items"
+        said.append(f"{given} in the last {GIVEN_LATELY.days} days")
+    failures = source.consecutive_failures if source.enabled else 0
+    failed = ""
+    if failures:
+        failed = "The last poll failed" if failures == 1 else f"The last {failures} polls failed"
+    read = source.last_success_at
+    return SourceRow(
+        id=source.source_id,
+        meta=" · ".join(said),
+        failed=failed,
+        reason=source.last_failure or "",
+        off=not source.enabled,
+        read=(
+            Moment(read.isoformat(), f"{read:%Y-%m-%d %H:%M} UTC", _age(now - read))
+            if read
+            else None
+        ),
+        next=_until(source.next_poll_at - now) if source.next_poll_at else "",
+    )
+
+
+def _sources_summary(rows: Sequence[SourceRow]) -> str:
+    summary = f"{_count(len(rows), 'source')}."
+    for number, state in (
+        (sum(bool(row.failed) for row in rows), "failing"),
+        (sum(row.off for row in rows), "switched off"),
+    ):
+        if number:
+            summary += f" {number} {'is' if number == 1 else 'are'} {state}."
+    return summary
+
+
+def _not_read(names: Sequence[str]) -> str:
+    """That the catalogs of those names have not been read, as the start of a sentence.
+    Empty for no name.
+    """
+    if not names:
+        return ""
+    if len(names) == 1:
+        return f"{names[0]} has not been read"
+    return f"{', '.join(names[:-1])} and {names[-1]} have not been read"
+
+
 def _stale_notice(read_at: datetime | None, now: datetime) -> str | None:
     if read_at is None or now - read_at <= STALE_AFTER:
         return None
@@ -961,11 +1068,13 @@ def create_app(
             exploited, scores = load_kev(connection, listed), load_epss(connection, listed)
             records = load_nvd(connection, listed)
             read_at = latest_success(connection, "items")
+            stale = load_stale_signals(connection, before=now - STALE_AFTER)
         context = {
             "view": "vulnerabilities",
             "cards": [_card(group, now, exploited, scores, records) for group in named],
             "summary": _cves_summary(len(listed), total),
             "notice": _stale_notice(read_at, now),
+            "not_read": _not_read(stale),
             "never_read": read_at is None,
         }
         return templates.TemplateResponse(request, "vulnerabilities.html", context)
@@ -982,6 +1091,7 @@ def create_app(
             )
             score = load_epss(connection, [cve_id]).get(cve_id)
             record = load_nvd(connection, [cve_id]).get(cve_id)
+            stale = load_stale_signals(connection, before=now - STALE_AFTER)
         if not items:
             # Only a CVE that a stored item names has a page. The id is then one that was
             # read from the database, in the one form ids are stored in.
@@ -1012,8 +1122,21 @@ def create_app(
                 for item in items
             ],
             "summary": _cve_summary(len(items), total),
+            "not_read": _not_read(stale),
         }
         return templates.TemplateResponse(request, "cve.html", context)
+
+    @app.get("/sources")
+    def sources(request: Request) -> Response:
+        """How each source is doing. What the worker wrote is read and nothing else: the
+        dashboard has neither the sources file nor the address of a source.
+        """
+        now = clock()
+        with engine.connect() as connection:
+            health = load_source_health(connection, since=now - GIVEN_LATELY)
+        rows = [_source_row(source, now) for source in sorted(health, key=_needs_a_look)]
+        context = {"view": "sources", "sources": rows, "summary": _sources_summary(rows)}
+        return templates.TemplateResponse(request, "sources.html", context)
 
     @contextmanager
     def waiting() -> Iterator[None]:

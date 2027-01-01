@@ -21,6 +21,7 @@ from threat_feed_aggregator.store import (
     Kinds,
     NamedCves,
     item_id,
+    keep_sources,
     latest_success,
     load_cves_named_since,
     load_cves_of,
@@ -28,7 +29,9 @@ from threat_feed_aggregator.store import (
     load_feed,
     load_items_naming,
     load_kinds,
+    load_source_health,
     load_source_states,
+    load_stale_signals,
     newest_row,
     save_source_state,
     store_entries,
@@ -424,6 +427,11 @@ def test_the_state_of_a_source_is_saved_and_read_back(connection: Connection) ->
         "consecutive_failures": 0,
         "next_poll_at": NOW,
         "kind": "items",
+        # What the sources file says of a source is not a poll's to write: a row that a
+        # poll makes is that of a source that is switched on, of a category not said yet.
+        "category": "",
+        "enabled": True,
+        "last_failure": None,
     }
 
 
@@ -433,7 +441,13 @@ def test_saving_again_replaces_every_field(connection: Connection) -> None:
 
     save_source_state(
         connection,
-        state(etag=None, last_modified=None, consecutive_failures=3, next_poll_at=later),
+        state(
+            etag=None,
+            last_modified=None,
+            consecutive_failures=3,
+            next_poll_at=later,
+            last_failure="HTTP 503",
+        ),
     )
 
     [saved] = load_source_states(connection).values()
@@ -442,6 +456,13 @@ def test_saving_again_replaces_every_field(connection: Connection) -> None:
     assert saved.last_success_at == EARLIER
     assert saved.consecutive_failures == 3
     assert saved.next_poll_at == later
+    assert saved.last_failure == "HTTP 503"
+
+    # A poll that worked takes the reason away.
+    save_source_state(connection, state())
+
+    [saved] = load_source_states(connection).values()
+    assert saved.last_failure is None
 
 
 def test_each_source_has_its_own_state(connection: Connection) -> None:
@@ -839,6 +860,20 @@ def test_the_latest_success_is_the_newest_of_the_sources_of_one_kind(
     assert latest_success(connection, "items") == NOW - timedelta(hours=5)
     assert latest_success(connection, "signals") == NOW
     assert latest_success(connection, "items").tzinfo is UTC  # type: ignore[union-attr]
+
+
+def test_a_source_that_is_switched_off_is_not_one_that_is_read(connection: Connection) -> None:
+    # Read a moment ago, and then switched off: it says nothing about the feeds that are on.
+    keep_sources(connection, [listed("on"), listed("off", enabled=False)])
+    save_source_state(connection, state("on", last_success_at=EARLIER))
+    save_source_state(connection, state("off", last_success_at=NOW))
+
+    assert latest_success(connection, "items") == EARLIER
+
+    # With nothing else on, no feed was ever read.
+    keep_sources(connection, [listed("off", enabled=False)])
+
+    assert latest_success(connection, "items") is None
 
 
 def test_the_kind_of_a_source_is_saved_with_its_state(connection: Connection) -> None:
@@ -1595,3 +1630,162 @@ def test_a_source_that_changed_its_category_is_one_source(connection: Connection
 
 def test_an_empty_database_has_no_kinds(connection: Connection) -> None:
     assert load_kinds(connection) == Kinds(categories=[], sources=[])
+
+
+# What the sources file says of a source, kept where the dashboard can read it
+
+
+def listed(name: str = "cert-example", **fields: object) -> Source:
+    said = {"id": name, "adapter": "rss", "url": f"https://{name}.example/rss", "category": "gov"}
+    return Source.model_validate(said | fields)
+
+
+def kept(connection: Connection) -> dict[str, tuple[str, str, bool]]:
+    return {
+        name: (saved.kind, saved.category, saved.enabled)
+        for name, saved in load_source_states(connection).items()
+    }
+
+
+def test_a_source_of_the_file_has_a_row_before_it_was_ever_polled(connection: Connection) -> None:
+    catalog = listed("kev", adapter="kev_json", category="vuln-data")
+
+    keep_sources(connection, [listed(), listed("news-example", category="news"), catalog])
+
+    assert kept(connection) == {
+        "cert-example": ("items", "gov", True),
+        "kev": ("signals", "vuln-data", True),
+        "news-example": ("items", "news", True),
+    }
+    never = load_source_states(connection)["cert-example"]
+    assert (never.last_success_at, never.consecutive_failures, never.next_poll_at) == (
+        None,
+        0,
+        None,
+    )
+    assert (never.etag, never.last_modified, never.last_failure) == (None, None, None)
+
+
+def test_what_was_remembered_about_a_source_that_stays_is_kept(connection: Connection) -> None:
+    save_source_state(connection, state(consecutive_failures=2, last_failure="timed out"))
+
+    keep_sources(connection, [listed(category="news", enabled=False)])
+
+    [saved] = load_source_states(connection).values()
+    # What the file says now, and everything that a poll wrote, as it was.
+    assert (saved.kind, saved.category, saved.enabled) == ("items", "news", False)
+    assert (saved.etag, saved.last_modified) == ('"abc"', "Wed, 16 Dec 2026 10:00:00 GMT")
+    assert (saved.last_success_at, saved.next_poll_at) == (EARLIER, NOW)
+    assert (saved.consecutive_failures, saved.last_failure) == (2, "timed out")
+
+
+def test_a_poll_leaves_what_the_file_says_of_a_source(connection: Connection) -> None:
+    keep_sources(connection, [listed(category="news", enabled=False)])
+
+    save_source_state(connection, state(consecutive_failures=1))
+
+    assert kept(connection) == {"cert-example": ("items", "news", False)}
+
+
+def test_a_source_that_left_the_file_has_no_row(connection: Connection) -> None:
+    save_source_state(connection, state("gone"))
+    save_source_state(connection, state("stays"))
+
+    keep_sources(connection, [listed("stays")])
+
+    assert load_source_states(connection).keys() == {"stays"}
+
+    # A file that lists nothing leaves nothing.
+    keep_sources(connection, [])
+
+    assert load_source_states(connection) == {}
+
+
+def test_the_kind_of_a_source_follows_its_adapter(connection: Connection) -> None:
+    keep_sources(connection, [listed("kev")])
+
+    keep_sources(connection, [listed("kev", adapter="kev_json", category="vuln-data")])
+
+    assert kept(connection) == {"kev": ("signals", "vuln-data", True)}
+
+
+# What the Sources view reads
+
+
+def test_the_health_of_every_source_is_read_with_what_it_gave_lately(
+    connection: Connection,
+) -> None:
+    week = NOW - timedelta(days=7)
+    news = listed("news-example", category="news")
+    keep_sources(
+        connection,
+        [listed(), news, listed("quiet"), listed("kev", adapter="kev_json", category="vuln-data")],
+    )
+    save_source_state(
+        connection,
+        state("news-example", consecutive_failures=3, last_failure="HTTP 503"),
+    )
+    store_entries(connection, CERT, [entry("a", published_at=NOW - timedelta(days=1))], now=NOW)
+    store_entries(
+        connection,
+        news,
+        [
+            entry("b", published_at=NOW - timedelta(hours=2)),
+            entry("c", published_at=week),
+            # Older than the week by a second, and of a source that is long gone.
+            entry("d", published_at=week - timedelta(seconds=1)),
+        ],
+        now=NOW,
+    )
+    store_entries(connection, listed("gone"), [entry("e", published_at=NOW)], now=NOW)
+
+    health = load_source_health(connection, since=week)
+
+    # By id, each with the items it gave since then. A source without a row is not listed.
+    assert [(one.source_id, one.items) for one in health] == [
+        ("cert-example", 1),
+        ("kev", 0),
+        ("news-example", 2),
+        ("quiet", 0),
+    ]
+    failing = health[2]
+    assert (failing.kind, failing.category, failing.enabled) == ("items", "news", True)
+    assert (failing.last_success_at, failing.next_poll_at) == (EARLIER, NOW)
+    assert (failing.consecutive_failures, failing.last_failure) == (3, "HTTP 503")
+    never = health[3]
+    assert (never.last_success_at, never.next_poll_at, never.last_failure) == (None, None, None)
+
+
+def test_no_source_has_no_health(connection: Connection) -> None:
+    assert load_source_health(connection, since=EARLIER) == []
+
+
+def test_a_catalog_is_stale_when_it_fails_and_was_last_read_before_a_time(
+    connection: Connection,
+) -> None:
+    day = NOW - timedelta(hours=24)
+    catalogs = [
+        listed(name, adapter="kev_json", category="vuln-data", enabled=name != "off")
+        for name in ("fails-for-long", "fails-since-today", "works", "never-read", "off", "zz-long")
+    ]
+    keep_sources(connection, [*catalogs, listed("feed")])
+    long_ago = day - timedelta(seconds=1)
+    remembered: dict[str, dict[str, object]] = {
+        "fails-for-long": {"last_success_at": long_ago, "consecutive_failures": 4},
+        "zz-long": {"last_success_at": long_ago - timedelta(days=9), "consecutive_failures": 1},
+        # Read within the day, so what it gave is not old yet.
+        "fails-since-today": {"last_success_at": day, "consecutive_failures": 4},
+        # Not failing: a catalog that is asked only when there is something to ask can
+        # be fine with an old date.
+        "works": {"last_success_at": long_ago, "consecutive_failures": 0},
+        # Nothing was ever read from it, so nothing that a page shows is out of date.
+        "never-read": {"last_success_at": None, "consecutive_failures": 4},
+        # Switched off by the operator, who knows.
+        "off": {"last_success_at": long_ago, "consecutive_failures": 4},
+    }
+    for name, left in remembered.items():
+        save_source_state(connection, state(name, kind="signals", **left))
+    # A feed is not vulnerability data.
+    save_source_state(connection, state("feed", last_success_at=long_ago, consecutive_failures=4))
+
+    assert load_stale_signals(connection, before=day) == ["fails-for-long", "zz-long"]

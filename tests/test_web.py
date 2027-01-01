@@ -25,7 +25,7 @@ import pytest
 import structlog
 import uvicorn
 from fastapi import FastAPI
-from sqlalchemy import event, select, update
+from sqlalchemy import event, insert, select, update
 from sqlalchemy.exc import OperationalError
 from starlette.types import Receive, Scope, Send
 
@@ -40,7 +40,13 @@ from threat_feed_aggregator.settings import Settings, load_settings
 from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.state import bookmark, load_states, mark_read
-from threat_feed_aggregator.store import item_id, newest_row, save_source_state, store_entries
+from threat_feed_aggregator.store import (
+    item_id,
+    keep_sources,
+    newest_row,
+    save_source_state,
+    store_entries,
+)
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 CERT = Source.model_validate(
@@ -571,6 +577,7 @@ def test_only_an_https_address_becomes_a_link(app: FastAPI, client: Browser) -> 
         "/",
         "/feed",
         "/vulnerabilities",
+        "/sources",
     ]
     for title in ("Script", "Plain", "Data"):
         assert f'<h2 class="item-title">{title}</h2>' in page
@@ -1043,7 +1050,11 @@ def test_data_that_has_gone_stale_is_pointed_out(
     if notice is None:
         assert "notice" not in page
     else:
-        assert f'<p class="notice" role="status">{notice}</p>' in page
+        # And where to look: the view that says how each source is doing.
+        assert (
+            f'<p class="notice" role="status">{notice} '
+            '<a href="/sources">Sources</a> says how each of them is doing.</p>'
+        ) in page
     # The items that are there are still shown.
     assert "https://news.example/a" in page
 
@@ -1088,6 +1099,7 @@ def test_the_real_clock_is_used_unless_another_is_given(settings: Settings) -> N
         ("/vulnerabilities/CVE-2026-1000", "/vulnerabilities"),
         ("/no-such-page", None),
         ("/feed?page=0", None),
+        ("/sources", "/sources"),
     ],
 )
 def test_every_page_leads_to_every_view_and_marks_the_one_it_belongs_to(
@@ -1101,14 +1113,18 @@ def test_every_page_leads_to_every_view_and_marks_the_one_it_belongs_to(
     today = '<li><a href="/"{}>Today</a></li>'
     feed = '<li><a href="/feed"{}>Feed</a></li>'
     vulnerabilities = '<li><a href="/vulnerabilities"{}>Vulnerabilities</a></li>'
+    sources = '<li><a href="/sources"{}>Sources</a></li>'
     mark = ' aria-current="page"'
-    # In this order: what to read now, everything, and then the CVEs.
+    # In this order: what to read now, everything, the CVEs, and last where it all comes
+    # from.
     assert (
         today.format(mark if current == "/" else "")
         + "\n"
         + feed.format(mark if current == "/feed" else "")
         + "\n"
         + vulnerabilities.format(mark if current == "/vulnerabilities" else "")
+        + "\n"
+        + sources.format(mark if current == "/sources" else "")
     ) in page
     assert page.count("aria-current") == (0 if current is None else 1)
 
@@ -1939,7 +1955,8 @@ def test_stale_data_is_pointed_out_on_the_vulnerabilities_page_too(
 
     assert (
         '<p class="notice" role="status">No source has been read for 30 hours. '
-        "Check that the worker is running.</p>"
+        'Check that the worker is running. <a href="/sources">Sources</a> says how each of '
+        "them is doing.</p>"
     ) in page
     assert "CVE-2026-1000" in page
 
@@ -4194,7 +4211,8 @@ def test_stale_data_is_pointed_out_in_the_feed_view_too(app: FastAPI, client: Br
 
     assert (
         '<p class="notice" role="status">No source has been read for 30 hours. '
-        "Check that the worker is running.</p>"
+        'Check that the worker is running. <a href="/sources">Sources</a> says how each of '
+        "them is doing.</p>"
     ) in page
     assert paths(page) == ["a"]
 
@@ -6364,3 +6382,381 @@ def test_clients_whose_address_is_not_known_wait_with_everyone_alone(
     for _ in range(20):
         assert sign_in(unknown, NOT_IT).status_code == 401
     assert sign_in(unknown, NOT_IT).status_code == 429
+
+
+# The Sources view
+
+
+def listed(name: str, **fields: object) -> Source:
+    said = {"id": name, "adapter": "rss", "url": f"https://{name}.example/rss", "category": "news"}
+    return Source.model_validate(said | fields)
+
+
+def catalog_source(name: str = "cisa-kev", **fields: object) -> Source:
+    return listed(name, adapter="kev_json", category="vuln-data", **fields)
+
+
+def polled(app: FastAPI, source: Source, **left: object) -> None:
+    """Write what a poll of a source left, as the worker would."""
+    state = SourceState(
+        source_id=source.id, kind=source.kind, **({"consecutive_failures": 0} | left)
+    )
+    with app.state.engine.begin() as connection:
+        save_source_state(connection, state)
+
+
+def in_the_file(app: FastAPI, *sources: Source) -> None:
+    """Write what the sources file says, as the worker does when it reads the file."""
+    with app.state.engine.begin() as connection:
+        keep_sources(connection, list(sources))
+
+
+def source_rows(page: str) -> dict[str, list[str]]:
+    """Each source of the page with the lines of its row as text, in the order of the page."""
+    rows = re.findall(r'<li class="source[^"]*">(.*?)</li>', page, flags=re.DOTALL)
+    found = {}
+    for row in rows:
+        lines = [re.sub(r"<[^>]+>", "", line).strip() for line in row.strip().splitlines()]
+        found[lines[0]] = lines[1:]
+    return found
+
+
+def ago(**time: float) -> datetime:
+    return NOW - timedelta(**time)
+
+
+def test_the_sources_view_says_how_each_source_is_doing(app: FastAPI, client: Browser) -> None:
+    fine, failing = listed("bleepingcomputer"), listed("krebs")
+    never, off = listed("new-feed", category="analysis"), listed("old-feed", enabled=False)
+    catalog = catalog_source()
+    in_the_file(app, fine, failing, never, off, catalog)
+    polled(app, fine, last_success_at=ago(minutes=12), next_poll_at=NOW + timedelta(minutes=48))
+    polled(
+        app,
+        failing,
+        last_success_at=ago(hours=3),
+        consecutive_failures=3,
+        last_failure="HTTP 503",
+        next_poll_at=NOW + timedelta(hours=2),
+    )
+    polled(app, off, last_success_at=ago(days=3), next_poll_at=ago(days=3))
+    polled(app, catalog, last_success_at=ago(minutes=30), next_poll_at=NOW + timedelta(minutes=30))
+    add_items(app, entry("a"), entry("b", minutes_ago=3 * 24 * 60), source=fine)
+    add_items(app, entry("c", minutes_ago=8 * 24 * 60), source=fine)
+    add_items(app, entry("d"), source=failing)
+
+    response = client.get("/sources")
+
+    assert response.status_code == 200
+    page = response.text
+    assert "<title>Sources - Threat Feed Aggregator</title>" in page
+    assert "<h1>Sources</h1>" in page
+    assert '<p class="summary">5 sources. 1 is failing. 1 is switched off.</p>' in page
+    # What needs a look comes first: the one that fails, then the one that was never read.
+    # Then those that are read, by their ids, and last the one that is switched off.
+    assert source_rows(page) == {
+        "krebs": [
+            "news · 1 item in the last 7 days",
+            "The last 3 polls failed: HTTP 503. Last read 3 h ago. Next try in 2 h.",
+        ],
+        "new-feed": ["analysis · no items in the last 7 days", "Not read yet."],
+        "bleepingcomputer": [
+            "news · 2 items in the last 7 days",
+            "Read 12 min ago. Next in 48 min.",
+        ],
+        # A catalog of vulnerability data gives no items to count.
+        "cisa-kev": ["vuln-data", "Read 30 min ago. Next in 30 min."],
+        "old-feed": ["news · no items in the last 7 days", "Switched off. Last read 3 d ago."],
+    }
+    assert list(source_rows(page)) == [
+        "krebs",
+        "new-feed",
+        "bleepingcomputer",
+        "cisa-kev",
+        "old-feed",
+    ]
+
+
+def test_a_row_of_the_sources_view_is_a_heading_and_two_lines(
+    app: FastAPI, client: Browser
+) -> None:
+    feed = listed("krebs")
+    in_the_file(app, feed)
+    polled(
+        app,
+        feed,
+        last_success_at=ago(hours=3),
+        consecutive_failures=2,
+        last_failure="timed out",
+        next_poll_at=NOW + timedelta(minutes=90),
+    )
+
+    page = client.get("/sources").text
+
+    # That it fails is said in words and set apart by weight, not by a colour alone. The
+    # moment of the last read is there in full for whoever points at it.
+    assert (
+        '<li class="source failing">\n'
+        '<h2 class="source-id">krebs</h2>\n'
+        '<p class="item-meta">news · no items in the last 7 days</p>\n'
+        '<p class="source-state"><strong class="failing">The last 2 polls failed</strong>: '
+        'timed out. Last read <time datetime="2026-12-18T09:00:00+00:00" '
+        'title="2026-12-18 09:00 UTC">3 h ago</time>. Next try in 1 h.</p>\n'
+        "</li>"
+    ) in page
+
+
+@pytest.mark.parametrize(
+    ("left", "said"),
+    [
+        # One failure, and a source that was never read.
+        (
+            {"consecutive_failures": 1, "last_failure": "the host cannot be resolved"},
+            "The last poll failed: the host cannot be resolved. Never read.",
+        ),
+        # A failure from before reasons were kept: the log has it.
+        (
+            {"consecutive_failures": 4, "last_success_at": ago(days=2)},
+            "The last 4 polls failed. The log of the worker says why. Last read 2 d ago.",
+        ),
+        # Due: the worker gets to it with its next round, so there is no time to name.
+        ({"last_success_at": ago(minutes=61), "next_poll_at": ago(minutes=1)}, "Read 1 h ago."),
+        ({"last_success_at": ago(seconds=20), "next_poll_at": NOW}, "Read just now."),
+        ({"last_success_at": ago(minutes=5)}, "Read 5 min ago."),
+        # An hour begins with its sixtieth minute.
+        (
+            {"last_success_at": ago(hours=2), "next_poll_at": NOW + timedelta(minutes=59)},
+            "Read 2 h ago. Next in 59 min.",
+        ),
+        (
+            {"last_success_at": ago(hours=2), "next_poll_at": NOW + timedelta(minutes=60)},
+            "Read 2 h ago. Next in 1 h.",
+        ),
+        # Less than a minute away is now, and days are days.
+        (
+            {"last_success_at": ago(hours=2), "next_poll_at": NOW + timedelta(seconds=59)},
+            "Read 2 h ago.",
+        ),
+        (
+            {
+                "last_success_at": ago(hours=2),
+                "next_poll_at": NOW + timedelta(hours=23, minutes=59),
+            },
+            "Read 2 h ago. Next in 23 h.",
+        ),
+        (
+            {
+                "consecutive_failures": 9,
+                "last_failure": "HTTP 404",
+                "last_success_at": ago(days=40),
+                "next_poll_at": NOW + timedelta(days=1),
+            },
+            "The last 9 polls failed: HTTP 404. Last read 40 d ago. Next try in 1 d.",
+        ),
+    ],
+)
+def test_the_state_of_a_source_in_words(
+    left: dict[str, object], said: str, app: FastAPI, client: Browser
+) -> None:
+    feed = listed("feed")
+    in_the_file(app, feed)
+    polled(app, feed, **left)
+
+    assert source_rows(client.get("/sources").text)["feed"][1] == said
+
+
+def test_of_the_sources_that_fail_the_one_that_fails_longest_stands_first(
+    app: FastAPI, client: Browser
+) -> None:
+    names = {"a-fails-once": 1, "m-fails-most": 9, "z-fails-often": 5, "b-fails-often": 5}
+    in_the_file(app, *(listed(name) for name in names), listed("fine"))
+    for name, failures in names.items():
+        polled(app, listed(name), consecutive_failures=failures, last_failure="timed out")
+    polled(app, listed("fine"), last_success_at=ago(minutes=1))
+
+    # By how many polls in a row failed, and of the same number by id.
+    assert list(source_rows(client.get("/sources").text)) == [
+        "m-fails-most",
+        "b-fails-often",
+        "z-fails-often",
+        "a-fails-once",
+        "fine",
+    ]
+
+
+def test_a_source_that_is_switched_off_is_not_counted_as_failing(
+    app: FastAPI, client: Browser
+) -> None:
+    off = listed("old-feed", enabled=False)
+    in_the_file(app, off, listed("fine"))
+    polled(app, off, consecutive_failures=7, last_failure="HTTP 410")
+    polled(app, listed("fine"), last_success_at=ago(minutes=1))
+
+    page = client.get("/sources").text
+
+    # The operator switched it off and knows why. What it last did is still said.
+    assert '<p class="summary">2 sources. 1 is switched off.</p>' in page
+    assert '<li class="source off">' in page
+    assert "failing" not in page
+    assert source_rows(page)["old-feed"][1] == "Switched off. Never read."
+
+
+@pytest.mark.parametrize(
+    ("failing", "off", "summary"),
+    [
+        (0, 0, "3 sources."),
+        (2, 0, "3 sources. 2 are failing."),
+        (0, 2, "3 sources. 2 are switched off."),
+        (1, 1, "3 sources. 1 is failing. 1 is switched off."),
+    ],
+)
+def test_the_sources_view_sums_up(
+    failing: int, off: int, summary: str, app: FastAPI, client: Browser
+) -> None:
+    sources = [listed(f"feed-{number}", enabled=number >= off) for number in range(3)]
+    in_the_file(app, *sources)
+    for source in sources[3 - failing :]:
+        polled(app, source, consecutive_failures=1, last_failure="timed out")
+
+    assert f'<p class="summary">{summary}</p>' in client.get("/sources").text
+
+
+def test_one_source_is_one_source(app: FastAPI, client: Browser) -> None:
+    in_the_file(app, listed("only"))
+
+    assert '<p class="summary">1 source.</p>' in client.get("/sources").text
+
+
+def test_the_sources_view_before_the_worker_has_started(client: Browser) -> None:
+    response = client.get("/sources")
+
+    assert response.status_code == 200
+    assert (
+        '<p class="empty">No source is listed yet. The worker lists them when it starts.</p>'
+        in (response.text)
+    )
+    assert "summary" not in response.text
+
+
+def test_the_sources_view_shows_what_it_reads_as_text(app: FastAPI, client: Browser) -> None:
+    # Ids and categories come from the sources file through the worker, which checks them,
+    # and a reason is the worker's own words. A page trusts none of that: the database may
+    # have been written by something else.
+    hostile = '<script>alert("1")</script>'
+    with app.state.engine.begin() as connection:
+        connection.execute(
+            insert(SourceState).values(
+                source_id=f"id {hostile}",
+                kind="items",
+                category=f"category {hostile}",
+                consecutive_failures=1,
+                last_failure=f"reason {hostile}",
+            )
+        )
+
+    page = client.get("/sources").text
+
+    assert "<script" not in page
+    for field in ("id", "category", "reason"):
+        assert f"{field} &lt;script&gt;alert(&#34;1&#34;)&lt;/script&gt;" in page
+
+
+def test_the_sources_view_needs_no_script_and_names_no_address(
+    app: FastAPI, client: Browser
+) -> None:
+    feed = listed("krebs")
+    in_the_file(app, feed)
+    polled(app, feed, last_success_at=ago(minutes=5))
+
+    page = client.get("/sources").text
+
+    # Nothing to mark and no list of articles to move through.
+    assert "<script" not in page
+    assert "<form" not in page
+    # The address of a source never reaches the database that the dashboard reads.
+    assert "krebs.example" not in page
+    assert "https://" not in page
+
+
+def test_the_sources_view_changes_nothing(app: FastAPI, client: Browser) -> None:
+    feed = listed("krebs")
+    in_the_file(app, feed)
+    polled(app, feed, last_success_at=ago(minutes=5), consecutive_failures=2, last_failure="x")
+
+    def stored() -> list[tuple[object, ...]]:
+        with app.state.engine.connect() as connection:
+            return [tuple(row) for row in connection.execute(select(SourceState))]
+
+    before = stored()
+    assert client.get("/sources").status_code == 200
+
+    assert stored() == before
+    assert client.post("/sources").status_code == 405
+
+
+# Vulnerability data that has gone stale
+
+
+def test_a_catalog_that_fails_for_a_day_is_pointed_out_where_its_data_is_shown(
+    app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    sources_read(app)
+    catalog = catalog_source()
+    in_the_file(app, CERT, catalog)
+    polled(app, catalog, last_success_at=ago(hours=30), consecutive_failures=5, last_failure="x")
+
+    notice = (
+        '<p class="notice" role="status">Vulnerability data may be out of date: cisa-kev has not '
+        'been read for a day or more. <a href="/sources">Sources</a> says why.</p>'
+    )
+    for path in ("/vulnerabilities", "/vulnerabilities/CVE-2026-1000"):
+        assert notice in client.get(path).text
+    # The other views show articles, and say nothing of it.
+    for path in ("/", "/feed"):
+        assert "out of date" not in client.get(path).text
+
+
+@pytest.mark.parametrize(
+    ("names", "said"),
+    [
+        (["cisa-kev", "first-epss"], "cisa-kev and first-epss have not been read"),
+        (["cisa-kev", "first-epss", "nvd"], "cisa-kev, first-epss and nvd have not been read"),
+    ],
+)
+def test_several_stale_catalogs_are_named_together(
+    names: list[str], said: str, app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    catalogs = [catalog_source(name) for name in names]
+    in_the_file(app, *catalogs)
+    for catalog in catalogs:
+        polled(app, catalog, last_success_at=ago(days=2), consecutive_failures=1)
+
+    page = client.get("/vulnerabilities").text
+
+    assert f"Vulnerability data may be out of date: {said} for a day or more." in page
+
+
+@pytest.mark.parametrize(
+    "left",
+    [
+        # Read within the day.
+        {"last_success_at": ago(hours=23), "consecutive_failures": 3},
+        # Old, and not failing: NVD is asked only while there is something to ask.
+        {"last_success_at": ago(days=9), "consecutive_failures": 0},
+        # Never read: nothing that the page shows came from it.
+        {"consecutive_failures": 3},
+    ],
+)
+def test_a_catalog_that_is_not_stale_is_not_pointed_out(
+    left: dict[str, object], app: FastAPI, client: Browser
+) -> None:
+    add_items(app, entry(cves=("CVE-2026-1000",)))
+    sources_read(app)
+    catalog = catalog_source()
+    in_the_file(app, CERT, catalog)
+    polled(app, catalog, **left)
+
+    for path in ("/vulnerabilities", "/vulnerabilities/CVE-2026-1000"):
+        assert "notice" not in client.get(path).text
