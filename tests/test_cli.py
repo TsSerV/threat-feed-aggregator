@@ -56,7 +56,7 @@ def test_the_worker_can_run_one_round(capsys: pytest.CaptureFixture[str]) -> Non
     # The example profile: how much it holds, and nothing of what.
     assert (profile["event"], profile["products"], profile["muted_keywords"]) == (
         "profile loaded",
-        2,
+        6,
         0,
     )
     assert set(profile) == {

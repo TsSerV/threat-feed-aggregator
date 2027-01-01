@@ -43,6 +43,7 @@ from threat_feed_aggregator.store import load_source_states, save_source_state, 
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 PRIVATE_VALUE = "hunter2"
+FEEDS = Path(__file__).parent / "fixtures" / "feeds"
 
 type Answer = bytes | Fetched | NotModified | Exception | Callable[[str], Any]
 type Logs = list[MutableMapping[str, Any]]
@@ -359,6 +360,72 @@ def test_a_source_is_fetched_and_its_entries_are_stored(engine: Engine, feeds: F
     with engine.connect() as connection:
         assert set(connection.scalars(select(Item.source_id))) == {"alpha"}
         assert set(connection.scalars(select(Item.first_seen_at))) == {NOW}
+
+
+@pytest.mark.parametrize(
+    ("name", "stored"),
+    [
+        (
+            "blogger.atom",
+            [
+                (
+                    "https://releases.example/2026/12/stable-channel-update-for-desktop.html",
+                    "Stable Channel Update for Desktop",
+                    "The Stable channel has been updated to 200.0.1000.10 for Windows, Mac and "
+                    "Linux. This update includes 2 security fixes. [1000] High CVE-2026-1000: Use "
+                    "after free in Example. Reported by a researcher on 2026-12-01",
+                    ["CVE-2026-1000"],
+                ),
+                (
+                    "https://releases.example/2026/12/dev-channel-update-for-exampleos.html",
+                    "Dev Channel Update for ExampleOS / ExampleOS Flex",
+                    "The Dev channel is being updated to OS version 16000.10.0 for most devices.",
+                    [],
+                ),
+            ],
+        ),
+        (
+            "jekyll.atom",
+            [
+                (
+                    "https://research.example/2026/12/racing-the-scheduler.html",
+                    # A title that the feed marks as html is read as html.
+                    "Racing the scheduler: a flaw in Example & friends",
+                    "The race condition CVE-2026-1000 can be triggered through two packets that "
+                    "arrive at once.",
+                    ["CVE-2026-1000"],
+                ),
+                (
+                    "https://research.example/2026/12/testing-a-format.html",
+                    "Testing a format that is everywhere, Part 1",
+                    "A look at how a library that everything links against is tested.",
+                    [],
+                ),
+            ],
+        ),
+    ],
+)
+def test_a_feed_in_a_form_that_a_site_of_the_catalog_sends_is_stored_as_plain_text(
+    name: str, stored: list[tuple[str, str, str, list[str]]], engine: Engine, feeds: Feeds
+) -> None:
+    feeds.answers["alpha"] = (FEEDS / name).read_bytes()
+
+    cycle(engine, source(), now=datetime(2026, 12, 31, 12, 0, tzinfo=UTC))
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            select(Item.url, Item.title, Item.excerpt, Item.id).order_by(Item.published_at.desc())
+        ).all()
+        named = {
+            item: list(
+                connection.scalars(
+                    select(ItemCve.cve_id).where(ItemCve.item_id == item).order_by(ItemCve.position)
+                )
+            )
+            for _url, _title, _excerpt, item in rows
+        }
+    assert [(url, title, excerpt, named[item]) for url, title, excerpt, item in rows] == stored
+    assert states(engine)["alpha"].consecutive_failures == 0
 
 
 def test_a_poll_that_worked_is_remembered(engine: Engine, feeds: Feeds) -> None:

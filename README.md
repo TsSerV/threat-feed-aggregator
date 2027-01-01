@@ -83,9 +83,15 @@ The dashboard listens on your own machine only, which is why it asks for no pass
 last point of the list below says how to have a login all the same.
 
 Then make it yours: `config/sources.yaml` lists the feeds, and any RSS or Atom feed with an
-`https` address can be added. The file is git-ignored, and the worker picks up a change
-within a minute or so. `config/profile.yaml` lists the products you run, and the copy you
-made holds two examples: [Your stack](#your-stack) says how to put your own there.
+`https` address can be added. Your copy holds twenty-two feeds. Nine are switched on: four
+news sites, two CERTs, and the security notices of AWS, Kubernetes and HashiCorp. The
+others wait for `enabled: true`: the advisories of Microsoft, Elastic, Jenkins, Python and
+Oracle, the releases of Chrome, the post-mortems of Cloudflare, and the blogs of six
+research teams. The file is git-ignored, and the worker picks up a change within a minute
+or so. `config/profile.yaml` lists the products you run, and the copy you
+made holds a few examples that the feeds write about in most weeks, so an article that
+names one shows why it stands where it does: [Your stack](#your-stack) says how to put
+your own there.
 
 The severity scores come from the NVD, which answers 5 requests in 30 seconds. The CVEs
 named last are asked about first and have their score within seconds; the older ones follow

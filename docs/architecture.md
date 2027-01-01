@@ -115,16 +115,16 @@ NVD is a catalog that is asked in another way: not for one document, but once fo
 
 ### Default catalog
 
-The catalog ships in `config.example/sources.yaml`. Every entry can be switched off, and any RSS or Atom feed can be added. The file carries a part of the catalog today: the three sources of vulnerability data, BleepingComputer, CERT-UA and the AWS Security Bulletins. With those the quick start shows news within seconds and, because nearly every bulletin of AWS names a CVE, vulnerabilities with their signals too. A source joins the file when its address has been read through the fetcher and its adapter.
+The catalog ships in `config.example/sources.yaml`: 25 sources, of which a first start reads twelve. Every entry can be switched off, and any RSS or Atom feed can be added. A source is in the file only after its address was read through the fetcher and its adapter, and all of them were on 2027-01-01. What is switched on is what a first day needs: the three sources of vulnerability data, four news sites, two CERTs, and three vendors that post a few times a month: the bulletins of AWS, nearly every one of which names a CVE, the CVE feed of Kubernetes and the bulletins of HashiCorp. So the quick start shows news within seconds and vulnerabilities with their signals too. What is switched off is there to be switched on. Some of it is for whoever runs one product: the advisories of Elastic, Jenkins, Python and Oracle. Two vendor feeds flood a page: one entry for every CVE in a product of Microsoft, and a post for every channel of Chrome. The rest are the long reads of research teams and the post-mortems of Cloudflare, which are shown whatever their score, as the news is.
 
 | Category | Sources | Notes |
 |---|---|---|
 | `vuln-data` | CISA KEV, NVD, EPSS | NVD works without a key at 5 requests per 30 seconds; a free key raises the limit to 50, and is given to `worker` as `TFA_NVD_API_KEY`, or in a file named by `TFA_NVD_API_KEY_FILE` (§9). EPSS is read from the daily file, which FIRST publishes at about 13:30 UTC; a poll that finds the same file again costs two short requests. |
-| `gov` | CERT-UA, NCSC UK | |
+| `gov` | CERT-UA, NCSC UK | Tier 1 |
 | `news` | BleepingComputer, The Record, SecurityWeek, KrebsOnSecurity | |
-| `analysis` | Vendor and research blogs, for example Google Project Zero, Cisco Talos, Unit 42, The DFIR Report | Opt-in |
-| `postmortem` | Incident write-ups | Detected by keyword rule across all sources (§5); dedicated sources are opt-in |
-| `vendor` | AWS Security Bulletins, MSRC Security Update Guide, Chrome Releases | Apple publishes no feed, so it waits for `html_list` |
+| `analysis` | Off: Google Project Zero, Cisco Talos, Unit 42, The DFIR Report, Datadog Security Labs, the Microsoft Security Blog | |
+| `postmortem` | Off: the post-mortems of Cloudflare | Incident write-ups are detected by keyword rule across all sources (§5). Every article of a feed of this category counts as one, so the category is for a feed that carries nothing else, as this part of Cloudflare's blog does |
+| `vendor` | AWS Security Bulletins, the official CVE feed of Kubernetes, the security bulletins of HashiCorp. Off: the security announcements of Elastic, Jenkins and Python, the Critical Patch Updates of Oracle, MSRC Security Update Guide, Chrome Releases | Tier 1. Apple publishes no feed, so it waits for `html_list`. Atlassian and Sonatype publish none either |
 
 ---
 
@@ -208,6 +208,7 @@ weights:
 - `thresholds` and `weights` are optional, key by key: what the file leaves out keeps its default, which the table below gives. A threshold lies between 0 and 1000 and `feed` is not above `priority`. A weight lies between 0 and 1000, and `muted`, the one that takes away, between -1000 and 0.
 - The whole file is checked before any of it is used, like the sources file: an unknown key, a key given twice, a value of another type than the key expects, a name that two products share. A profile holds at most 500 products, each with at most 50 aliases and 20 CPE names. Without the file the profile is empty, nothing matches, and the dashboard is a plain reader.
 - The file is private: it lists what its owner runs. A message about a mistake names the place, such as `product 2 aliases 3`, and repeats neither a value nor a key of the file. A profile that is printed says how many products it holds and not which.
+- The example file lists a few products that the feeds of the catalog write about in most weeks: the Linux kernel, Kubernetes, Terraform, nginx, OpenSSH and PostgreSQL. They are there so that a first start shows what a match looks like, and are the first thing an operator replaces.
 
 ### Matching
 

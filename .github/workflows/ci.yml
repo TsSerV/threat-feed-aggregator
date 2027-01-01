@@ -167,7 +167,7 @@ jobs:
           cat worker.log
           # The worker read the profile of the example, of which the log says how much it holds
           # and nothing else, and it made its pass over the items that are too old to keep.
-          grep --quiet --extended-regexp '"products": *2,.*"event": *"profile loaded"' worker.log
+          grep --quiet --extended-regexp '"products": *6,.*"event": *"profile loaded"' worker.log
           grep --quiet '"event": *"old items deleted"' worker.log
           # The login. The example file switches it off, and all of the above ran without it.
           # Switched on and without a password, the dashboard is locked, healthy all the
