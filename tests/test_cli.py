@@ -33,6 +33,32 @@ def test_migrate_creates_the_database(tmp_path: Path, capsys: pytest.CaptureFixt
     assert log_lines(capsys)[-1]["event"] == "database is up to date"
 
 
+def test_migrate_says_which_migrations_it_runs_and_nothing_of_alembic_itself(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    migrations = Path(web.__file__).parent / "migrations" / "versions"
+
+    assert main(["migrate"]) == 0
+
+    events = [line["event"] for line in log_lines(capsys)]
+    running = [event for event in events if event.startswith("Running upgrade ")]
+    # One line for each migration, then the word that all went well, and no other line:
+    # what Alembic says of itself at every start is not there.
+    assert len(running) == len(list(migrations.glob("[0-9]*.py"))) > 0
+    assert events == [*running, "database is up to date"]
+
+
+def test_migrate_says_one_line_where_there_is_nothing_to_migrate(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["migrate"]) == 0
+    capsys.readouterr()
+
+    assert main(["migrate"]) == 0
+
+    assert [line["event"] for line in log_lines(capsys)] == ["database is up to date"]
+
+
 def test_a_role_that_fails_logs_one_line_and_exits_with_1(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

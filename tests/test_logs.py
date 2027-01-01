@@ -121,6 +121,26 @@ def test_console_lines_are_readable(capsys: pytest.CaptureFixture[str]) -> None:
     assert "role=worker" in err
 
 
+def test_alembic_says_which_migration_it_runs_and_not_what_it_says_at_every_start(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure(log_level="debug")
+    alembic = logging.getLogger("alembic.runtime.migration")
+
+    alembic.info("Context impl %s.", "SQLiteImpl")
+    alembic.info("Will assume %s DDL.", "transactional")
+    alembic.info("Running %s", "upgrade 0001 -> 0002, add a column")
+    alembic.debug("a detail that was asked for")
+    alembic.warning("something worth knowing")
+
+    # Only the two lines of every start are left out, whatever the level of the log.
+    assert [line["event"] for line in json_lines(capsys)] == [
+        "Running upgrade 0001 -> 0002, add a column",
+        "a detail that was asked for",
+        "something worth knowing",
+    ]
+
+
 def test_the_http_library_does_not_log_the_addresses_it_fetches(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

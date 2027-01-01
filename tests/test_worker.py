@@ -1,6 +1,5 @@
 import asyncio
 import gzip
-import itertools
 import json
 import math
 import os
@@ -72,8 +71,8 @@ class Feeds:
         self.answers: dict[str, Answer] = {}
         self.calls: list[tuple[str, str | None, str | None]] = []
         self.limits: dict[str, Limits] = {}
-        # Every request with its address, its own headers and the moment it was made.
-        self.sent: list[tuple[str, dict[str, str], float]] = []
+        # Every request with its address and its own headers.
+        self.sent: list[tuple[str, dict[str, str]]] = []
         self.seconds = 0.0
         self.in_flight = 0
         self.most_in_flight = 0
@@ -95,7 +94,7 @@ class Feeds:
         name = url.removeprefix("https://").partition(".")[0]
         self.calls.append((name, etag, last_modified))
         self.limits[name] = limits
-        self.sent.append((url, dict(headers or {}), time.monotonic()))
+        self.sent.append((url, dict(headers or {})))
         self.on_call(name)
         self.in_flight += 1
         self.most_in_flight = max(self.most_in_flight, self.in_flight)
@@ -164,9 +163,35 @@ def cycle(
     )
 
 
-def quickly(key: str | None = None, per_cycle: int = 5, spacing: float = 0.0) -> worker.NvdLookups:
-    """Lookups that do not wait between requests: a test has no rate limit to keep."""
-    return worker.NvdLookups(key=key, per_cycle=per_cycle, spacing=spacing)
+class Clock:
+    """A clock that a test sets. A wait moves it on and takes no time, so what a test
+    says of a pace does not depend on how busy the machine is.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        # Every wait that was asked for, in seconds.
+        self.waits: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+def quickly(
+    key: str | None = None, per_cycle: int = 5, spacing: float = 0.0, clock: Clock | None = None
+) -> worker.NvdLookups:
+    """Lookups that do not wait between requests: a test has no rate limit to keep. With
+    a clock they keep their distance on that clock, and wait no real time for it.
+    """
+    if clock is None:
+        return worker.NvdLookups(key=key, per_cycle=per_cycle, spacing=spacing)
+    return worker.NvdLookups(
+        key=key, per_cycle=per_cycle, spacing=spacing, clock=clock.time, sleep=clock.sleep
+    )
 
 
 # The shape of a key of NVD, and plain enough that no scanner for secrets takes it for one.
@@ -941,7 +966,7 @@ def test_a_lookup_asks_the_registry_address_for_one_cve(
     name_cves(engine, "b", 1, 3000, now=later)
     cycle(engine, nvd_source(url="https://nvd.example/cves/2.0/#top"), now=later)
 
-    assert [url for url, _headers, _moment in feeds.sent] == [
+    assert [url for url, _headers in feeds.sent] == [
         # What the address already asks for stays, and the CVE is added to it.
         f"https://nvd.example/rest/json/cves/2.0?token={PRIVATE_VALUE}&cveId=CVE-2026-1000",
         "https://nvd.example/rest/json/cves/2.0?cveId=CVE-2026-1000",
@@ -960,11 +985,11 @@ def test_the_key_goes_to_nvd_in_a_header_and_nowhere_else(
 
     cycle(engine, source("alpha"), kev_source(), nvd_source(), lookups=quickly(key=NVD_KEY))
 
-    for url, headers, _moment in feeds.sent:
+    for url, headers in feeds.sent:
         assert NVD_KEY not in url
         # The name NVD documents, in its own spelling.
         assert headers == ({"apiKey": NVD_KEY} if url.startswith("https://nvd.") else {})
-    assert len([url for url, _headers, _moment in feeds.sent if "nvd." in url]) == 2
+    assert len([url for url, _headers in feeds.sent if "nvd." in url]) == 2
     assert NVD_KEY not in repr(logs)
 
 
@@ -973,7 +998,7 @@ def test_without_a_key_no_header_is_sent(engine: Engine, feeds: Feeds, nvd: Nvd)
 
     cycle(engine, nvd_source())
 
-    assert [headers for _url, headers, _moment in feeds.sent] == [{}]
+    assert [headers for _url, headers in feeds.sent] == [{}]
 
 
 def test_the_key_is_not_shown_when_the_lookups_are_printed() -> None:
@@ -1403,25 +1428,44 @@ def test_lookups_keep_their_distance_within_a_cycle_and_from_one_cycle_to_the_ne
     engine: Engine, feeds: Feeds, nvd: Nvd
 ) -> None:
     name_cves(engine, "a", 1, *range(1000, 1006))
-    lookups = quickly(per_cycle=3, spacing=0.05)
+    clock = Clock()
+    lookups = quickly(per_cycle=3, spacing=6.6, clock=clock)
 
     cycle(engine, nvd_source(), lookups=lookups)
     cycle(engine, nvd_source(), now=NOW + timedelta(minutes=1), lookups=lookups)
 
-    moments = [moment for _url, _headers, moment in feeds.sent]
-    assert len(moments) == 6
-    gaps = [later - earlier for earlier, later in itertools.pairwise(moments)]
-    # A timer may fire a hair early. The distance is from the start of one to the start of the next.
-    assert min(gaps) >= 0.049
+    assert len(feeds.sent) == 6
+    # The first does not wait. Each of the others starts a whole distance after the start
+    # of the one before it, and so does the first of the second cycle.
+    assert clock.waits == pytest.approx([6.6] * 5)
+
+
+def test_the_time_since_the_last_lookup_counts_towards_the_distance(
+    engine: Engine, feeds: Feeds, nvd: Nvd
+) -> None:
+    name_cves(engine, "a", 1, 1000, 1001, 1002)
+    clock = Clock()
+    lookups = quickly(per_cycle=1, spacing=6.6, clock=clock)
+
+    cycle(engine, nvd_source(), lookups=lookups)
+    clock.now += 2.0
+    cycle(engine, nvd_source(), now=NOW + timedelta(minutes=1), lookups=lookups)
+    clock.now += 10.0
+    cycle(engine, nvd_source(), now=NOW + timedelta(minutes=2), lookups=lookups)
+
+    assert len(nvd.asked) == 3
+    # The second waits for what is left of the distance. The third comes when more than
+    # the distance has passed, and does not wait.
+    assert clock.waits == pytest.approx([4.6])
 
 
 def test_the_first_lookup_does_not_wait(engine: Engine, feeds: Feeds, nvd: Nvd) -> None:
     name_cves(engine, "a", 1, 1000)
-    started = time.monotonic()
+    clock = Clock()
 
-    cycle(engine, nvd_source(), lookups=quickly(spacing=5.0))
+    cycle(engine, nvd_source(), lookups=quickly(spacing=5.0, clock=clock))
 
-    assert time.monotonic() - started < 1
+    assert clock.waits == []
     assert nvd.asked == ["CVE-2026-1000"]
 
 
@@ -1435,6 +1479,9 @@ def test_the_pace_stays_under_what_nvd_allows(key: str | None, allowed: int) -> 
     assert lookups.spacing == pytest.approx(30 / allowed * 1.1)
     assert math.floor(30 / lookups.spacing) + 1 <= allowed
     assert lookups.key == key
+    # On the clock that only runs forward, and with a real wait.
+    assert lookups.clock is time.monotonic
+    assert lookups.sleep is asyncio.sleep
 
 
 def test_a_lookup_that_is_stopped_half_way_leaves_nothing_behind(
@@ -1473,9 +1520,7 @@ def test_the_worker_asks_nvd_with_the_key_of_its_settings(
 
     worker.run(load_settings(), once=True)
 
-    assert [(url, headers) for url, headers, _moment in feeds.sent] == [
-        ("https://nvd.example/cves?cveId=CVE-2026-1000", {"apiKey": NVD_KEY})
-    ]
+    assert feeds.sent == [("https://nvd.example/cves?cveId=CVE-2026-1000", {"apiKey": NVD_KEY})]
 
 
 # When a source is due

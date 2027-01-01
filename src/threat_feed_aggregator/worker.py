@@ -194,8 +194,12 @@ class NvdLookups:
     per_cycle: int
     # Seconds from the start of one request to the start of the next.
     spacing: float
-    # On the clock that only runs forward, or nothing before the first request.
+    # On the clock below, or nothing before the first request.
     last_request: float | None = None
+    # The clock that only runs forward, in seconds, and the wait for a turn. A test sets
+    # both, so that what it says of the pace depends on no real time.
+    clock: Callable[[], float] = field(default=time.monotonic, repr=False)
+    sleep: Callable[[float], Awaitable[object]] = field(default=asyncio.sleep, repr=False)
 
     @classmethod
     def with_key(cls, key: str | None) -> NvdLookups:
@@ -205,10 +209,10 @@ class NvdLookups:
     async def wait_for_turn(self) -> None:
         """Wait until the next request may start, and take the turn."""
         if self.last_request is not None:
-            wait = self.last_request + self.spacing - time.monotonic()
+            wait = self.last_request + self.spacing - self.clock()
             if wait > 0:
-                await asyncio.sleep(wait)
-        self.last_request = time.monotonic()
+                await self.sleep(wait)
+        self.last_request = self.clock()
 
 
 def run(settings: Settings, *, once: bool = False) -> None:
