@@ -1,6 +1,6 @@
 """What an operator does, followed through the commands an operator runs: an entry from a
-feed to the page, and a password from the command that hashes it to a dashboard behind
-the login.
+feed to the page, a password from the command that hashes it to a dashboard behind the
+login, and a stranger from the example files as they ship to the state of every source.
 
 Only the network is replaced. Everything else is the real thing: the sources file, the
 profile, the commands, the database file and the pages.
@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -22,16 +23,19 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from sqlalchemy import select
 
 from threat_feed_aggregator import web, worker
 from threat_feed_aggregator.cli import main
 from threat_feed_aggregator.database import create_database_engine
-from threat_feed_aggregator.fetcher import Fetched, NotModified
+from threat_feed_aggregator.fetcher import Fetched, FetchError, NotModified
 from threat_feed_aggregator.models import Item, LoginSession
 from threat_feed_aggregator.settings import load_settings
 
 FIXTURES = Path(__file__).parent / "fixtures"
+# The two files that the quick start copies, as the repository ships them.
+EXAMPLES = Path(__file__).parent.parent / "config.example"
 
 SOURCES = """\
 - id: example-news
@@ -1019,3 +1023,128 @@ def test_an_operator_sets_a_password_and_reads_the_dashboard_behind_the_login(
     for secret in (PHRASE, NEW_PHRASE, "not the phrase", password_hash, new_hash, session_id):
         assert secret not in log
     assert again.partition("=")[2] not in log
+
+
+def test_a_stranger_starts_from_the_example_files_and_reads_how_every_source_is_doing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The copy that the quick start makes: the sources and the profile as they ship.
+    config = tmp_path / "config"
+    shutil.copytree(EXAMPLES, config)
+    monkeypatch.setenv("TFA_CONFIG_DIR", str(config))
+    listed = yaml.safe_load((config / "sources.yaml").read_text())
+    switched_on = {source["url"]: source for source in listed if source["enabled"]}
+    assert (len(listed), len(switched_on)) == (25, 12)
+    records = next(source["url"] for source in listed if source["adapter"] == "nvd_api")
+    # One of the news sites does not answer this evening.
+    down = "the-record"
+    # What a feed says, so that the example profile has something to find: a product of it
+    # in two titles, and in a third a CVE that CISA knows to be exploited.
+    says = {
+        "kubernetes-cves": "A flaw in Kubernetes lets a pod read the secrets of its node",
+        "hashicorp-security": "Terraform writes a token of its provider into the state",
+        "aws-bulletins": f"A bulletin about {KNOWN}",
+    }
+    asked: list[str] = []
+
+    async def fetch(url: str, **_options: object) -> Fetched | NotModified:
+        asked.append(url)
+        if url.startswith(records + "?"):
+            body = (FIXTURES / "nvd" / f"{url.rpartition('=')[2]}.json").read_bytes()
+            return Fetched(body=body, etag=None, last_modified=None, content_type=None)
+        # An address that is switched off is not in this table, and asking it fails here.
+        source = switched_on[url]
+        name = source["id"]
+        if name == down:
+            raise FetchError("timed out")
+        if source["adapter"] == "kev_json":
+            body = (FIXTURES / "kev" / "catalog.json").read_bytes()
+        elif source["adapter"] == "epss_csv":
+            body = gzip.compress((FIXTURES / "epss" / "scores.csv").read_bytes())
+        else:
+            title = says.get(name, f"A report from {name}")
+            link = f"https://{name}.example/2027/report"
+            body = rss(entry(datetime.now(UTC), title, link, "What happened, in a few words.", 3))
+        return Fetched(body=body, etag=None, last_modified=None, content_type=None)
+
+    monkeypatch.setattr(worker, "fetch", fetch)
+
+    assert main(["migrate"]) == 0
+    assert main(["worker", "--once"]) == 0
+    log = capsys.readouterr().err
+
+    # Every source that is switched on was asked, NVD once about the one CVE that an
+    # article names, and nothing that is switched off.
+    assert sorted(asked) == sorted([*(set(switched_on) - {records}), f"{records}?cveId={KNOWN}"])
+
+    # Today: the first articles. The news and the alerts of the two CERTs are there whatever
+    # their score. An article of a vendor is there because the example profile finds a
+    # product in it, or a CVE that is exploited, and the row says so.
+    today = page()
+    feeds = [
+        source["id"]
+        for source in switched_on.values()
+        if source["adapter"] == "rss" and source["id"] != down
+    ]
+    assert len(feeds) == 8
+    assert sorted(titles(today)) == sorted(
+        says.get(name, f"A report from {name}") for name in feeds
+    )
+    assert "8 items from the last 24 hours." in today
+    for name, product in (("kubernetes-cves", "Kubernetes"), ("hashicorp-security", "Terraform")):
+        shown = row(today, says[name])
+        assert '<p class="reasons">' in shown
+        assert product in shown.partition('<p class="reasons">')[2]
+    assert "KEV" in row(today, says["aws-bulletins"])
+    # Vulnerabilities: the one CVE, with what the three catalogs know of it.
+    cves = page("/vulnerabilities")
+    assert "1 CVE named in the last 7 days." in cves
+    for line in ('class="cve-kev"', 'class="cve-epss"', 'class="cve-cvss"'):
+        assert line in card(cves, KNOWN)
+
+    # Sources: all twenty-five, and what needs a look stands first, with the reason.
+    sources = page("/sources")
+    assert "25 sources. 1 is failing. 13 are switched off." in sources
+    ids = re.findall(r'<h2 class="source-id">([^<]+)</h2>', sources)
+    assert sorted(ids) == sorted(source["id"] for source in listed)
+    assert ids[0] == down
+    start = sources.index('<li class="source failing">')
+    failing = sources[start : sources.index("</li>", start)]
+    assert f'<h2 class="source-id">{down}</h2>' in failing
+    assert '<strong class="failing">The last poll failed</strong>: timed out.' in failing
+    assert "Never read." in failing
+    # The eleven that answered were read, a feed with the one article it gave, and the
+    # thirteen that are switched off say so, last on the page.
+    assert sources.count('<p class="source-state">Read <time') == 11
+    assert "news · 1 item in the last 7 days" in sources
+    assert sources.count('<p class="source-state">Switched off. Never read.</p>') == 13
+    assert {"switched_off"} == {
+        "switched_off" if source["url"] not in switched_on else "on"
+        for source in listed
+        if source["id"] in ids[-13:]
+    }
+    # Neither the page nor the log has the address of a source: one can carry a token.
+    for source in listed:
+        assert source["url"] not in sources
+        assert source["url"] not in log
+    assert "https://" not in sources
+    # Of the example profile the log says how much it holds, and not what.
+    lines = [json.loads(line) for line in log.splitlines()]
+    [profile] = [line for line in lines if line["event"] == "profile loaded"]
+    assert profile["products"] == 6
+    for product in ("Kubernetes", "Terraform", "PostgreSQL"):
+        assert product not in log
+
+    # Then the login, as the README says: the command that makes the hash, the line in
+    # `.env`, and the word `password`. The same page is there, behind the session.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(PHRASE + "\n"))
+    assert main(["hash-password", "--stdin", "--bare"]) == 0
+    monkeypatch.setenv("TFA_PASSWORD_HASH", capsys.readouterr().out.strip())
+    monkeypatch.setenv("TFA_AUTH_MODE", "password")
+    turned_away = get("/sources")
+    assert (turned_away.status_code, turned_away.headers["location"]) == (303, "/login")
+    assert down not in turned_away.text
+    session = session_of(sign_in(PHRASE))
+    behind = page("/sources", session)
+    assert "25 sources. 1 is failing. 13 are switched off." in behind
+    assert re.findall(r'<h2 class="source-id">([^<]+)</h2>', behind) == ids

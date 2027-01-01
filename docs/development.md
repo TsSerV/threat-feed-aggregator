@@ -78,14 +78,14 @@ The image runs as an unprivileged user on a read-only root filesystem. On each p
 
 ## Making a release
 
-A release is an image on `ghcr.io` for `linux/amd64` and `linux/arm64`, made by `.github/workflows/release.yml` from a tag. Why it is built this way is in [Architecture and decisions](architecture.md), ADR-011. These steps were followed once so far, for the candidate `v0.1.0-rc.1`.
+A release is an image on `ghcr.io` for `linux/amd64` and `linux/arm64`, made by `.github/workflows/release.yml` from a tag. Why it is built this way is in [Architecture and decisions](architecture.md), ADR-011. These steps were followed twice so far: for the candidate `v0.1.0-rc.1`, and for `v0.1.0`.
 
 1. `main` holds what is to be released, and `version` in `pyproject.toml` is its version. `CHANGELOG.md` has the notes of that version as its first section: a test fails while it has none.
 2. An administrator of the repository creates a signed tag on a commit of `main` and pushes it: `v0.1.0`, or `v0.1.0-rc.1` for a candidate of that version. No other role can create a tag `v*`, and nobody can move or delete one.
 3. The workflow checks the tag (`scripts/release_version.py`), runs the checks again, and builds, starts and scans the image on each platform. Then the last job waits in the environment `release` for its reviewer.
 4. Once it is let through, it pushes the image, signs it and attests it. The summary of the run names the image, its digests and the workflow that signed it.
-5. The owner publishes the release on GitHub, with the section of `CHANGELOG.md` as its notes. Not followed yet: a candidate gets none.
-6. A pull request then names the new image in `compose.yaml`: its version, and next to it the digest of the index, from the summary of the run. Until it is merged, the quick start runs the release before. Dependabot reads `compose.yaml` for this. It has opened no such pull request yet, and the one for the first image was made by hand.
+5. The owner publishes the release on GitHub, with the section of `CHANGELOG.md` as its notes. A candidate gets none.
+6. A pull request then names the new image in `compose.yaml`: its version, and next to it the digest of the index, from the summary of the run. Until it is merged, the quick start runs the release before. Dependabot reads `compose.yaml` for this. It has opened no such pull request yet: the ones for the candidate and for `0.1.0` were made by hand.
 
 What stops it, and where to look:
 
