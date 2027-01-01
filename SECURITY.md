@@ -2,7 +2,19 @@
 
 ## Supported versions
 
-There is no release yet. Until 1.0, security fixes go into `main` and the latest release only.
+Until 1.0 the latest release is the one that is supported. A security fix goes into `main`
+and comes out with the next release, and an older release gets no fix of its own: the way
+to a fix is an upgrade, which the [deployment guide](docs/deployment.md#upgrade) describes.
+A candidate, such as `0.1.0-rc.1`, is for trying a release and is not supported once the
+release is out.
+
+A release is an image on `ghcr.io`. It is scanned for known vulnerabilities before it is
+published, and one of high or critical severity that has a fix stops the release. Nothing
+scans it again afterwards, so a vulnerability that is found later in its base system or in
+a dependency is fixed as one in the code is: by a new release.
+
+The image is signed by the workflow that builds it. The
+[README](README.md#verifying-the-image) says how to check that an image is a released one.
 
 ## Reporting a vulnerability
 

@@ -163,9 +163,12 @@ def test_ci_follows_the_quick_start_with_the_image_that_compose_names() -> None:
     for word in ("--build", "docker build ", "compose.build.yaml"):
         assert word not in step["run"], word
     assert not NAMES_A_FILE.search(step["run"])
-    # Nothing but the checkout stands before it: no image is there that was not pulled.
+    # Nothing is built before it: no image is there that was not pulled. What stands before
+    # it verifies the signature of the image (tests/test_release_documents.py).
     assert [other.get("name") or other["uses"].split("@")[0] for other in job["steps"]] == [
         "actions/checkout",
+        "sigstore/cosign-installer",
+        "Verify the image",
         "Quick start",
     ]
     for line in (
