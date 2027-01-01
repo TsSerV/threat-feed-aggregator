@@ -21,6 +21,7 @@ from sqlalchemy import (
     Connection,
     Integer,
     Row,
+    delete,
     exists,
     func,
     literal_column,
@@ -103,13 +104,109 @@ def load_source_states(connection: Connection) -> dict[str, SourceState]:
     return {row.source_id: SourceState(**row._mapping) for row in rows}
 
 
+# What a poll writes about a source. Its category and whether it is switched on are what the
+# sources file says, and those `keep_sources` writes.
+POLLED = (
+    "etag",
+    "last_modified",
+    "last_success_at",
+    "consecutive_failures",
+    "next_poll_at",
+    "kind",
+    "last_failure",
+)
+
+
 def save_source_state(connection: Connection, state: SourceState) -> None:
-    """Save the state of one source, replacing what was known about it."""
-    values = {column.name: getattr(state, column.name) for column in SourceState.__table__.columns}
+    """Save what a poll leaves of one source, replacing what a poll left before."""
+    values = {name: getattr(state, name) for name in POLLED}
     connection.execute(
         insert(SourceState)
-        .values(values)
+        .values(source_id=state.source_id, **values)
         .on_conflict_do_update(index_elements=[SourceState.source_id], set_=values)
+    )
+
+
+def keep_sources(connection: Connection, sources: Sequence[Source]) -> None:
+    """Bring the table in step with the sources file, for the dashboard, which never reads
+    that file: a row for every source that the file lists, with what a page may say of it,
+    and none for a source that left the file. What a poll left of a source that stays is
+    kept.
+    """
+    listed = [source.id for source in sources]
+    connection.execute(delete(SourceState).where(SourceState.source_id.not_in(listed)))
+    for source in sources:
+        said = {"kind": source.kind, "category": source.category, "enabled": source.enabled}
+        connection.execute(
+            insert(SourceState)
+            .values(source_id=source.id, consecutive_failures=0, **said)
+            .on_conflict_do_update(index_elements=[SourceState.source_id], set_=said)
+        )
+
+
+@dataclass(frozen=True)
+class SourceHealth:
+    """How a source is doing: what the file says of it, what its last polls left, and how
+    many items it gave lately.
+    """
+
+    source_id: str
+    kind: str
+    category: str
+    enabled: bool
+    last_success_at: datetime | None
+    consecutive_failures: int
+    next_poll_at: datetime | None
+    last_failure: str | None
+    items: int
+
+
+def load_source_health(connection: Connection, *, since: datetime) -> list[SourceHealth]:
+    """Every source that has a row, by its id, with the items of it that were published
+    from `since` on.
+    """
+    given = (
+        select(Item.source_id, func.count().label("given"))
+        .where(Item.published_at >= since)
+        .group_by(Item.source_id)
+        .subquery()
+    )
+    rows = connection.execute(
+        select(
+            SourceState.source_id,
+            SourceState.kind,
+            SourceState.category,
+            SourceState.enabled,
+            SourceState.last_success_at,
+            SourceState.consecutive_failures,
+            SourceState.next_poll_at,
+            SourceState.last_failure,
+            func.coalesce(given.c.given, 0).label("items"),
+        )
+        .outerjoin(given, given.c.source_id == SourceState.source_id)
+        .order_by(SourceState.source_id)
+    )
+    return [SourceHealth(**row._mapping) for row in rows]
+
+
+def load_stale_signals(connection: Connection, *, before: datetime) -> list[str]:
+    """The catalogs of vulnerability data whose data is old: switched on, failing, and last
+    read before that time. By id.
+
+    A catalog that was never read gave nothing that could be old. One that does not fail is
+    fine whatever its date: NVD is asked only while there is something to ask about.
+    """
+    return list(
+        connection.scalars(
+            select(SourceState.source_id)
+            .where(
+                SourceState.kind == "signals",
+                SourceState.enabled,
+                SourceState.consecutive_failures > 0,
+                SourceState.last_success_at < before,
+            )
+            .order_by(SourceState.source_id)
+        )
     )
 
 
@@ -342,9 +439,13 @@ def _item(row: Row[Any]) -> Item:
 
 
 def latest_success(connection: Connection, kind: str) -> datetime | None:
-    """When a source of that kind was last read without an error, or None if none ever was."""
+    """When a source of that kind that is switched on was last read without an error, or
+    None if none ever was.
+    """
     return connection.scalar(
-        select(func.max(SourceState.last_success_at)).where(SourceState.kind == kind)
+        select(func.max(SourceState.last_success_at)).where(
+            SourceState.kind == kind, SourceState.enabled
+        )
     )
 
 

@@ -37,6 +37,7 @@ from threat_feed_aggregator.models import (
     ItemCve,
     KevEntry,
     NvdRecord,
+    SourceState,
 )
 from threat_feed_aggregator.normalise import CleanEntry
 from threat_feed_aggregator.passwords import hash_password
@@ -389,6 +390,7 @@ def test_the_walk_finds_the_routes_there_are(build: Callable[..., Dashboard]) ->
     assert found >= {
         "/",
         "/feed",
+        "/sources",
         "/vulnerabilities",
         "/vulnerabilities/{cve_id}",
         "/items/{item_id}/{change}",
@@ -1349,7 +1351,8 @@ def fill_with(
     app: FastAPI, texts: tuple[str, ...], links: tuple[str, ...], ids: tuple[str, ...]
 ) -> None:
     """Fill the store, past the worker and its checks: one item for each text, which stands
-    in every field of the item that a page shows, and the vulnerability data of each id.
+    in every field of the item that a page shows, the vulnerability data of each id, and
+    one source for each text, which fails for that text as its reason.
     """
     items, mentions, catalog, scores, records = [], [], [], [], []
     for number, hostile in enumerate(texts):
@@ -1403,17 +1406,30 @@ def fill_with(
                 "products": [{"vendor": hostile, "product": hostile}],
             }
         )
+    sources = [
+        {
+            "source_id": marked("listed", number, hostile),
+            "kind": "items",
+            "category": marked("filed", number, hostile),
+            "consecutive_failures": 1,
+            "last_failure": marked("why", number, hostile),
+        }
+        for number, hostile in enumerate(texts)
+    ]
     with app.state.engine.begin() as connection:
         connection.execute(insert(Item), items)
         connection.execute(insert(ItemCve), mentions)
         connection.execute(insert(KevEntry), catalog)
         connection.execute(insert(EpssScore), scores)
         connection.execute(insert(NvdRecord), records)
+        connection.execute(insert(SourceState), sources)
 
 
-# The fields of an item and of a CVE that hold a hostile text, by the word in front of it.
+# The fields of an item, of a CVE and of a source that hold a hostile text, by the word in
+# front of it.
 OF_AN_ITEM = ("source", "category", "title", "excerpt", "tag", "reason")
 OF_A_CVE = ("name", "status", "description", "version", "vector", "whose")
+OF_A_SOURCE = ("listed", "filed", "why")
 
 
 def stored_texts() -> list[str]:
@@ -1428,7 +1444,12 @@ def stored_texts() -> list[str]:
         for number in range(len(HOSTILE_IDS) + 1)
         for kind in OF_A_CVE
     ]
-    return [*of_items, *of_cves]
+    of_sources = [
+        marked(kind, number, hostile)
+        for number, hostile in enumerate(HOSTILE)
+        for kind in OF_A_SOURCE
+    ]
+    return [*of_items, *of_cves, *of_sources]
 
 
 def reads_as_https(link: str) -> bool:
@@ -1466,6 +1487,7 @@ def pages(dashboard: Dashboard, ids: Iterable[str]) -> list[str]:
         "/feed?from=2026-12-18&to=2026-12-18&low=1",
         "/vulnerabilities",
         *(f"/vulnerabilities/{quote(cve, safe='')}" for cve in [*ids, CVE] if has_a_page(cve)),
+        "/sources",
     ]
 
 
@@ -1504,7 +1526,7 @@ def hostile_pages(build: Callable[..., Dashboard]) -> dict[str, str]:
 
 def test_a_store_full_of_hostile_text_breaks_no_page(hostile_pages: dict[str, str]) -> None:
     # Every page answered: `read_and_mark` asks each of them and takes no error.
-    assert len(hostile_pages) == 11 + len(list(filter(has_a_page, HOSTILE_IDS))) + 1
+    assert len(hostile_pages) == 11 + len(list(filter(has_a_page, HOSTILE_IDS))) + 1 + 1
     for address, page in hostile_pages.items():
         assert "<title>" in page, address
         assert "</html>" in page, address
@@ -1527,7 +1549,7 @@ def test_every_field_shows_its_hostile_text_as_text(hostile_pages: dict[str, str
     words = "\n".join(unescape(page) for page in hostile_pages.values())
 
     for number, hostile in enumerate(HOSTILE):
-        for kind in OF_AN_ITEM:
+        for kind in (*OF_AN_ITEM, *OF_A_SOURCE):
             shown = marked(kind, number, hostile)
             assert str(escape(shown)) in whole, (kind, hostile)
             assert shown in words, (kind, hostile)

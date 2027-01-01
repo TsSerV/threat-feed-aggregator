@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_items.html" import item, keys %}
+{% from "_items.html" import item, keys, stale %}
 {% block title %}Today{% endblock %}
 {% block scripts %}
 <script src="/static/app.js" defer></script>
@@ -7,7 +7,7 @@
 {% block main %}
 <h1>Today</h1>
 {% if notice %}
-<p class="notice" role="status">{{ notice }}</p>
+{{ stale(notice) -}}
 {% endif %}
 {% if priority or feed %}
 <p class="summary">{{ summary }} Links open in a new tab.</p>

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_items.html" import credit, item, keys, known %}
+{% from "_items.html" import credit, item, keys, known, out_of_date %}
 {% block title %}{{ cve_id }}{% endblock %}
 {% block scripts %}
 <script src="/static/app.js" defer></script>
@@ -7,6 +7,9 @@
 {% block main %}
 <h1>{{ cve_id }}</h1>
 {{ known(name, kev, epss, cvss) -}}
+{% if not_read %}
+{{ out_of_date(not_read) -}}
+{% endif %}
 {% if rejected %}
 <p class="notice" role="status">NVD lists this CVE as rejected.</p>
 {% endif %}

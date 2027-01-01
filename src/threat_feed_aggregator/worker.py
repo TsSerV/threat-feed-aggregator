@@ -59,7 +59,12 @@ from threat_feed_aggregator.signals import (
     save_nvd_lookup,
 )
 from threat_feed_aggregator.sources import LOOKUP_ADAPTER, Source, SourcesError, load_sources
-from threat_feed_aggregator.store import load_source_states, save_source_state, store_entries
+from threat_feed_aggregator.store import (
+    keep_sources,
+    load_source_states,
+    save_source_state,
+    store_entries,
+)
 
 log = structlog.stdlib.get_logger()
 
@@ -75,6 +80,10 @@ MAX_RETRY_MINUTES = 24 * 60
 HEARTBEAT_FILE = "worker.alive"
 HEARTBEAT_SECONDS = 15.0
 HEARTBEAT_MAX_AGE = 90
+
+# How much of the reason of a failure is kept for the dashboard. A reason can end with the
+# name of the site that a feed redirects to, which is as long as that site likes.
+REASON_LENGTH = 200
 
 # What a source can do wrong without it being a fault of this program. Each says why in
 # words that are safe to log.
@@ -241,6 +250,7 @@ async def serve(settings: Settings, *, once: bool, stop: asyncio.Event) -> None:
         )
 
     try:
+        _keep(engine, sources)
         if once:
             await cycle()
             return
@@ -253,7 +263,10 @@ async def serve(settings: Settings, *, once: bool, stop: asyncio.Event) -> None:
                     break
                 if await _stopped_during(asyncio.sleep(TICK_SECONDS), stop):
                     break
-                sources = _reload(settings, sources, reported)
+                reloaded = _reload(settings, sources, reported)
+                if reloaded != sources:
+                    _keep(engine, reloaded)
+                sources = reloaded
                 ranking.use(_reload_profile(settings, ranking.profile, rejected))
         finally:
             heartbeat.cancel()
@@ -294,6 +307,14 @@ def _reload(settings: Settings, current: Sequence[Source], reported: list[str]) 
     if sources != current:
         log.info("sources reloaded", **_count(sources))
     return sources
+
+
+def _keep(engine: Engine, sources: Sequence[Source]) -> None:
+    """Write down what a page may say of each source of the file, and forget the sources
+    that left it. The dashboard never reads the file: what it shows of a source is here.
+    """
+    with engine.begin() as connection:
+        keep_sources(connection, sources)
 
 
 def _count(sources: Sequence[Source]) -> dict[str, int]:
@@ -707,6 +728,8 @@ def _record_failure(
                 consecutive_failures=failures,
                 next_poll_at=now + timedelta(minutes=wait),
                 kind=source.kind,
+                # For the dashboard, which has no log to read. The log has it whole.
+                last_failure=reason[:REASON_LENGTH],
             ),
         )
     log.warning(

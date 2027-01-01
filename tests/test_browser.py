@@ -31,7 +31,7 @@ from playwright.sync_api import (
     expect,
     sync_playwright,
 )
-from sqlalchemy import delete, insert, update
+from sqlalchemy import delete, update
 
 from threat_feed_aggregator import epss, nvd, web
 from threat_feed_aggregator.database import migrate
@@ -43,7 +43,7 @@ from threat_feed_aggregator.settings import load_settings
 from threat_feed_aggregator.signals import replace_epss, replace_kev, save_nvd
 from threat_feed_aggregator.sources import Source
 from threat_feed_aggregator.state import load_states
-from threat_feed_aggregator.store import item_id, store_entries
+from threat_feed_aggregator.store import item_id, keep_sources, save_source_state, store_entries
 
 pytestmark = pytest.mark.browser
 
@@ -208,12 +208,63 @@ def fill_more(app: FastAPI) -> None:
         connection.execute(
             update(Item).where(Item.url == "https://other.example/e").values(score=5, band="stored")
         )
-        # The worker has not read a source for three days.
-        connection.execute(
-            insert(SourceState).values(
-                source_id=VENDOR.id, kind="items", last_success_at=NOW - timedelta(days=3)
-            )
+        # The sources, in every state that the Sources view has a line for. No feed was
+        # read for three days, and a catalog of vulnerability data fails for as long.
+        catalog = Source.model_validate(
+            {
+                "id": "catalog",
+                "adapter": "kev_json",
+                "url": "https://kev.example/",
+                "category": "vuln-data",
+            }
         )
+        new = Source.model_validate(
+            {
+                "id": "not-read-yet",
+                "adapter": "rss",
+                "url": "https://new.example/",
+                "category": "news",
+            }
+        )
+        off = Source.model_validate(
+            {
+                "id": "switched-off",
+                "adapter": "rss",
+                "url": "https://off.example/",
+                "category": "analysis",
+                "enabled": False,
+            }
+        )
+        keep_sources(connection, [SOURCE, VENDOR, catalog, new, off])
+        long_ago = NOW - timedelta(days=3)
+        for source, left in (
+            (VENDOR, {"last_success_at": long_ago, "next_poll_at": NOW + timedelta(minutes=40)}),
+            (
+                SOURCE,
+                {
+                    "last_success_at": long_ago,
+                    "consecutive_failures": 12,
+                    # The longest reason there is: a feed that moved to a site of a long name.
+                    "last_failure": f"redirect to another site: {LONG_SITE}",
+                    "next_poll_at": NOW + timedelta(hours=20),
+                },
+            ),
+            (
+                catalog,
+                {
+                    "last_success_at": long_ago,
+                    "consecutive_failures": 3,
+                    "last_failure": "HTTP 503",
+                },
+            ),
+            (off, {"last_success_at": long_ago}),
+        ):
+            save_source_state(
+                connection,
+                SourceState(
+                    source_id=source.id, kind=source.kind, **({"consecutive_failures": 0} | left)
+                ),
+            )
 
 
 @dataclass
@@ -1024,6 +1075,7 @@ PAGES = (
     f"/vulnerabilities/{REJECTED}",
     f"/vulnerabilities/{WORDY}",
     "/vulnerabilities/CVE-1999-0001",
+    "/sources",
     "/no-such-page",
     "/feed?page=0",
 )
@@ -1059,6 +1111,10 @@ LINES = (
     ".cve-vector",
     ".record a",
     ".credit a",
+    ".notice a",
+    ".source.failing strong",
+    ".source.off",
+    ".source-state time",
 )
 
 
@@ -1217,6 +1273,9 @@ def test_no_page_scrolls_sideways_on_a_small_screen(
 # rows of pixels through it that lead to it and to nothing else, so that what a neighbour
 # covers does not count. A link in a sentence is as tall as its line, which WCAG lets it
 # be, and is left out. So is what is not drawn, such as the fields of folded filters.
+# A box of 44 px that does not begin on a whole pixel can lose one row at an edge to the
+# box next to it, where the browser rounds the two: 43 rows are a box of 44 px.
+ROWS_OF_A_FINGER = 43
 TAPS = """() => {
   const found = [];
   const pressed = "a, button, select, summary, input:not([type=checkbox]), label:has(input)";
@@ -1260,7 +1319,7 @@ def test_what_is_pressed_is_as_tall_as_a_finger_needs(
     for name, page in every_page(serve, open_tab, width=360):
         taps = page.evaluate(TAPS)
 
-        assert [tap for tap in taps if tap[2] < 44] == [], name
+        assert [tap for tap in taps if tap[2] < ROWS_OF_A_FINGER] == [], name
         kinds |= {kind for kind, _said, _tall in taps}
 
     assert kinds == {"a", "button", "select", "summary", "input", "label"}
@@ -1302,6 +1361,7 @@ def test_the_keyboard_alone_reaches_everything_in_the_order_of_the_page(
         "a Today",
         "a Feed",
         "a Vulnerabilities",
+        "a Sources",
         "button Mark all as read",
         "a Story b",
         "a postmortem",
@@ -1411,6 +1471,9 @@ AROUND = """\
       - listitem:
         - link "Vulnerabilities":
           - /url: /vulnerabilities
+      - listitem:
+        - link "Sources":
+          - /url: /sources
 - main"""
 
 LOGIN = """\
@@ -1505,6 +1568,61 @@ def test_a_screen_reader_gets_the_filters_as_a_search_with_a_name_for_every_fiel
 
     # Unfolded, because one of the filters inside is in use.
     assert page.locator("form.filters").aria_snapshot() == FILTERS
+
+
+SOURCES = f"""\
+- main:
+  - heading "Sources" [level=1]
+  - paragraph: 5 sources. 2 are failing. 1 is switched off.
+  - list:
+    - listitem:
+      - heading "cert-example" [level=2]
+      - paragraph: gov · 3 items in the last 7 days
+      - paragraph:
+        - strong: The last 12 polls failed
+        - text: ": redirect to another site: {LONG_SITE}. Last read"
+        - time: 3 d ago
+        - text: . Next try in 20 h.
+    - listitem:
+      - heading "catalog" [level=2]
+      - paragraph: vuln-data
+      - paragraph:
+        - strong: The last 3 polls failed
+        - text: ": HTTP 503. Last read"
+        - time: 3 d ago
+        - text: .
+    - listitem:
+      - heading "not-read-yet" [level=2]
+      - paragraph: news · no items in the last 7 days
+      - paragraph: Not read yet.
+    - listitem:
+      - heading "vendor-example" [level=2]
+      - paragraph: vendor · 67 items in the last 7 days
+      - paragraph:
+        - text: Read
+        - time: 3 d ago
+        - text: . Next in 40 min.
+    - listitem:
+      - heading "switched-off" [level=2]
+      - paragraph: analysis · no items in the last 7 days
+      - paragraph:
+        - text: Switched off. Last read
+        - time: 3 d ago
+        - text: ."""
+
+
+def test_a_screen_reader_gets_each_source_as_a_heading_with_its_state_in_words(
+    serve: Callable[..., Served], open_tab: Callable[..., Tab]
+) -> None:
+    tab = open_tab(serve(full=True).url + "/sources")
+
+    # That a source fails or is switched off is said, and not shown by a colour alone.
+    assert tab.page.locator("main").aria_snapshot() == SOURCES
+    expect(tab.page.locator('nav a[aria-current="page"]')).to_have_text("Sources")
+    # The page has nothing to press in it, so it loads no script and offers no keys.
+    assert tab.page.locator("script").count() == 0
+    assert tab.errors == []
+    assert tab.elsewhere == []
 
 
 def test_a_screen_reader_gets_the_login_as_one_named_field_and_one_button(

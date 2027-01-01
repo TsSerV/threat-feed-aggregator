@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Sources{% endblock %}
+{% macro moment(when) %}<time datetime="{{ when.iso }}" title="{{ when.title }}">{{ when.age }}</time>{% endmacro %}
+{% block main %}
+<h1>Sources</h1>
+{% if sources %}
+<p class="summary">{{ summary }}</p>
+<ul class="items">
+{% for source in sources %}
+<li class="source{% if source.failed %} failing{% elif source.off %} off{% endif %}">
+<h2 class="source-id">{{ source.id }}</h2>
+{% if source.meta %}
+<p class="item-meta">{{ source.meta }}</p>
+{% endif %}
+{# What needs a look is said in words first: that the source fails, or that it is off. #}
+{% if source.failed %}
+<p class="source-state"><strong class="failing">{{ source.failed }}</strong>{% if source.reason %}: {{ source.reason }}.{% else %}. The log of the worker says why.{% endif %} {% if source.read %}Last read {{ moment(source.read) }}.{% else %}Never read.{% endif %}{% if source.next %} Next try {{ source.next }}.{% endif %}</p>
+{% elif source.off %}
+<p class="source-state">Switched off. {% if source.read %}Last read {{ moment(source.read) }}.{% else %}Never read.{% endif %}</p>
+{% elif source.read %}
+<p class="source-state">Read {{ moment(source.read) }}.{% if source.next %} Next {{ source.next }}.{% endif %}</p>
+{% else %}
+<p class="source-state">Not read yet.</p>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% else %}
+<p class="empty">No source is listed yet. The worker lists them when it starts.</p>
+{% endif %}
+{% endblock %}

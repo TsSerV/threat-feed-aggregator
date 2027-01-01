@@ -56,6 +56,15 @@
 {% macro credit() %}
 <p class="credit">Known exploited: the CISA KEV catalog. EPSS: the estimated chance of exploitation in the next 30 days, from <a href="https://www.first.org/epss/" target="_blank" rel="noopener noreferrer">FIRST</a>. CVSS scores and descriptions: the NVD, which also passes on the scores of others. This product uses the NVD API but is not endorsed or certified by the NVD.</p>
 {% endmacro %}
+{# That no feed was read for a day, with the way to the view that says how each is doing. #}
+{% macro stale(notice) %}
+<p class="notice" role="status">{{ notice }} <a href="/sources">Sources</a> says how each of them is doing.</p>
+{% endmacro %}
+{# That a catalog of vulnerability data fails and was last read a day ago or longer: what a
+   page says from it may be old. `not_read` names the catalogs, as the start of a sentence. #}
+{% macro out_of_date(not_read) %}
+<p class="notice" role="status">Vulnerability data may be out of date: {{ not_read }} for a day or more. <a href="/sources">Sources</a> says why.</p>
+{% endmacro %}
 {# `marks` on a page whose rows have the buttons that two of the keys press, and `search` on
    the page that has the search field. #}
 {% macro keys(marks=false, search=false) %}
