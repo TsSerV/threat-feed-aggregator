@@ -74,6 +74,32 @@ docker compose up --build
 
 The image runs as an unprivileged user on a read-only root filesystem. CI builds it and starts every role the same way on each pull request.
 
+## Making a release
+
+A release is an image on `ghcr.io` for `linux/amd64` and `linux/arm64`, made by `.github/workflows/release.yml` from a tag. Why it is built this way is in [Architecture and decisions](architecture.md), ADR-011. No release has been made yet, so these steps were not followed: the pull request that added the workflow ran every job but the one that publishes.
+
+1. `main` holds what is to be released, and `version` in `pyproject.toml` is its version.
+2. An administrator of the repository creates a signed tag on a commit of `main` and pushes it: `v0.1.0`, or `v0.1.0-rc.1` for a candidate of that version. No other role can create a tag `v*`, and nobody can move or delete one.
+3. The workflow checks the tag (`scripts/release_version.py`), runs the checks again, and builds, starts and scans the image on each platform. Then the last job waits in the environment `release` for its reviewer.
+4. Once it is let through, it pushes the image, signs it and attests it. The summary of the run names the image, its digests and the workflow that signed it.
+
+What stops it, and where to look:
+
+- **The tag.** Another form than `v0.1.0` or `v0.1.0-rc.1`, another version than the package, or a commit that is not on `main`. The job `version` says which.
+- **A check**: `make check`, `make browser` or `make audit`, as on a pull request.
+- **The scan.** `make trivy-image` fails on a vulnerability of high or critical severity that has a fix, and on a base system past its end of life. Usually the fix is a newer base image, which Dependabot proposes, or a newer package. A finding that is accepted goes into `.trivyignore` with its reason. To see what a release would see:
+
+```sh
+docker build --tag threat-feed-aggregator:dev .
+docker save threat-feed-aggregator:dev --output image.tar
+chmod a+r image.tar                        # on Linux the file is written for its owner alone, and the scanner is another user
+make trivy-image IMAGE=image.tar           # what stops a release
+make trivy-image-report IMAGE=image.tar    # everything the scanner knows of the image
+make trivy-sbom IMAGE=image.tar            # what the image holds, as sbom.spdx.json
+```
+
+A pull request that changes the workflow, the Dockerfile, the Makefile or the files they read runs the same jobs and pushes nothing.
+
 ## Security checks
 
 The Security workflow runs on every pull request, on `main`, and once a week:
@@ -84,7 +110,7 @@ The Security workflow runs on every pull request, on `main`, and once a week:
 - [gitleaks](https://github.com/gitleaks/gitleaks) scans the whole git history for secrets.
 - [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh/) check the workflows.
 - [hadolint](https://github.com/hadolint/hadolint) checks the Dockerfile.
-- [Trivy](https://trivy.dev/) scans the configuration for misconfigurations. `.trivyignore` lists the accepted findings, each with its reason.
+- [Trivy](https://trivy.dev/) scans the configuration for misconfigurations, and the release workflow scans the built image with it for known vulnerabilities. `.trivyignore` lists the accepted findings, each with its reason.
 
 The scanners run from images pinned by digest in `.github/scanners/Dockerfile`, which Dependabot keeps up to date. `make scan` runs all of them locally with the same versions, and `make actionlint`, `make zizmor`, `make hadolint`, `make trivy-config` and `make gitleaks` run one each. They need Docker only. Run them after changing a workflow or the Dockerfile.
 
@@ -95,7 +121,7 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
 tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row. test_browser.py drives the dashboard in a real browser, and `make browser` runs it. test_configuration.py reads docs/configuration.md: a setting, a key of a configuration file or a limit that changes fails it until the page says the same
-scripts/                      repository tooling: the private-files check, and draw_favicon.py, which makes static/favicon.png from static/favicon.svg. Run it after a change to the drawing; `make browser` checks that the two show the same
+scripts/                      repository tooling: the private-files check, release_version.py, which says which version a tag releases, and draw_favicon.py, which makes static/favicon.png from static/favicon.svg. Run it after a change to the drawing; `make browser` checks that the two show the same
 docs/                         the design, the reference of the configuration, and guides
 ```
 

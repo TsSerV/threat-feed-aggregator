@@ -102,6 +102,8 @@ jobs:
           # No worker is running on this volume, and the health check says so.
           if run tfa health worker; then exit 1; fi
           test "$(run id -u)" = 999
+          # Nothing in the image installs a package.
+          if run python -m pip --version; then exit 1; fi
           docker volume rm tfa-smoke
 
       # The wiring a user gets from the quick start: migrate first, then worker and web,

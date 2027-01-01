@@ -1,5 +1,5 @@
 .PHONY: check private-files lint types test browser format audit \
-	scan actionlint zizmor hadolint trivy-config gitleaks
+	scan actionlint zizmor hadolint trivy-config trivy-image trivy-image-report trivy-sbom gitleaks
 
 # Everything the CI check job runs. Passes before every pull request.
 check: private-files lint types test
@@ -77,6 +77,45 @@ trivy-config:
 	$(run_scanner) --network none tfa-scanner-trivy config \
 		--skip-check-update --skip-version-check --disable-telemetry --cache-dir /tmp/trivy \
 		--skip-dirs .github/scanners --exit-code 1 .
+
+# Known vulnerabilities in a built image, before it is released: the release workflow runs
+# this on the image of each platform. It reads a file that `docker save` wrote, so the
+# scanner is given no Docker socket. What stops a release is a vulnerability of high or
+# critical severity that has a fix, since a new build on a newer base or with a newer
+# package removes it, and a base system that is past its end of life. One without a fix
+# is listed by `make trivy-image-report` and stops nothing: nothing here can remove it.
+# .trivyignore lists what is accepted. The database of vulnerabilities is fetched, and
+# kept in a volume of Docker between runs.
+# The scanner has to be able to read the file, and on Linux `docker save` writes one that
+# its owner alone may read: hence the chmod.
+#   docker save threat-feed-aggregator:dev --output image.tar && chmod a+r image.tar
+#   make trivy-image IMAGE=image.tar
+IMAGE ?= image.tar
+scan_image = docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+	--security-opt no-new-privileges --volume "$(abspath $(IMAGE)):/image.tar:ro" \
+	--volume "$(CURDIR)/.trivyignore:/.trivyignore:ro" --volume tfa-trivy-db:/cache \
+	tfa-scanner-trivy image --input /image.tar --ignorefile /.trivyignore --cache-dir /cache \
+	--scanners vuln --skip-version-check --disable-telemetry --no-progress
+
+trivy-image:
+	@$(call build_scanner,trivy)
+	$(scan_image) --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --exit-on-eol 1
+
+# Everything the scanner knows of the image, for the record of a release. Fails on nothing.
+trivy-image-report:
+	@$(call build_scanner,trivy)
+	$(scan_image) --table-mode summary
+
+# What an image holds, package by package, as SPDX: the release workflow attests it for the
+# image of each platform. Read from the same file, with no network.
+#   make trivy-sbom IMAGE=image.tar SBOM=sbom.spdx.json
+SBOM ?= sbom.spdx.json
+trivy-sbom:
+	@$(call build_scanner,trivy)
+	docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+		--network none --volume "$(abspath $(IMAGE)):/image.tar:ro" \
+		tfa-scanner-trivy image --input /image.tar --format spdx-json --cache-dir /tmp/trivy \
+		--skip-version-check --disable-telemetry --quiet > "$(SBOM)"
 
 # Secrets anywhere in the git history. --redact keeps any finding out of the output.
 gitleaks:

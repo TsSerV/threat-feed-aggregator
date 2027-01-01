@@ -1,0 +1,382 @@
+name: Release
+
+# From a version tag to an image on ghcr.io for linux/amd64 and linux/arm64, signed, with
+# how it was built and what it holds attested. docs/development.md says how a release is made.
+#
+# A tag v* starts it, and the ruleset release-tags lets only an administrator create one. A
+# pull request that changes what a release is built by runs every job but the last, which
+# pushes nothing, so a mistake here shows before a tag exists.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scanners/Dockerfile
+      - .dockerignore
+      - .trivyignore
+      - Dockerfile
+      - Makefile
+      - scripts/release_version.py
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. The run of a tag always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# No job keeps a cache: what one run left behind is not built into a release by the next.
+# The runners are named by their version and not as latest, so the Docker that saves, loads
+# and pushes the image is the same in every job.
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history: the tag has to be a commit of main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # As in ci.yml: the newest uv known to this setup-uv release, checksum-verified.
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      - name: The version that the tag releases
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ "$REF_TYPE" = tag ]; then
+            # What is released went through a pull request and the checks of main.
+            git merge-base --is-ancestor HEAD origin/main
+            # The tag has to name the version of the package: v0.1.0, or v0.1.0-rc.1 for a
+            # candidate of it. The script says why a tag releases nothing.
+            version=$(uv run --no-project scripts/release_version.py "$REF_NAME")
+          else
+            # A pull request has no tag and releases nothing. The version of the package
+            # stands in, so that the jobs after this one build what a tag would.
+            version=$(uv run --no-project scripts/release_version.py)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # The checks of a pull request, once more on the commit that is released: a check that
+  # passed weeks ago says nothing of a vulnerability that was published since.
+  tests:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Fail instead of rewriting uv.lock when it no longer matches pyproject.toml.
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      - run: uv sync
+      - run: make check
+
+  browser-tests:
+    name: browser-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      - run: uv sync
+      # The build of Chromium that the locked Playwright names, as in ci.yml.
+      - run: uv run playwright install --with-deps --only-shell chromium
+      - run: make browser
+
+  audit:
+    name: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      # Known vulnerabilities in every locked dependency, as they are known today.
+      - run: make audit
+
+  # The image of one platform: built, started and scanned on a machine of that platform, then
+  # handed on as a file. This job can read the repository and nothing more. What it built is
+  # pushed by the last job, unchanged.
+  build:
+    name: build (${{ matrix.platform }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      # One platform that fails does not hide what the other shows.
+      fail-fast: false
+      matrix:
+        include:
+          # Nothing is emulated: each image is started as it will run.
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    outputs:
+      # Each of the two runs of this job sets its own, and leaves the other's alone.
+      id-amd64: ${{ steps.built.outputs.id-amd64 }}
+      id-arm64: ${{ steps.built.outputs.id-arm64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The labels say where the image comes from: the first of them is also what ties
+      # the package on ghcr.io to this repository.
+      - name: Build
+        run: |
+          set -eu
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --tag threat-feed-aggregator:release .
+          # Built for the machine it was built on, and for no other.
+          built=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' threat-feed-aggregator:release)
+          test "$built" = "$PLATFORM"
+          # The program in it is the version that is released. A candidate is a candidate
+          # of that version, and the program does not say which.
+          said=$(docker run --rm --network none threat-feed-aggregator:release tfa --version)
+          test "$said" = "tfa ${VERSION%%-*}"
+
+      # As the image job of ci.yml starts it, word for word: a test holds the two together.
+      - name: Smoke test
+        run: |
+          set -eu
+          run() {
+            docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --network none --volume tfa-smoke:/data \
+              --volume "$PWD/config.example:/config:ro" threat-feed-aggregator:release "$@"
+          }
+          run tfa --version
+          run tfa migrate
+          run tfa worker --once
+          # No worker is running on this volume, and the health check says so.
+          if run tfa health worker; then exit 1; fi
+          test "$(run id -u)" = 999
+          # Nothing in the image installs a package.
+          if run python -m pip --version; then exit 1; fi
+          docker volume rm tfa-smoke
+
+      # The scanner reads the image from a file and is given no Docker socket. First all it
+      # knows of the image, for the record of the release, which fails on nothing. Then the
+      # part that stops a release: a vulnerability of high or critical severity that has a
+      # fix, or a base system past its end of life. .trivyignore lists what is accepted.
+      # Docker writes a file that its owner alone may read. The scanner is another user in
+      # its container and has no capability to read it all the same, so the file is opened
+      # to reading: it holds the image that is about to be published.
+      - name: Scan
+        run: |
+          set -eu
+          docker save threat-feed-aggregator:release --output image.tar
+          chmod a+r image.tar
+          make trivy-image-report IMAGE=image.tar
+          make trivy-image IMAGE=image.tar
+
+      # What the image holds, package by package. The last job attests it.
+      - name: List what the image holds
+        run: make trivy-sbom IMAGE=image.tar SBOM=sbom.spdx.json
+
+      # The id of an image is the digest of what it is made of. The last job compares it
+      # with the image it loads, so what is pushed is what was started and scanned here.
+      - name: Say which image was built
+        id: built
+        run: |
+          set -eu
+          id=$(docker image inspect --format '{{.Id}}' threat-feed-aggregator:release)
+          echo "id-$ARCH=$id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: |
+            image.tar
+            sbom.spdx.json
+          if-no-files-found: error
+          # Needed by the last job of this run, and by nothing after it.
+          retention-days: 1
+
+  # The one job that can write: it pushes the two images and the index that names them,
+  # signs the index, and attests how it was built and what each image holds. It runs for a
+  # tag alone, when every job above has passed, and in the environment release, where the
+  # owner of the repository lets it through. It builds nothing and runs nothing of the
+  # repository: no checkout.
+  publish:
+    name: publish
+    needs: [version, tests, browser-tests, audit, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      packages: write # to push the image to ghcr.io
+      id-token: write # to sign and to attest as this workflow, without a key to keep
+      attestations: write # to record the attestations with the repository
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ID_AMD64: ${{ needs.build.outputs.id-amd64 }}
+      ID_ARM64: ${{ needs.build.outputs.id-arm64 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # Each into a folder of its own name: image-amd64 and image-arm64.
+          pattern: image-*
+
+      - name: Load the images that were built
+        run: |
+          set -eu
+          load() {
+            docker load --input "image-$1/image.tar"
+            docker tag threat-feed-aggregator:release "loaded:$1"
+            docker image rm threat-feed-aggregator:release
+          }
+          load amd64
+          load arm64
+          # What is pushed is what the jobs above started and scanned, and nothing else.
+          test -n "$ID_AMD64"
+          test -n "$ID_ARM64"
+          test "$(docker image inspect --format '{{.Id}}' loaded:amd64)" = "$ID_AMD64"
+          test "$(docker image inspect --format '{{.Id}}' loaded:arm64)" = "$ID_ARM64"
+
+      - name: Sign in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # Each image under a tag of its platform, then the index under the version: the tag
+      # that is pulled, which gives every machine the image of its own platform.
+      - name: Push
+        id: push
+        run: |
+          set -eu
+          # A name on ghcr.io is in small letters, whatever the repository is called.
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          push() {
+            docker tag "loaded:$1" "$image:$VERSION-$1"
+            docker push "$image:$VERSION-$1" >&2
+            # The name of the image with its digest, as the registry took it.
+            docker image inspect --format '{{index .RepoDigests 0}}' "$image:$VERSION-$1"
+          }
+          amd64=$(push amd64)
+          arm64=$(push arm64)
+          docker buildx imagetools create --tag "$image:$VERSION" "$amd64" "$arm64"
+          digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{.Manifest.Digest}}')
+          {
+            echo "image=$image"
+            echo "digest=$digest"
+            echo "amd64=${amd64#*@}"
+            echo "arm64=${arm64#*@}"
+          } >> "$GITHUB_OUTPUT"
+
+      # cosign signs as this workflow at this tag, with a certificate that lasts minutes:
+      # there is no key to keep. Whoever pulls the image checks the signature without an
+      # account anywhere. The installer verifies the cosign that it downloads.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      # How the image was built: the repository, the commit, the workflow and the runner,
+      # signed by GitHub for the index. No storage record: those are for organizations.
+      - name: Attest how the image was built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      # What each image holds, for the image of that platform: the two differ.
+      - name: Attest what the amd64 image holds
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.amd64 }}
+          sbom-path: image-amd64/sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest what the arm64 image holds
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.arm64 }}
+          sbom-path: image-arm64/sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Sign out of the registry
+        if: always()
+        run: docker logout ghcr.io
+
+      - name: Say what was released
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          AMD64: ${{ steps.push.outputs.amd64 }}
+          ARM64: ${{ steps.push.outputs.arm64 }}
+        run: |
+          {
+            echo "### Released $VERSION"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`$IMAGE:$VERSION\` |"
+            echo "| Digest of the index | \`$DIGEST\` |"
+            echo "| linux/amd64 | \`$AMD64\` |"
+            echo "| linux/arm64 | \`$ARM64\` |"
+            echo "| Signed and attested as | \`$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
