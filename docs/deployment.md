@@ -28,7 +28,7 @@ So the `127.0.0.1:` in the `ports` line of `compose.yaml` is all that keeps such
 
 ## Verifying the image
 
-`compose.yaml` names the image by the digest of its index, so what you verify is what Compose pulls. There are three things to check, and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) does each of them without an account anywhere. The last two need `jq` to show what was verified. All of it was followed with the candidate `0.1.0-rc.1` on `linux/arm64`, with cosign 3.1.7 run from its own image and not installed.
+`compose.yaml` names the image by the digest of its index, so what you verify is what Compose pulls. There are three things to check, and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) does each of them without an account anywhere. The last two need `jq` to show what was verified. All of it was followed with the release `0.1.0` on `linux/arm64`, with cosign 3.1.7 run from its own image and not installed.
 
 In your copy of the repository:
 
@@ -65,7 +65,7 @@ cosign verify-attestation "${image%%:*}@$platform" --type https://spdx.dev/Docum
   jq -r '.payload' | base64 --decode | jq -r '.predicate.packages[] | .name + " " + .versionInfo'
 ```
 
-For the candidate that is 120 lines: the image, its base system, and 118 packages of Debian and of Python. The type is written in full: the short name `spdxjson` finds nothing.
+For `0.1.0` that is 120 lines: the image, its base system, and 118 packages of Debian and of Python. The type is written in full: the short name `spdxjson` finds nothing.
 
 The GitHub CLI reads the same two statements, for whoever is signed in to it: `gh attestation verify "oci://$image" -R TsSerV/threat-feed-aggregator` ends without an error when how the image was built is verified.
 
@@ -351,7 +351,9 @@ docker compose up -d
 
 The new version brings the database up to date before anything else starts. There is no way back from that except the backup: an older version does not start on a database that a newer one has changed. To go back, take the older files, restore the backup as above, and start.
 
-Followed from a copy of the repository of an earlier day, which still built its image, to the release candidate `0.1.0-rc.1`, which is pulled: the database was brought up to date, and the articles and a bookmark were there afterwards. The way back was followed as well: on the database of the newer version the older one stopped at its start, and it ran again once the backup was restored. An upgrade from one released image to the next was not followed: there is one release so far.
+Followed twice. From a copy of the repository of an earlier day, which still built its image, to the release candidate `0.1.0-rc.1`: the database was brought up to date, and the articles and a bookmark were there afterwards. The way back was followed as well: on the database of the newer version the older one stopped at its start, and it ran again once the backup was restored. And from the candidate to the release `0.1.0`, one pulled image to the next: the roles were started anew with the new image within seconds, and the articles and the bookmark were there. That release changes nothing in the database, so the candidate started on it again without the backup.
+
+The image of the older version stays on the disk until you remove it.
 
 If the dashboard says that it is locked after an upgrade, your `.env` is from before the login. The page names the line to add.
 

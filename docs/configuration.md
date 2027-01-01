@@ -116,6 +116,13 @@ TFA_AUTH_MODE: Input should be 'password', 'proxy' or 'none'
 TFA_BASE_URL: an address of the dashboard starts with http:// or https://
 ```
 
+Under Compose the message is in the log of the role, and what `docker compose up -d` itself says depends on who reads the setting. Both were followed with the release `0.1.0`.
+
+- **A setting that every role reads**, such as `TFA_LOG_LEVEL`: `migrate` is the first to find it. `docker compose up -d` ends with an error, `service "migrate" didn't complete successfully: exit 2`, and starts neither `worker` nor `web`, so a dashboard that was running is down until the line is put right. `docker compose logs migrate` shows the message.
+- **A setting that one role reads**, such as `TFA_AUTH_MODE`, which goes to `web` alone: `docker compose up -d` reports nothing. The role ends, Compose starts it again, and it ends again. `docker compose ps` shows it as `Restarting (2)`, and `docker compose logs web` repeats the message with each attempt. The other role keeps running: with a wrong setting of `web` the worker goes on collecting, and the dashboard does not answer.
+
+Once the line in `.env` is right, `docker compose up -d` starts what was down.
+
 ## `sources.yaml`
 
 A list of sources. While it runs, the worker reads the file again within a minute or so of a change, and no restart is needed. Each source is a set of these keys:

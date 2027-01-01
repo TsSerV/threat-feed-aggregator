@@ -7,7 +7,7 @@ x-app: &app
   # index over linux/amd64 and linux/arm64, which the release workflow signed. The version
   # next to it says which release that is. To run what this copy holds instead, add
   # compose.build.yaml (docs/development.md).
-  image: ghcr.io/tsserv/threat-feed-aggregator:0.1.0-rc.1@sha256:56e98d5bfefde09316217d0dbdfd35432b1aecd95c59278dd0c9028ca2627492
+  image: ghcr.io/tsserv/threat-feed-aggregator:0.1.0@sha256:a5ab980a3d9308f8b982be8b79cc3bf004d437ed09d0f2a42d5c9bd1768740ee
   # A small init as PID 1 forwards signals, so stopping is quick and clean.
   init: true
   read_only: true
