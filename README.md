@@ -139,8 +139,9 @@ What is found adds to a score, and the article shows each reason: a product in t
 adds 40, a CVE that affects a product 40, a CVE that is known to be exploited 30. From 70
 an article is a priority. Below 20 it is left out, unless it is news, analysis, a
 post-mortem or an alert of a CERT, and the Feed view lists what was left out when you
-ask it to. The weights and the two thresholds can be set in the file, and
-`config.example/profile.yaml` lists them with their defaults.
+ask it to. The weights and the two thresholds can be set in the file:
+[Configuration](docs/configuration.md#profileyaml) lists them with their defaults, and
+every other key of the file with its limits.
 
 The file is git-ignored, and only the worker reads it. The log says how many products it
 holds, never which. The worker notices a change within a minute or so and ranks every
@@ -150,6 +151,8 @@ stored article again.
 
 - [Architecture and decisions](docs/architecture.md): how it works, what it stores, the
   threat model, and why each choice was made.
+- [Configuration](docs/configuration.md): every setting of `.env`, every key of
+  `sources.yaml` and of `profile.yaml`, and what cannot be set.
 - [Deployment](docs/deployment.md): reaching the dashboard from other devices, backup and
   restore, upgrading, and a lost password.
 - [Development](docs/development.md): setting up, running the checks, and how changes are made.

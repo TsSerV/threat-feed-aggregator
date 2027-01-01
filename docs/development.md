@@ -94,9 +94,9 @@ The Scorecard workflow runs [OpenSSF Scorecard](https://scorecard.dev/) on every
 
 ```
 src/threat_feed_aggregator/   the package; cli.py is the `tfa` command, migrations/ the Alembic migrations
-tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row. test_browser.py drives the dashboard in a real browser, and `make browser` runs it
+tests/                        tests, one file per module; fixtures/ holds feeds, hostile ones included, parts of the KEV catalog and of the EPSS file, answers of the NVD API, and made-up items with the score each must get. test_web_security.py goes over the whole dashboard: every route in every mode, and the threat model row by row. test_browser.py drives the dashboard in a real browser, and `make browser` runs it. test_configuration.py reads docs/configuration.md: a setting, a key of a configuration file or a limit that changes fails it until the page says the same
 scripts/                      repository tooling, such as the private-files check
-docs/                         design and guides
+docs/                         the design, the reference of the configuration, and guides
 ```
 
 ## Making a change
