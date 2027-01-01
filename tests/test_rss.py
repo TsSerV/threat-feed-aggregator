@@ -75,6 +75,54 @@ def test_a_recorded_atom_feed_is_read() -> None:
     assert all(entry.published_at is not None for entry in entries)
 
 
+def test_a_feed_in_the_form_of_blogger_is_read() -> None:
+    # The form that Chrome Releases sends, with made-up text: one line, a stylesheet in front
+    # of the feed, five links to an entry, and dates with a fraction and a zone of their own.
+    entries = fixture("blogger.atom")
+
+    assert [entry.title for entry in entries] == [
+        "Stable Channel Update for Desktop",
+        "Dev Channel Update for ExampleOS / ExampleOS Flex",
+    ]
+    # Of the links of an entry, to its comments, to its feed and to edit it, the one to its
+    # page. The links of the feed itself are no entries.
+    assert [entry.url for entry in entries] == [
+        "https://releases.example/2026/12/stable-channel-update-for-desktop.html",
+        "https://releases.example/2026/12/dev-channel-update-for-exampleos.html",
+    ]
+    # When it was published, not when it was last changed, and in UTC.
+    assert entries[0].published_at == datetime(2026, 12, 30, 18, 8, 12, 994000, tzinfo=UTC)
+    assert entries[1].published_at == datetime(2026, 12, 29, 17, 30, tzinfo=UTC)
+    # The content stands in for a summary, as the markup it is: what reads it cleans it.
+    assert entries[0].summary.startswith(
+        '<p><span style="font-family: Arial, sans-serif;">The Stable channel has been updated'
+    )
+    assert "CVE-2026-1000: Use after free in Example." in entries[0].summary
+
+
+def test_a_feed_in_the_form_of_jekyll_is_read() -> None:
+    # The form that Project Zero sends, with made-up text: titles and summaries that say
+    # they are html, and the whole article next to its summary.
+    entries = fixture("jekyll.atom")
+
+    # A title is given as it is written. That it is html is for what reads it.
+    assert [entry.title for entry in entries] == [
+        "Racing the scheduler: a flaw in Example &amp; friends",
+        "Testing a format that is everywhere, Part 1",
+    ]
+    assert [entry.url for entry in entries] == [
+        "https://research.example/2026/12/racing-the-scheduler.html",
+        "https://research.example/2026/12/testing-a-format.html",
+    ]
+    assert entries[0].published_at == datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
+    # Published on the tenth and changed a day later.
+    assert entries[1].published_at == datetime(2026, 12, 10, 8, 0, tzinfo=UTC)
+    # The summary wins over the article.
+    assert entries[0].summary == (
+        "The race condition CVE-2026-1000 can be triggered through two packets that arrive at once."
+    )
+
+
 def test_an_rss_1_0_feed_is_read() -> None:
     assert fixture("rss1.rdf") == [
         Entry(

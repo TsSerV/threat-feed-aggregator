@@ -24,13 +24,24 @@
 # weights         what each signal adds to the score.
 #
 # A name that YAML would read as a number, a date, yes or no goes in quotes: '1.10', 'no'.
-# The products below are examples; replace them with your own.
+# The products below are examples, picked because the feeds of sources.yaml write about
+# them in most weeks, so a first start shows what a match looks like. Replace them with
+# your own.
 products:
-  - name: Terraform
-    cpe: [hashicorp:terraform]
+  - name: Linux kernel
+    aliases: [Linux]
+    cpe: [linux:linux_kernel]
   - name: Kubernetes
     aliases: [k8s]
     cpe: [kubernetes:kubernetes]
+  - name: Terraform
+    cpe: [hashicorp:terraform]
+  - name: nginx
+    cpe: [f5:nginx, nginx:nginx]
+  - name: OpenSSH
+    cpe: [openbsd:openssh]
+  - name: PostgreSQL
+    cpe: [postgresql:postgresql]
 
 muted_keywords: []
 

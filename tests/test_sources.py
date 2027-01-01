@@ -87,12 +87,55 @@ def test_the_example_file_is_valid() -> None:
     assert str(kev.url) == (
         "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
     )
-    # A CERT and a vendor about its own services speak officially. A news site does not.
-    assert {source.id: source.tier for source in sources if source.kind == "items"} == {
-        "bleepingcomputer": 2,
-        "cert-ua": 1,
-        "aws-bulletins": 1,
+    # A CERT and a vendor about its own products speak officially. A news site and a blog
+    # of researchers do not.
+    feeds = [source for source in sources if source.kind == "items"]
+    assert {source.id: (source.category, source.tier) for source in feeds} == {
+        "bleepingcomputer": ("news", 2),
+        "the-record": ("news", 2),
+        "securityweek": ("news", 2),
+        "krebsonsecurity": ("news", 2),
+        "cert-ua": ("gov", 1),
+        "ncsc-uk": ("gov", 1),
+        "aws-bulletins": ("vendor", 1),
+        "kubernetes-cves": ("vendor", 1),
+        "hashicorp-security": ("vendor", 1),
+        "elastic-security": ("vendor", 1),
+        "jenkins-security": ("vendor", 1),
+        "python-security": ("vendor", 1),
+        "oracle-security": ("vendor", 1),
+        "msrc": ("vendor", 1),
+        "chrome-releases": ("vendor", 1),
+        "project-zero": ("analysis", 2),
+        "cisco-talos": ("analysis", 2),
+        "unit-42": ("analysis", 2),
+        "the-dfir-report": ("analysis", 2),
+        "datadog-security-labs": ("analysis", 2),
+        "microsoft-security-blog": ("analysis", 2),
+        # A feed that carries post-mortems and nothing else.
+        "cloudflare-post-mortems": ("postmortem", 2),
     }
+    # What a first start reads: the news, the CERTs and three vendors that post a few times
+    # a month, two of them about products of the example profile. What floods a page, what
+    # is for those who run one product, and the long reads are there to be switched on.
+    assert sorted(source.id for source in feeds if source.enabled) == [
+        "aws-bulletins",
+        "bleepingcomputer",
+        "cert-ua",
+        "hashicorp-security",
+        "krebsonsecurity",
+        "kubernetes-cves",
+        "ncsc-uk",
+        "securityweek",
+        "the-record",
+    ]
+    off = {"analysis", "postmortem"}
+    assert not any(source.enabled for source in feeds if source.category in off)
+    # Each address is listed once, and none carries a token: the one thing asked of a server
+    # in an address is that a feed is not handed on to one that is not https.
+    addresses = [str(source.url) for source in sources]
+    assert len(set(addresses)) == len(addresses)
+    assert all(source.url.query in (None, "redirect=false") for source in sources)
 
 
 @pytest.mark.parametrize(

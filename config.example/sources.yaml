@@ -42,6 +42,8 @@
   enabled: true
   poll_minutes: 360
 
+# News. A news site is shown whatever its score, so these four are what Today lists on a day
+# on which nothing names your stack.
 - id: bleepingcomputer
   adapter: rss
   url: https://www.bleepingcomputer.com/feed/
@@ -49,6 +51,30 @@
   enabled: true
   poll_minutes: 30
 
+# The feed carries the last five articles and no more, so it is asked often.
+- id: the-record
+  adapter: rss
+  url: https://therecord.media/feed
+  category: news
+  enabled: true
+  poll_minutes: 30
+
+- id: securityweek
+  adapter: rss
+  url: https://www.securityweek.com/feed/
+  category: news
+  enabled: true
+  poll_minutes: 60
+
+# An article or two a week.
+- id: krebsonsecurity
+  adapter: rss
+  url: https://krebsonsecurity.com/feed/
+  category: news
+  enabled: true
+  poll_minutes: 180
+
+# CERTs and agencies. They speak officially, which tier 1 says.
 - id: cert-ua
   adapter: rss
   url: https://cert.gov.ua/api/articles/rss
@@ -57,6 +83,19 @@
   enabled: true
   poll_minutes: 60
 
+# Everything the NCSC publishes: news, guidance, reports and blog posts.
+- id: ncsc-uk
+  adapter: rss
+  url: https://www.ncsc.gov.uk/api/1/services/v1/all-rss-feed.xml
+  category: gov
+  tier: 1
+  enabled: true
+  poll_minutes: 120
+
+# Vendors about their own products. Shown when something speaks for an article: a product of
+# yours, or a CVE that is known to be exploited. The first three are switched on: each posts
+# a few times a month.
+#
 # Nearly every bulletin of AWS names a CVE, so the Vulnerabilities page has CVEs to show from
 # the first minute, whatever the news of the week is about.
 - id: aws-bulletins
@@ -66,3 +105,141 @@
   tier: 1
   enabled: true
   poll_minutes: 60
+
+# The official feed of the CVEs in Kubernetes itself, each under its id.
+- id: kubernetes-cves
+  adapter: rss
+  url: https://kubernetes.io/docs/reference/issues-security/official-cve-feed/feed.xml
+  category: vendor
+  tier: 1
+  enabled: true
+  poll_minutes: 240
+
+# The security bulletins of HashiCorp, for Terraform, Vault, Consul and its other products.
+- id: hashicorp-security
+  adapter: rss
+  url: https://discuss.hashicorp.com/c/security/52.rss
+  category: vendor
+  tier: 1
+  enabled: true
+  poll_minutes: 240
+
+# The rest are for those who run the product. Off by default.
+#
+# The security announcements of Elastic, for Elasticsearch, Kibana and its other products:
+# a dozen in a month.
+- id: elastic-security
+  adapter: rss
+  url: https://discuss.elastic.co/c/announcements/security-announcements/31.rss
+  category: vendor
+  tier: 1
+  enabled: false
+  poll_minutes: 240
+
+# The security advisories of Jenkins and its plugins, one or two a month. The feed gives no
+# CVE id, so an advisory is matched by the names in it.
+- id: jenkins-security
+  adapter: rss
+  url: https://www.jenkins.io/security/advisories/rss.xml
+  category: vendor
+  tier: 1
+  enabled: false
+  poll_minutes: 360
+
+# The security announcements of CPython, a few a month. The server of the list is slow, so
+# it is asked twice a day.
+- id: python-security
+  adapter: rss
+  url: https://mail.python.org/archives/list/security-announce@python.org/feed/
+  category: vendor
+  tier: 1
+  enabled: false
+  poll_minutes: 720
+
+# The Critical Patch Updates and the alerts of Oracle, for MySQL, Java and its other
+# products: about one a month.
+- id: oracle-security
+  adapter: rss
+  url: https://www.oracle.com/ocom/groups/public/@otn/documents/webcontent/rss-otn-sec.xml
+  category: vendor
+  tier: 1
+  enabled: false
+  poll_minutes: 720
+
+# One entry for every CVE in a product of Microsoft: about a hundred in a week, and more on
+# the second Tuesday of a month. Off by default: switch it on if you run its products, and
+# expect the Vulnerabilities page to be full of them.
+- id: msrc
+  adapter: rss
+  url: https://api.msrc.microsoft.com/update-guide/rss
+  category: vendor
+  tier: 1
+  enabled: false
+  poll_minutes: 240
+
+# Every release of Chrome and ChromeOS, on every channel: a beta for ChromeOS as well as a
+# stable release for desktops that fixes a flaw. Off by default for that reason. Without
+# redirect=false the address leads to one that is not https, which the worker refuses.
+- id: chrome-releases
+  adapter: rss
+  url: https://chromereleases.googleblog.com/feeds/posts/default?redirect=false
+  category: vendor
+  tier: 1
+  enabled: false
+  poll_minutes: 240
+
+# Research and analysis. Off by default: each is shown whatever its score, like the news,
+# and they are long reads. Switch on the ones you would read.
+- id: project-zero
+  adapter: rss
+  url: https://projectzero.google/feed.xml
+  category: analysis
+  enabled: false
+  poll_minutes: 720
+
+- id: cisco-talos
+  adapter: rss
+  url: https://blog.talosintelligence.com/rss/
+  category: analysis
+  enabled: false
+  poll_minutes: 360
+
+- id: unit-42
+  adapter: rss
+  url: https://unit42.paloaltonetworks.com/feed/
+  category: analysis
+  enabled: false
+  poll_minutes: 360
+
+- id: the-dfir-report
+  adapter: rss
+  url: https://thedfirreport.com/feed/
+  category: analysis
+  enabled: false
+  poll_minutes: 720
+
+- id: datadog-security-labs
+  adapter: rss
+  url: https://securitylabs.datadoghq.com/rss/feed.xml
+  category: analysis
+  enabled: false
+  poll_minutes: 720
+
+- id: microsoft-security-blog
+  adapter: rss
+  url: https://www.microsoft.com/en-us/security/blog/feed/
+  category: analysis
+  enabled: false
+  poll_minutes: 360
+
+# Post-mortems. An article whose title says that it is one is tagged so, from whatever
+# source it comes. Every article of a feed of this category counts as one, so the category
+# is for a feed that carries nothing else.
+#
+# The accounts that Cloudflare gives of its own outages: a few a year.
+- id: cloudflare-post-mortems
+  adapter: rss
+  url: https://blog.cloudflare.com/tag/post-mortem/rss/
+  category: postmortem
+  enabled: false
+  poll_minutes: 720
